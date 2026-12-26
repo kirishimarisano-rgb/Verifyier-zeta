@@ -8,8 +8,10 @@ import sys
 from pathlib import Path
 from typing import Any, Sequence
 
+from zeta.agent import CircuitBreakerConfig, run_agent_loop
 from zeta.anticheat import lock_spec_file, monitor_files
 from zeta.auditor import audit_program
+from zeta.codegen import build_verified
 from zeta.lexer import LexError
 from zeta.parser import ParseError, parse_source
 from zeta.typecheck import TypeCheckError
@@ -175,6 +177,76 @@ def _cmd_monitor(args: argparse.Namespace) -> int:
     return 0 if report.passed else 1
 
 
+def _cmd_build(args: argparse.Namespace) -> int:
+    spec_path = Path(args.spec)
+    lock_path = Path(args.lock)
+    impl_path = Path(args.impl)
+    out_path = Path(args.out) if args.out else None
+
+    report = build_verified(
+        spec_path=spec_path,
+        lock_path=lock_path,
+        impl_path=impl_path,
+        target=args.target,
+        out_path=out_path,
+        timeout_ms=args.timeout_ms,
+        compile_check=args.compile_check,
+    )
+    payload = {
+        "command": "build",
+        "spec_file": str(spec_path),
+        "lock_file": str(lock_path),
+        "impl_file": str(impl_path),
+        **report.to_dict(),
+    }
+
+    lines = [f"[{'PASS' if report.passed else 'FAIL'}] zeta build --target {args.target}"]
+    if report.out_file:
+        lines.append(f"  output: {report.out_file}")
+    if report.contract_sha256:
+        lines.append(f"  contract_sha256: {report.contract_sha256}")
+    if report.compile_checked:
+        lines.append(f"  compile_check: {'PASS' if report.compile_check_passed else 'FAIL'}")
+    for err in report.errors:
+        lines.append(f"  ERROR [{err.get('rule')}]: {err.get('message')}")
+
+    _emit(payload, args.json, lines)
+    return 0 if report.passed else 1
+
+
+def _cmd_run_agent(args: argparse.Namespace) -> int:
+    cfg = CircuitBreakerConfig(
+        max_iters=args.max_iters,
+        max_same_error=args.max_same_error,
+        max_cheat_strikes=args.max_cheat_strikes,
+        agent_timeout_s=args.agent_timeout_s,
+    )
+    report = run_agent_loop(
+        spec_path=Path(args.spec),
+        lock_path=Path(args.lock),
+        impl_path=Path(args.impl),
+        agent_cmd_template=args.agent_cmd,
+        config=cfg,
+        work_dir=Path(args.work_dir) if args.work_dir else None,
+        timeout_ms=args.timeout_ms,
+    )
+    payload = {
+        "command": "run-agent",
+        "spec_file": args.spec,
+        "lock_file": args.lock,
+        "impl_file": args.impl,
+        **report.to_dict(),
+    }
+    lines = [f"[{'PASS' if report.passed else 'FAIL'}] zeta run-agent (iterations={len(report.iterations)})"]
+    if report.breaker_tripped:
+        lines.append(f"  CIRCUIT_BREAKER [{report.breaker_reason}]: {report.breaker_detail}")
+    for it in report.iterations:
+        lines.append(f"  iter {it.iteration}: [{it.status}] stage={it.stage} ({it.duration_ms}ms) {it.summary}")
+
+    _emit(payload, args.json, lines)
+    return 0 if report.passed else 1
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="zeta",
@@ -212,6 +284,37 @@ def _build_parser() -> argparse.ArgumentParser:
     p_mon.add_argument("--impl", required=True, help="Path to .zeta implementation file")
     p_mon.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit structured JSON output")
     p_mon.set_defaults(func=_cmd_monitor)
+
+    # build (verified-only Python/Rust codegen)
+    p_build = sub.add_parser("build", help="Emit Python or Rust code ONLY after monitor + Z3 verify both pass")
+    p_build.add_argument("--spec", required=True, help="Path to .zeta.spec file")
+    p_build.add_argument("--lock", required=True, help="Path to .zeta.lock.json file")
+    p_build.add_argument("--impl", required=True, help="Path to .zeta implementation file")
+    p_build.add_argument("--target", required=True, choices=["python", "rust"], help="Target language")
+    p_build.add_argument("-o", "--out", default=None, help="Output file path")
+    p_build.add_argument("--compile-check", action="store_true", default=False, help="Compile-check emitted code with rustc/python")
+    p_build.add_argument("--timeout-ms", type=int, default=5000, help="Per-obligation Z3 timeout in ms")
+    p_build.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit structured JSON output")
+    p_build.set_defaults(func=_cmd_build)
+
+    # run-agent (model-agnostic agent dispatch with circuit breaker)
+    p_agent = sub.add_parser("run-agent", help="Run model-agnostic repair loop with anticheat & circuit breaker")
+    p_agent.add_argument("--spec", required=True, help="Path to .zeta.spec file")
+    p_agent.add_argument("--lock", required=True, help="Path to .zeta.lock.json file")
+    p_agent.add_argument("--impl", required=True, help="Path to .zeta implementation file")
+    p_agent.add_argument(
+        "--agent-cmd",
+        required=True,
+        help="External command template supporting {spec_file} {lock_file} {impl_file} {feedback_json} {feedback_md} {iteration}",
+    )
+    p_agent.add_argument("--max-iters", type=int, default=5, help="Maximum verification iterations")
+    p_agent.add_argument("--max-same-error", type=int, default=2, help="Trip breaker after N identical consecutive failures")
+    p_agent.add_argument("--max-cheat-strikes", type=int, default=2, help="Trip breaker after N anticheat violations")
+    p_agent.add_argument("--agent-timeout-s", type=int, default=60, help="Subprocess timeout per agent invocation")
+    p_agent.add_argument("--work-dir", default=None, help="Directory for iteration feedback artifacts")
+    p_agent.add_argument("--timeout-ms", type=int, default=5000, help="Per-obligation Z3 timeout in ms")
+    p_agent.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit structured JSON output")
+    p_agent.set_defaults(func=_cmd_run_agent)
 
     return parser
 
