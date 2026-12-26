@@ -121,10 +121,16 @@ class StructSortInfo:
     accessors: dict[str, z3.FuncDeclRef]
 
 
+_REG_COUNTER = 0
+
+
 class Z3TypeRegistry:
     """Builds and caches Z3 sorts for Zeta primitives, Array<T>, and structs."""
 
     def __init__(self, structs: dict[str, StructDecl]) -> None:
+        global _REG_COUNTER
+        _REG_COUNTER += 1
+        self._reg_id = _REG_COUNTER
         self.structs = structs
         self._array_sorts: dict[str, ArraySortInfo] = {}
         self._struct_sorts: dict[str, StructSortInfo] = {}
@@ -151,7 +157,7 @@ class Z3TypeRegistry:
             return self._array_sorts[key]
         elem_sort = self.z3_sort(t.elem)
         safe_key = key.replace("<", "_").replace(">", "_").replace(" ", "")
-        dt = z3.Datatype(f"Zeta_{safe_key}_{id(self)}")
+        dt = z3.Datatype(f"Zeta_{safe_key}_{self._reg_id}")
         dt.declare("mk", ("data", z3.ArraySort(z3.IntSort(), elem_sort)), ("len", z3.IntSort()))
         sort = dt.create()
         info = ArraySortInfo(
@@ -169,7 +175,7 @@ class Z3TypeRegistry:
             return self._struct_sorts[name]
         decl = self.structs[name]
         field_sorts = [(f.name, self.z3_sort(f.type_ann)) for f in decl.fields]
-        dt = z3.Datatype(f"ZetaStruct_{name}_{id(self)}")
+        dt = z3.Datatype(f"ZetaStruct_{name}_{self._reg_id}")
         dt.declare(f"mk_{name}", *field_sorts)
         sort = dt.create()
         ctor = getattr(sort, f"mk_{name}")
@@ -266,6 +272,61 @@ class Z3TypeRegistry:
         return str(evaled)
 
 
+def _contains_quantifier(expr: z3.ExprRef) -> bool:
+    if z3.is_quantifier(expr):
+        return True
+    if z3.is_app(expr):
+        return any(_contains_quantifier(expr.arg(i)) for i in range(expr.num_args()))
+    return False
+
+
+def _contains_mod(expr: z3.ExprRef) -> bool:
+    if z3.is_quantifier(expr):
+        return _contains_mod(expr.body())
+    if z3.is_app(expr):
+        if expr.decl().kind() == z3.Z3_OP_MOD:
+            return True
+        return any(_contains_mod(expr.arg(i)) for i in range(expr.num_args()))
+    return False
+
+
+def _abstract_mod_expr(expr: z3.ExprRef, fn_mod: z3.FuncDeclRef, cache: dict[int, z3.ExprRef]) -> z3.ExprRef:
+    """Soundly abstract integer `mod(a, b)` into an uninterpreted function `fn_mod(a, b)`.
+
+    Theorem: Replacing `mod` with an unconstrained uninterpreted function weakens the theory.
+    Therefore, if the abstracted formula is UNSAT, the original formula is guaranteed UNSAT.
+    This lets Z3 prove quantified congruence facts over `a[(head + k) % cap]` in milliseconds
+    without nonlinear modulo MBQI blowup.
+    """
+    eid = expr.get_id()
+    if eid in cache:
+        return cache[eid]
+    if z3.is_quantifier(expr):
+        # Skip nested quantifiers to avoid de Bruijn shifting complexity (still 100% sound)
+        if _contains_quantifier(expr.body()):
+            return expr
+        body = _abstract_mod_expr(expr.body(), fn_mod, {})
+        if body.eq(expr.body()):
+            res = expr
+        else:
+            vs = [z3.Const(f"_ab_{i}_{expr.var_name(i)}", expr.var_sort(i)) for i in range(expr.num_vars())]
+            inst = z3.substitute_vars(body, *reversed(vs))
+            res = z3.ForAll(vs, inst) if expr.is_forall() else z3.Exists(vs, inst)
+        cache[eid] = res
+        return res
+    if z3.is_app(expr):
+        args = [_abstract_mod_expr(expr.arg(i), fn_mod, cache) for i in range(expr.num_args())]
+        if expr.decl().kind() == z3.Z3_OP_MOD and len(args) == 2:
+            res = fn_mod(args[0], args[1])
+        elif all(a.eq(expr.arg(i)) for i, a in enumerate(args)):
+            res = expr
+        else:
+            res = expr.decl()(*args)
+        cache[eid] = res
+        return res
+    return expr
+
+
 def z3_trunc_div(a: z3.ArithRef, b: z3.ArithRef, signed: bool) -> z3.ArithRef:
     if not signed:
         return a / b
@@ -315,6 +376,7 @@ class ProofObligation:
     col: int
     condition: z3.BoolRef
     assumptions: list[z3.BoolRef]
+    array_elem_axioms: list[z3.BoolRef]
     tracked: dict[str, tuple[z3.ExprRef, TypeNode]]
 
 
@@ -497,6 +559,7 @@ class Verifier:
         self.reg: Optional[Z3TypeRegistry] = None
         self._current_fn: Optional[FnDecl] = None
         self._old_env: dict[str, z3.ExprRef] = {}
+        self._array_elem_axioms: list[z3.BoolRef] = []
         self._obligations: list[ProofObligation] = []
 
     def verify(self) -> VerificationReport:
@@ -654,6 +717,7 @@ class Verifier:
 
         self._current_fn = fn
         self._obligations = []
+        self._array_elem_axioms = []
 
         env: dict[str, z3.ExprRef] = {}
         types: dict[str, TypeNode] = {}
@@ -665,7 +729,12 @@ class Verifier:
             env[p.name] = zv
             types[p.name] = p.type_ann
             tracked[p.name] = (zv, p.type_ann)
-            path_conds.extend(self.reg.type_bounds(zv, p.type_ann))
+            # Keep quantifier-free bounds in base path_conds; defer Array<T> quantified element bounds to Stage 2
+            path_conds.extend(self.reg.type_bounds(zv, p.type_ann, include_array_quantifier=False))
+            full_b = self.reg.type_bounds(zv, p.type_ann, include_array_quantifier=True)
+            qf_b_len = len(self.reg.type_bounds(zv, p.type_ann, include_array_quantifier=False))
+            if len(full_b) > qf_b_len:
+                self._array_elem_axioms.extend(full_b)
 
         self._old_env = dict(env)
 
@@ -720,21 +789,56 @@ class Verifier:
                 col=span.col,
                 condition=condition,
                 assumptions=assumptions,
+                array_elem_axioms=list(self._array_elem_axioms),
                 tracked=dict(state.tracked),
             )
         )
 
+    def _run_solver(
+        self,
+        assumptions: list[z3.BoolRef],
+        negated_cond: z3.BoolRef,
+        *,
+        use_smt_tactic: bool = False,
+    ) -> tuple[z3.CheckSatResult, z3.Solver]:
+        solver = z3.Tactic("smt").solver() if use_smt_tactic else z3.Solver()
+        solver.set("timeout", self.timeout_ms)
+        solver.set("random_seed", 0)
+        solver.set("smt.random_seed", 0)
+        for a in assumptions:
+            solver.add(a)
+        solver.add(negated_cond)
+        return solver.check(), solver
+
     def _solve_obligation(self, ob: ProofObligation) -> Optional[VerificationFailure]:
         assert self.reg is not None
-        solver = z3.Solver()
-        solver.set("timeout", self.timeout_ms)
-        for a in ob.assumptions:
-            solver.add(a)
-        solver.add(z3.Not(ob.condition))
+        neg_cond = z3.Not(ob.condition)
 
-        res = solver.check()
+        # Stage 0 (optional fast-path): if formula contains `mod` AND quantifiers, try sound EUF abstraction
+        # of `mod` first (weakens theory -> UNSAT is 100% sound; avoids nonlinear mod + MBQI stalls).
+        all_stage1 = ob.assumptions + [neg_cond]
+        if any(_contains_mod(e) for e in all_stage1) and any(_contains_quantifier(e) for e in all_stage1):
+            fn_mod = z3.Function(f"_zeta_umod_{self.reg._reg_id}", z3.IntSort(), z3.IntSort(), z3.IntSort())
+            cache: dict[int, z3.ExprRef] = {}
+            abs_assumptions = [_abstract_mod_expr(a, fn_mod, cache) for a in ob.assumptions]
+            abs_neg = _abstract_mod_expr(neg_cond, fn_mod, cache)
+            res0, _ = self._run_solver(abs_assumptions, abs_neg, use_smt_tactic=False)
+            if res0 == z3.unsat:
+                return None
+
+        # Stage 1: fast SMT tactic without global Array<T> quantified element axioms.
+        # Soundness: weaker assumptions -> UNSAT mathematically implies UNSAT under full assumptions.
+        res, solver = self._run_solver(ob.assumptions, neg_cond, use_smt_tactic=True)
         if res == z3.unsat:
             return None
+
+        # Stage 2: fall back to full Z3 solver (with deferred array element axioms if any)
+        # so counterexamples strictly obey element bounds and nonlinear/MBQI proofs get full power.
+        if ob.array_elem_axioms or res == z3.unknown:
+            res2, solver2 = self._run_solver(ob.assumptions + ob.array_elem_axioms, neg_cond, use_smt_tactic=False)
+            if res2 == z3.unsat:
+                return None
+            res, solver = res2, solver2
 
         if res == z3.sat:
             model = solver.model()
@@ -974,7 +1078,11 @@ class Verifier:
                 fresh = self.reg.fresh_const(self.reg.fresh_name(f"{v}_{suffix}"), st.types[v])
                 st.env[v] = fresh
                 st.tracked[v] = (fresh, st.types[v])
-                st.path_conds.extend(self.reg.type_bounds(fresh, st.types[v]))
+                qf_b = self.reg.type_bounds(fresh, st.types[v], include_array_quantifier=False)
+                st.path_conds.extend(qf_b)
+                full_b = self.reg.type_bounds(fresh, st.types[v], include_array_quantifier=True)
+                if len(full_b) > len(qf_b):
+                    self._array_elem_axioms.extend(full_b)
         return st
 
     def _exec_while(self, stmt: WhileStmt, state: SymState) -> list[SymState]:

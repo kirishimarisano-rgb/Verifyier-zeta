@@ -186,11 +186,11 @@ def tokenize(source: str) -> list[Token]:
             tokens.append(Token("INT", clean, start_line, start_col))
             continue
 
-        # Identifiers / keywords / forbidden keywords
-        if ch.isalpha() or ch == "_":
+        # Identifiers / keywords / forbidden keywords (ASCII-only to block Unicode homoglyph spoofing)
+        if ch.isascii() and (ch.isalpha() or ch == "_"):
             start_line, start_col = line, col
             start = i
-            while i < n and (source[i].isalnum() or source[i] == "_"):
+            while i < n and source[i].isascii() and (source[i].isalnum() or source[i] == "_"):
                 i += 1
                 col += 1
             word = source[start:i]

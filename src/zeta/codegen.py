@@ -304,6 +304,19 @@ class PythonCodegen:
 # ---------------------------------------------------------------------------
 
 
+_RUST_STRICT_KEYWORDS: frozenset[str] = frozenset(
+    {
+        "as", "async", "await", "break", "const", "continue", "crate", "dyn",
+        "else", "enum", "extern", "false", "fn", "for", "if", "impl", "in",
+        "let", "loop", "match", "mod", "move", "mut", "pub", "ref", "return",
+        "self", "Self", "static", "struct", "super", "trait", "true", "type",
+        "unsafe", "use", "where", "while", "abstract", "become", "box", "do",
+        "final", "macro", "override", "priv", "try", "typeof", "unsized",
+        "virtual", "yield",
+    }
+)
+
+
 class RustCodegen:
     def __init__(self, program: Program, contract_sha256: str, source_name: str) -> None:
         self.program = program
@@ -317,6 +330,10 @@ class RustCodegen:
         }
         self.lines: list[str] = []
         self._current_ref_params: set[str] = set()
+
+    @staticmethod
+    def _rs_ident(name: str) -> str:
+        return f"r#{name}" if name in _RUST_STRICT_KEYWORDS else name
 
     def generate(self) -> str:
         self.lines = [
@@ -344,14 +361,14 @@ class RustCodegen:
         if isinstance(t, ArrayType):
             return f"Vec<{self._rs_type(t.elem)}>"
         if isinstance(t, StructType):
-            return t.name
+            return self._rs_ident(t.name)
         return "i64"
 
     def _emit_struct(self, s: StructDecl) -> None:
         self.lines.append("#[derive(Debug, Clone, PartialEq, Eq)]")
-        self.lines.append(f"pub struct {s.name} {{")
+        self.lines.append(f"pub struct {self._rs_ident(s.name)} {{")
         for f in s.fields:
-            self.lines.append(f"    pub {f.name}: {self._rs_type(f.type_ann)},")
+            self.lines.append(f"    pub {self._rs_ident(f.name)}: {self._rs_type(f.type_ann)},")
         self.lines.append("}")
         self.lines.append("")
 
@@ -361,16 +378,17 @@ class RustCodegen:
         param_parts: list[str] = []
         for idx, p in enumerate(fn.params):
             rt = self._rs_type(p.type_ann)
+            pname = self._rs_ident(p.name)
             if _mut_param_uses_ref_rust(fn, idx):
                 self._current_ref_params.add(p.name)
-                param_parts.append(f"{p.name}: &mut {rt}")
+                param_parts.append(f"{pname}: &mut {rt}")
             elif p.mutable:
-                param_parts.append(f"mut {p.name}: {rt}")
+                param_parts.append(f"mut {pname}: {rt}")
             else:
-                param_parts.append(f"{p.name}: {rt}")
+                param_parts.append(f"{pname}: {rt}")
 
         ret_sig = "" if _is_void(fn.return_type) else f" -> {self._rs_type(fn.return_type)}"
-        self.lines.append(f"pub fn {fn.name}({', '.join(param_parts)}){ret_sig} {{")
+        self.lines.append(f"pub fn {self._rs_ident(fn.name)}({', '.join(param_parts)}){ret_sig} {{")
         for st in fn.body:
             self._emit_stmt(st, indent=1)
         self.lines.append("}")
@@ -384,7 +402,7 @@ class RustCodegen:
             mut_kw = "mut " if stmt.mutable else ""
             t_node = stmt.type_ann or stmt.inferred_type
             t_ann = f": {self._rs_type(t_node)}" if t_node is not None else ""
-            self.lines.append(f"{pad}let {mut_kw}{stmt.name}{t_ann} = {self._emit_expr(stmt.value)};")
+            self.lines.append(f"{pad}let {mut_kw}{self._rs_ident(stmt.name)}{t_ann} = {self._emit_expr(stmt.value)};")
             return
         if isinstance(stmt, AssignStmt):
             lhs = self._emit_lvalue(stmt.target)
@@ -419,13 +437,14 @@ class RustCodegen:
 
     def _emit_lvalue(self, target: Expr) -> str:
         if isinstance(target, VarExpr):
+            vname = self._rs_ident(target.name)
             if target.name in self._current_ref_params:
-                return f"(*{target.name})"
-            return target.name
+                return f"(*{vname})"
+            return vname
         if isinstance(target, IndexExpr):
             return f"{self._emit_expr(target.target)}[({self._emit_expr(target.index)}) as usize]"
         if isinstance(target, FieldExpr):
-            return f"{self._emit_expr(target.target)}.{target.field}"
+            return f"{self._emit_expr(target.target)}.{self._rs_ident(target.field)}"
         return self._emit_expr(target)
 
     def _emit_expr(self, expr: Expr) -> str:
@@ -434,9 +453,10 @@ class RustCodegen:
         if isinstance(expr, BoolLit):
             return "true" if expr.value else "false"
         if isinstance(expr, VarExpr):
+            vname = self._rs_ident(expr.name)
             if expr.name in self._current_ref_params and isinstance(expr.inferred_type, PrimitiveType):
-                return f"(*{expr.name})"
-            return expr.name
+                return f"(*{vname})"
+            return vname
         if isinstance(expr, CastExpr):
             return f"(({self._emit_expr(expr.expr)}) as {self._rs_type(expr.target_type)})"
         if isinstance(expr, UnaryOp):
@@ -457,11 +477,11 @@ class RustCodegen:
                 return f"{val}.clone()"
             return val
         if isinstance(expr, FieldExpr):
-            val = f"{self._emit_expr(expr.target)}.{expr.field}"
+            val = f"{self._emit_expr(expr.target)}.{self._rs_ident(expr.field)}"
             return val
         if isinstance(expr, StructLit):
-            fields_str = ", ".join(f"{fname}: {self._emit_expr(fval)}" for fname, fval in expr.fields)
-            return f"{expr.struct_name} {{ {fields_str} }}"
+            fields_str = ", ".join(f"{self._rs_ident(fname)}: {self._emit_expr(fval)}" for fname, fval in expr.fields)
+            return f"{self._rs_ident(expr.struct_name)} {{ {fields_str} }}"
         if isinstance(expr, ArrayLit):
             els = ", ".join(self._emit_expr(el) for el in expr.elements)
             return f"vec![{els}]"
@@ -484,7 +504,7 @@ class RustCodegen:
                         arg_strs.append(f"({rendered}).clone()")
                     else:
                         arg_strs.append(rendered)
-            return f"{expr.callee}({', '.join(arg_strs)})"
+            return f"{self._rs_ident(expr.callee)}({', '.join(arg_strs)})"
         raise TypeError(f"Unsupported expression in Rust codegen: {expr!r}")
 
 
