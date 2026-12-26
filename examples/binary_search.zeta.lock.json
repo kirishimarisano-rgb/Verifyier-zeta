@@ -1,0 +1,343 @@
+{
+  "contract_sha256": "7a6f1d21d997bebe5177df62756278fcaf541c6df7ddc1c5544b2ee5e5c82357",
+  "items": {
+    "fns": {
+      "binary_search": {
+        "canonical": {
+          "ensures": [
+            {
+              "left": {
+                "name": "result",
+                "node": "VarExpr"
+              },
+              "node": "BinOp",
+              "op": ">=",
+              "right": {
+                "node": "UnaryOp",
+                "op": "-",
+                "operand": {
+                  "node": "IntLit",
+                  "value": 1
+                }
+              }
+            },
+            {
+              "left": {
+                "name": "result",
+                "node": "VarExpr"
+              },
+              "node": "BinOp",
+              "op": "<",
+              "right": {
+                "args": [
+                  {
+                    "name": "a",
+                    "node": "VarExpr"
+                  }
+                ],
+                "callee": "len",
+                "node": "CallExpr"
+              }
+            },
+            {
+              "left": {
+                "left": {
+                  "name": "result",
+                  "node": "VarExpr"
+                },
+                "node": "BinOp",
+                "op": ">=",
+                "right": {
+                  "node": "IntLit",
+                  "value": 0
+                }
+              },
+              "node": "BinOp",
+              "op": "==>",
+              "right": {
+                "left": {
+                  "index": {
+                    "name": "result",
+                    "node": "VarExpr"
+                  },
+                  "node": "IndexExpr",
+                  "target": {
+                    "name": "a",
+                    "node": "VarExpr"
+                  }
+                },
+                "node": "BinOp",
+                "op": "==",
+                "right": {
+                  "name": "target",
+                  "node": "VarExpr"
+                }
+              }
+            },
+            {
+              "left": {
+                "left": {
+                  "name": "result",
+                  "node": "VarExpr"
+                },
+                "node": "BinOp",
+                "op": "==",
+                "right": {
+                  "node": "UnaryOp",
+                  "op": "-",
+                  "operand": {
+                    "node": "IntLit",
+                    "value": 1
+                  }
+                }
+              },
+              "node": "BinOp",
+              "op": "==>",
+              "right": {
+                "binders": [
+                  [
+                    "k",
+                    {
+                      "name": "int",
+                      "node": "PrimitiveType"
+                    }
+                  ]
+                ],
+                "body": {
+                  "left": {
+                    "left": {
+                      "left": {
+                        "node": "IntLit",
+                        "value": 0
+                      },
+                      "node": "BinOp",
+                      "op": "<=",
+                      "right": {
+                        "name": "k",
+                        "node": "VarExpr"
+                      }
+                    },
+                    "node": "BinOp",
+                    "op": "&&",
+                    "right": {
+                      "left": {
+                        "name": "k",
+                        "node": "VarExpr"
+                      },
+                      "node": "BinOp",
+                      "op": "<",
+                      "right": {
+                        "args": [
+                          {
+                            "name": "a",
+                            "node": "VarExpr"
+                          }
+                        ],
+                        "callee": "len",
+                        "node": "CallExpr"
+                      }
+                    }
+                  },
+                  "node": "BinOp",
+                  "op": "==>",
+                  "right": {
+                    "left": {
+                      "index": {
+                        "name": "k",
+                        "node": "VarExpr"
+                      },
+                      "node": "IndexExpr",
+                      "target": {
+                        "name": "a",
+                        "node": "VarExpr"
+                      }
+                    },
+                    "node": "BinOp",
+                    "op": "!=",
+                    "right": {
+                      "name": "target",
+                      "node": "VarExpr"
+                    }
+                  }
+                },
+                "kind": "forall",
+                "node": "QuantifierExpr"
+              }
+            }
+          ],
+          "name": "binary_search",
+          "node": "FnContract",
+          "params": [
+            {
+              "mutable": false,
+              "name": "a",
+              "type": {
+                "elem": {
+                  "name": "i64",
+                  "node": "PrimitiveType"
+                },
+                "node": "ArrayType"
+              }
+            },
+            {
+              "mutable": false,
+              "name": "target",
+              "type": {
+                "name": "i64",
+                "node": "PrimitiveType"
+              }
+            }
+          ],
+          "requires": [
+            {
+              "args": [
+                {
+                  "name": "a",
+                  "node": "VarExpr"
+                }
+              ],
+              "callee": "is_sorted",
+              "node": "CallExpr"
+            }
+          ],
+          "return_type": {
+            "name": "int",
+            "node": "PrimitiveType"
+          }
+        },
+        "sha256": "c829431e1195d49b7a8dfe9a94b624f864369a279fbcfa5d7bc57a98a05e07dc"
+      }
+    },
+    "spec_fns": {
+      "is_sorted": {
+        "canonical": {
+          "body": {
+            "binders": [
+              [
+                "i",
+                {
+                  "name": "int",
+                  "node": "PrimitiveType"
+                }
+              ],
+              [
+                "j",
+                {
+                  "name": "int",
+                  "node": "PrimitiveType"
+                }
+              ]
+            ],
+            "body": {
+              "left": {
+                "left": {
+                  "left": {
+                    "left": {
+                      "node": "IntLit",
+                      "value": 0
+                    },
+                    "node": "BinOp",
+                    "op": "<=",
+                    "right": {
+                      "name": "i",
+                      "node": "VarExpr"
+                    }
+                  },
+                  "node": "BinOp",
+                  "op": "&&",
+                  "right": {
+                    "left": {
+                      "name": "i",
+                      "node": "VarExpr"
+                    },
+                    "node": "BinOp",
+                    "op": "<=",
+                    "right": {
+                      "name": "j",
+                      "node": "VarExpr"
+                    }
+                  }
+                },
+                "node": "BinOp",
+                "op": "&&",
+                "right": {
+                  "left": {
+                    "name": "j",
+                    "node": "VarExpr"
+                  },
+                  "node": "BinOp",
+                  "op": "<",
+                  "right": {
+                    "args": [
+                      {
+                        "name": "a",
+                        "node": "VarExpr"
+                      }
+                    ],
+                    "callee": "len",
+                    "node": "CallExpr"
+                  }
+                }
+              },
+              "node": "BinOp",
+              "op": "==>",
+              "right": {
+                "left": {
+                  "index": {
+                    "name": "i",
+                    "node": "VarExpr"
+                  },
+                  "node": "IndexExpr",
+                  "target": {
+                    "name": "a",
+                    "node": "VarExpr"
+                  }
+                },
+                "node": "BinOp",
+                "op": "<=",
+                "right": {
+                  "index": {
+                    "name": "j",
+                    "node": "VarExpr"
+                  },
+                  "node": "IndexExpr",
+                  "target": {
+                    "name": "a",
+                    "node": "VarExpr"
+                  }
+                }
+              }
+            },
+            "kind": "forall",
+            "node": "QuantifierExpr"
+          },
+          "ensures": [],
+          "name": "is_sorted",
+          "node": "SpecFnDecl",
+          "params": [
+            {
+              "mutable": false,
+              "name": "a",
+              "type": {
+                "elem": {
+                  "name": "i64",
+                  "node": "PrimitiveType"
+                },
+                "node": "ArrayType"
+              }
+            }
+          ],
+          "requires": [],
+          "return_type": {
+            "name": "bool",
+            "node": "PrimitiveType"
+          }
+        },
+        "sha256": "e464e28fbcbb485cd6de216aa94eb63481f0ca9514f30e4ef8d0bcbb6348b2a7"
+      }
+    },
+    "structs": {}
+  },
+  "schema_version": "zeta-lock-v0.1",
+  "spec_file": "binary_search.zeta.spec"
+}

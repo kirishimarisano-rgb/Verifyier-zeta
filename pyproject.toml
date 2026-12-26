@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "verifyier-zeta"
+version = "0.1.0"
+description = "Zeta v0.1: Mini Rust-like formal verification language frontend, contract auditor, AST anticheat monitor, and Z3 verifier"
+readme = "HANDOFF.md"
+requires-python = ">=3.12"
+dependencies = [
+    "z3-solver>=4.12.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+zeta = "zeta.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

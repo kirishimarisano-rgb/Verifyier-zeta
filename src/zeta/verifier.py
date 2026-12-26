@@ -1,0 +1,1297 @@
+"""Z3-based formal verifier with concrete counterexample generation for Zeta v0.1."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Optional
+
+import z3
+
+from zeta.anticheat import check_forbidden
+from zeta.ast_nodes import (
+    INT_BOUNDS,
+    SIGNED_FIXED_INT_TYPES,
+    ArrayLit,
+    ArrayType,
+    AssertStmt,
+    AssignStmt,
+    BinOp,
+    BoolLit,
+    CallExpr,
+    CastExpr,
+    Expr,
+    ExprStmt,
+    FieldExpr,
+    FnDecl,
+    IfExpr,
+    IfStmt,
+    IndexExpr,
+    IntLit,
+    LetStmt,
+    OldExpr,
+    PrimitiveType,
+    Program,
+    QuantifierExpr,
+    ReturnStmt,
+    Span,
+    SpecFnDecl,
+    Stmt,
+    StructDecl,
+    StructLit,
+    StructType,
+    TypeNode,
+    UnaryOp,
+    VarExpr,
+    WhileStmt,
+    is_fixed_int_type,
+    type_to_str,
+)
+from zeta.typecheck import TypeCheckError, typecheck_program
+
+
+@dataclass
+class VerificationFailure:
+    fn_name: str
+    rule: str
+    message: str
+    line: int
+    col: int
+    counterexample: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "function": self.fn_name,
+            "rule": self.rule,
+            "message": self.message,
+            "line": self.line,
+            "col": self.col,
+            "counterexample": self.counterexample,
+        }
+
+
+@dataclass
+class FunctionVerificationResult:
+    name: str
+    passed: bool
+    obligations_checked: int
+    failures: list[VerificationFailure] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "status": "PASS" if self.passed else "FAIL",
+            "obligations_checked": self.obligations_checked,
+            "failures": [f.to_dict() for f in self.failures],
+        }
+
+
+@dataclass
+class VerificationReport:
+    passed: bool
+    functions: list[FunctionVerificationResult] = field(default_factory=list)
+    errors: list[dict[str, Any]] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "status": "PASS" if self.passed else "FAIL",
+            "functions": [f.to_dict() for f in self.functions],
+            "errors": self.errors,
+        }
+
+
+# ---------------------------------------------------------------------------
+# Shared Z3 Type System & Expression Encoder (used by verifier.py & auditor.py)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class ArraySortInfo:
+    sort: z3.DatatypeSortRef
+    ctor: z3.FuncDeclRef
+    data_acc: z3.FuncDeclRef
+    len_acc: z3.FuncDeclRef
+    elem_sort: z3.SortRef
+
+
+@dataclass
+class StructSortInfo:
+    decl: StructDecl
+    sort: z3.DatatypeSortRef
+    ctor: z3.FuncDeclRef
+    accessors: dict[str, z3.FuncDeclRef]
+
+
+class Z3TypeRegistry:
+    """Builds and caches Z3 sorts for Zeta primitives, Array<T>, and structs."""
+
+    def __init__(self, structs: dict[str, StructDecl]) -> None:
+        self.structs = structs
+        self._array_sorts: dict[str, ArraySortInfo] = {}
+        self._struct_sorts: dict[str, StructSortInfo] = {}
+        self._fresh_counter = 0
+
+    def fresh_name(self, prefix: str) -> str:
+        self._fresh_counter += 1
+        return f"{prefix}_{self._fresh_counter}"
+
+    def z3_sort(self, t: TypeNode) -> z3.SortRef:
+        if isinstance(t, PrimitiveType):
+            if t.name == "bool":
+                return z3.BoolSort()
+            return z3.IntSort()
+        if isinstance(t, ArrayType):
+            return self.array_sort_info(t).sort
+        if isinstance(t, StructType):
+            return self.struct_sort_info(t.name).sort
+        raise TypeError(f"Unsupported type: {t!r}")
+
+    def array_sort_info(self, t: ArrayType) -> ArraySortInfo:
+        key = type_to_str(t)
+        if key in self._array_sorts:
+            return self._array_sorts[key]
+        elem_sort = self.z3_sort(t.elem)
+        safe_key = key.replace("<", "_").replace(">", "_").replace(" ", "")
+        dt = z3.Datatype(f"Zeta_{safe_key}_{id(self)}")
+        dt.declare("mk", ("data", z3.ArraySort(z3.IntSort(), elem_sort)), ("len", z3.IntSort()))
+        sort = dt.create()
+        info = ArraySortInfo(
+            sort=sort,
+            ctor=sort.mk,
+            data_acc=sort.data,
+            len_acc=sort.len,
+            elem_sort=elem_sort,
+        )
+        self._array_sorts[key] = info
+        return info
+
+    def struct_sort_info(self, name: str) -> StructSortInfo:
+        if name in self._struct_sorts:
+            return self._struct_sorts[name]
+        decl = self.structs[name]
+        field_sorts = [(f.name, self.z3_sort(f.type_ann)) for f in decl.fields]
+        dt = z3.Datatype(f"ZetaStruct_{name}_{id(self)}")
+        dt.declare(f"mk_{name}", *field_sorts)
+        sort = dt.create()
+        ctor = getattr(sort, f"mk_{name}")
+        accessors = {f.name: getattr(sort, f.name) for f in decl.fields}
+        info = StructSortInfo(decl=decl, sort=sort, ctor=ctor, accessors=accessors)
+        self._struct_sorts[name] = info
+        return info
+
+    def fresh_const(self, name: str, t: TypeNode) -> z3.ExprRef:
+        return z3.Const(name, self.z3_sort(t))
+
+    def default_value(self, t: TypeNode) -> z3.ExprRef:
+        if isinstance(t, PrimitiveType):
+            if t.name == "bool":
+                return z3.BoolVal(False)
+            return z3.IntVal(0)
+        if isinstance(t, ArrayType):
+            info = self.array_sort_info(t)
+            return info.ctor(z3.K(z3.IntSort(), self.default_value(t.elem)), z3.IntVal(0))
+        if isinstance(t, StructType):
+            sinfo = self.struct_sort_info(t.name)
+            return sinfo.ctor(*[self.default_value(f.type_ann) for f in sinfo.decl.fields])
+        raise TypeError(f"Unsupported type for default value: {t!r}")
+
+    def type_bounds(self, val: z3.ExprRef, t: TypeNode, *, include_array_quantifier: bool = True) -> list[z3.BoolRef]:
+        if isinstance(t, PrimitiveType):
+            if t.name in INT_BOUNDS:
+                lo, hi = INT_BOUNDS[t.name]
+                return [val >= lo, val <= hi]
+            return []
+        if isinstance(t, ArrayType):
+            info = self.array_sort_info(t)
+            arr_len = info.len_acc(val)
+            constraints: list[z3.BoolRef] = [arr_len >= 0]
+            if include_array_quantifier:
+                k = z3.Int(self.fresh_name("_k"))
+                sel = z3.Select(info.data_acc(val), k)
+                elem_bounds = self.type_bounds(sel, t.elem, include_array_quantifier=False)
+                if elem_bounds:
+                    constraints.append(
+                        z3.ForAll(
+                            [k],
+                            z3.Implies(z3.And(k >= 0, k < arr_len), z3.And(*elem_bounds)),
+                            patterns=[sel],
+                        )
+                    )
+            return constraints
+        if isinstance(t, StructType):
+            sinfo = self.struct_sort_info(t.name)
+            constraints = []
+            for f in sinfo.decl.fields:
+                constraints.extend(
+                    self.type_bounds(
+                        sinfo.accessors[f.name](val),
+                        f.type_ann,
+                        include_array_quantifier=include_array_quantifier,
+                    )
+                )
+            return constraints
+        return []
+
+    def extract_model_value(self, model: z3.ModelRef, val: z3.ExprRef, t: TypeNode, max_array_elems: int = 8) -> Any:
+        evaled = model.eval(val, model_completion=True)
+        if isinstance(t, PrimitiveType):
+            if t.name == "bool":
+                if z3.is_true(evaled):
+                    return True
+                if z3.is_false(evaled):
+                    return False
+                return str(evaled)
+            if z3.is_int_value(evaled):
+                return evaled.as_long()
+            return str(evaled)
+        if isinstance(t, ArrayType):
+            info = self.array_sort_info(t)
+            length_val = model.eval(info.len_acc(val), model_completion=True)
+            length = length_val.as_long() if z3.is_int_value(length_val) else str(length_val)
+            data_expr = info.data_acc(val)
+            sample: list[Any] = []
+            if isinstance(length, int) and length >= 0:
+                show_n = min(length, max_array_elems)
+                for idx in range(show_n):
+                    el = self.extract_model_value(model, z3.Select(data_expr, z3.IntVal(idx)), t.elem, max_array_elems=4)
+                    sample.append(el)
+                if length > max_array_elems:
+                    sample.append(f"... ({length - max_array_elems} more)")
+            return {"len": length, "elements": sample}
+        if isinstance(t, StructType):
+            sinfo = self.struct_sort_info(t.name)
+            return {
+                f.name: self.extract_model_value(model, sinfo.accessors[f.name](val), f.type_ann, max_array_elems=max_array_elems)
+                for f in sinfo.decl.fields
+            }
+        return str(evaled)
+
+
+def z3_trunc_div(a: z3.ArithRef, b: z3.ArithRef, signed: bool) -> z3.ArithRef:
+    if not signed:
+        return a / b
+    return z3.If(
+        a >= 0,
+        z3.If(b > 0, a / b, -(a / (-b))),
+        z3.If(b > 0, -((-a) / b), (-a) / (-b)),
+    )
+
+
+def z3_trunc_rem(a: z3.ArithRef, b: z3.ArithRef, signed: bool) -> z3.ArithRef:
+    if not signed:
+        return a % b
+    q = z3_trunc_div(a, b, signed=True)
+    return a - b * q
+
+
+# ---------------------------------------------------------------------------
+# Symbolic Execution State & Obligation
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class SymState:
+    env: dict[str, z3.ExprRef]
+    types: dict[str, TypeNode]
+    path_conds: list[z3.BoolRef]
+    tracked: dict[str, tuple[z3.ExprRef, TypeNode]]
+    returned: bool = False
+
+    def clone(self) -> SymState:
+        return SymState(
+            env=dict(self.env),
+            types=dict(self.types),
+            path_conds=list(self.path_conds),
+            tracked=dict(self.tracked),
+            returned=self.returned,
+        )
+
+
+@dataclass
+class ProofObligation:
+    fn_name: str
+    rule: str
+    message: str
+    line: int
+    col: int
+    condition: z3.BoolRef
+    assumptions: list[z3.BoolRef]
+    tracked: dict[str, tuple[z3.ExprRef, TypeNode]]
+
+
+# ---------------------------------------------------------------------------
+# Pure Spec Expression Evaluator (shared with auditor.py)
+# ---------------------------------------------------------------------------
+
+
+def eval_spec_expr(
+    expr: Expr,
+    env: dict[str, z3.ExprRef],
+    old_env: dict[str, z3.ExprRef],
+    types: dict[str, TypeNode],
+    reg: Z3TypeRegistry,
+    spec_fns: dict[str, SpecFnDecl],
+) -> z3.ExprRef:
+    """Evaluate a pure specification expression into a Z3 expression."""
+    if isinstance(expr, IntLit):
+        return z3.IntVal(expr.value)
+    if isinstance(expr, BoolLit):
+        return z3.BoolVal(expr.value)
+    if isinstance(expr, VarExpr):
+        return env[expr.name]
+    if isinstance(expr, OldExpr):
+        return eval_spec_expr(expr.expr, old_env, old_env, types, reg, spec_fns)
+    if isinstance(expr, CastExpr):
+        return eval_spec_expr(expr.expr, env, old_env, types, reg, spec_fns)
+    if isinstance(expr, UnaryOp):
+        v = eval_spec_expr(expr.operand, env, old_env, types, reg, spec_fns)
+        if expr.op == "-":
+            return -v
+        if expr.op == "!":
+            return z3.Not(v)
+        raise ValueError(f"Unknown unary op: {expr.op}")
+    if isinstance(expr, BinOp):
+        l = eval_spec_expr(expr.left, env, old_env, types, reg, spec_fns)
+        r = eval_spec_expr(expr.right, env, old_env, types, reg, spec_fns)
+        op = expr.op
+        if op == "+":
+            return l + r
+        if op == "-":
+            return l - r
+        if op == "*":
+            return l * r
+        if op == "/":
+            return l / r
+        if op == "%":
+            return l % r
+        if op == "==":
+            return l == r
+        if op == "!=":
+            return l != r
+        if op == "<":
+            return l < r
+        if op == "<=":
+            return l <= r
+        if op == ">":
+            return l > r
+        if op == ">=":
+            return l >= r
+        if op == "&&":
+            return z3.And(l, r)
+        if op == "||":
+            return z3.Or(l, r)
+        if op == "==>":
+            return z3.Implies(l, r)
+        raise ValueError(f"Unknown binop: {op}")
+    if isinstance(expr, IndexExpr):
+        arr_t = _expr_type(expr.target, types, reg.structs, spec_fns)
+        assert isinstance(arr_t, ArrayType)
+        info = reg.array_sort_info(arr_t)
+        arr_val = eval_spec_expr(expr.target, env, old_env, types, reg, spec_fns)
+        idx_val = eval_spec_expr(expr.index, env, old_env, types, reg, spec_fns)
+        return z3.Select(info.data_acc(arr_val), idx_val)
+    if isinstance(expr, FieldExpr):
+        obj_t = _expr_type(expr.target, types, reg.structs, spec_fns)
+        assert isinstance(obj_t, StructType)
+        sinfo = reg.struct_sort_info(obj_t.name)
+        obj_val = eval_spec_expr(expr.target, env, old_env, types, reg, spec_fns)
+        return sinfo.accessors[expr.field](obj_val)
+    if isinstance(expr, StructLit):
+        sinfo = reg.struct_sort_info(expr.struct_name)
+        fmap = {fname: eval_spec_expr(fval, env, old_env, types, reg, spec_fns) for fname, fval in expr.fields}
+        return sinfo.ctor(*[fmap[f.name] for f in sinfo.decl.fields])
+    if isinstance(expr, ArrayLit):
+        at = expr.inferred_type
+        assert isinstance(at, ArrayType)
+        info = reg.array_sort_info(at)
+        data = z3.K(z3.IntSort(), reg.default_value(at.elem))
+        for i, el in enumerate(expr.elements):
+            data = z3.Store(data, z3.IntVal(i), eval_spec_expr(el, env, old_env, types, reg, spec_fns))
+        return info.ctor(data, z3.IntVal(len(expr.elements)))
+    if isinstance(expr, CallExpr):
+        if expr.callee == "len":
+            arr_t = _expr_type(expr.args[0], types, reg.structs, spec_fns)
+            assert isinstance(arr_t, ArrayType)
+            info = reg.array_sort_info(arr_t)
+            arr_val = eval_spec_expr(expr.args[0], env, old_env, types, reg, spec_fns)
+            return info.len_acc(arr_val)
+        if expr.callee in spec_fns:
+            sfn = spec_fns[expr.callee]
+            arg_vals = [eval_spec_expr(a, env, old_env, types, reg, spec_fns) for a in expr.args]
+            s_env = {p.name: v for p, v in zip(sfn.params, arg_vals)}
+            s_types = {p.name: p.type_ann for p in sfn.params}
+            return eval_spec_expr(sfn.body, s_env, s_env, s_types, reg, spec_fns)
+        raise ValueError(f"Unsupported spec call: {expr.callee}")
+    if isinstance(expr, QuantifierExpr):
+        q_vars: list[z3.ExprRef] = []
+        q_bounds: list[z3.BoolRef] = []
+        q_env = dict(env)
+        q_old = dict(old_env)
+        q_types = dict(types)
+        for bname, btype in expr.binders:
+            qv = reg.fresh_const(reg.fresh_name(f"q_{bname}"), btype)
+            q_vars.append(qv)
+            q_bounds.extend(reg.type_bounds(qv, btype))
+            q_env[bname] = qv
+            q_old[bname] = qv
+            q_types[bname] = btype
+        body_z3 = eval_spec_expr(expr.body, q_env, q_old, q_types, reg, spec_fns)
+        if expr.kind == "forall":
+            if q_bounds:
+                body_z3 = z3.Implies(z3.And(*q_bounds), body_z3)
+            return z3.ForAll(q_vars, body_z3)
+        else:
+            if q_bounds:
+                body_z3 = z3.And(*q_bounds, body_z3)
+            return z3.Exists(q_vars, body_z3)
+    if isinstance(expr, IfExpr):
+        c = eval_spec_expr(expr.cond, env, old_env, types, reg, spec_fns)
+        t = eval_spec_expr(expr.then_expr, env, old_env, types, reg, spec_fns)
+        e = eval_spec_expr(expr.else_expr, env, old_env, types, reg, spec_fns)
+        return z3.If(c, t, e)
+    raise TypeError(f"Unsupported spec expression: {expr!r}")
+
+
+def _expr_type(
+    expr: Expr,
+    types: dict[str, TypeNode],
+    structs: dict[str, StructDecl],
+    spec_fns: dict[str, SpecFnDecl],
+) -> TypeNode:
+    inferred = getattr(expr, "inferred_type", None)
+    if inferred is not None:
+        return inferred
+    if isinstance(expr, VarExpr) and expr.name in types:
+        return types[expr.name]
+    if isinstance(expr, OldExpr):
+        return _expr_type(expr.expr, types, structs, spec_fns)
+    if isinstance(expr, FieldExpr):
+        obj_t = _expr_type(expr.target, types, structs, spec_fns)
+        assert isinstance(obj_t, StructType)
+        for f in structs[obj_t.name].fields:
+            if f.name == expr.field:
+                return f.type_ann
+    if isinstance(expr, IndexExpr):
+        arr_t = _expr_type(expr.target, types, structs, spec_fns)
+        assert isinstance(arr_t, ArrayType)
+        return arr_t.elem
+    if isinstance(expr, CallExpr):
+        if expr.callee == "len":
+            return PrimitiveType("int", expr.span)
+        if expr.callee in spec_fns:
+            return spec_fns[expr.callee].return_type
+    return PrimitiveType("int", expr.span)
+
+
+# ---------------------------------------------------------------------------
+# Verifier
+# ---------------------------------------------------------------------------
+
+
+class Verifier:
+    def __init__(self, program: Program, timeout_ms: int = 5000) -> None:
+        self.program = program
+        self.timeout_ms = timeout_ms
+        self.structs: dict[str, StructDecl] = {}
+        self.spec_fns: dict[str, SpecFnDecl] = {}
+        self.fns: dict[str, FnDecl] = {}
+        self.reg: Optional[Z3TypeRegistry] = None
+        self._current_fn: Optional[FnDecl] = None
+        self._old_env: dict[str, z3.ExprRef] = {}
+        self._obligations: list[ProofObligation] = []
+
+    def verify(self) -> VerificationReport:
+        # Defense-in-depth: block forbidden constructs even if verifier called directly
+        forbidden = check_forbidden(self.program)
+        if forbidden:
+            return VerificationReport(
+                passed=False,
+                errors=[v.to_dict() for v in forbidden],
+            )
+
+        try:
+            checker = typecheck_program(self.program)
+        except TypeCheckError as exc:
+            return VerificationReport(
+                passed=False,
+                errors=[{"rule": "TYPE_ERROR", **e.to_dict()} for e in exc.errors],
+            )
+
+        self.structs = checker.structs
+        self.spec_fns = checker.spec_fns
+        self.fns = checker.fns
+        self.reg = Z3TypeRegistry(self.structs)
+
+        # Soundness check: reject body-less fn declarations in implementation files (prevents axiom injection)
+        unimplemented = [fn for fn in self.fns.values() if fn.body is None]
+        if unimplemented:
+            return VerificationReport(
+                passed=False,
+                errors=[
+                    {
+                        "rule": "UNIMPLEMENTED_FUNCTION",
+                        "message": f"Function '{fn.name}' has no body; body-less declarations are forbidden in verified implementations",
+                        "line": fn.span.line,
+                        "col": fn.span.col,
+                    }
+                    for fn in unimplemented
+                ],
+            )
+
+        # Soundness check: disallow direct/mutual recursion in fn (unmeasured recursion could prove false)
+        rec_cycles = self._find_fn_recursion_cycles()
+        if rec_cycles:
+            return VerificationReport(
+                passed=False,
+                errors=[
+                    {
+                        "rule": "UNSUPPORTED_RECURSION",
+                        "message": f"Recursive function call cycle involving '{name}' is not supported in v0.1 (would bypass termination soundness)",
+                        "line": self.fns[name].span.line,
+                        "col": self.fns[name].span.col,
+                    }
+                    for name in rec_cycles
+                ],
+            )
+
+        fn_results: list[FunctionVerificationResult] = []
+        all_passed = True
+
+        for fn in self.fns.values():
+            if fn.body is None:
+                continue
+            res = self._verify_function(fn)
+            fn_results.append(res)
+            if not res.passed:
+                all_passed = False
+
+        return VerificationReport(passed=all_passed, functions=fn_results)
+
+    def _find_fn_recursion_cycles(self) -> list[str]:
+        graph: dict[str, set[str]] = {}
+        for name, fn in self.fns.items():
+            callees: set[str] = set()
+            if fn.body is not None:
+                self._collect_fn_calls_stmts(fn.body, callees)
+            graph[name] = callees
+
+        visiting: set[str] = set()
+        visited: set[str] = set()
+        cyclic: list[str] = []
+
+        def dfs(u: str) -> None:
+            if u in visiting:
+                if u not in cyclic:
+                    cyclic.append(u)
+                return
+            if u in visited:
+                return
+            visiting.add(u)
+            for v in graph.get(u, set()):
+                dfs(v)
+            visiting.remove(u)
+            visited.add(u)
+
+        for name in self.fns:
+            dfs(name)
+        return cyclic
+
+    def _collect_fn_calls_stmts(self, stmts: list[Stmt], out: set[str]) -> None:
+        for s in stmts:
+            if isinstance(s, LetStmt):
+                self._collect_fn_calls_expr(s.value, out)
+            elif isinstance(s, AssignStmt):
+                self._collect_fn_calls_expr(s.target, out)
+                self._collect_fn_calls_expr(s.value, out)
+            elif isinstance(s, IfStmt):
+                self._collect_fn_calls_expr(s.cond, out)
+                self._collect_fn_calls_stmts(s.then_block, out)
+                if s.else_block:
+                    self._collect_fn_calls_stmts(s.else_block, out)
+            elif isinstance(s, WhileStmt):
+                self._collect_fn_calls_expr(s.cond, out)
+                self._collect_fn_calls_stmts(s.body, out)
+            elif isinstance(s, ReturnStmt) and s.value is not None:
+                self._collect_fn_calls_expr(s.value, out)
+            elif isinstance(s, ExprStmt):
+                self._collect_fn_calls_expr(s.expr, out)
+
+    def _collect_fn_calls_expr(self, e: Expr, out: set[str]) -> None:
+        if isinstance(e, CallExpr):
+            if e.callee in self.fns:
+                out.add(e.callee)
+            for a in e.args:
+                self._collect_fn_calls_expr(a, out)
+        elif isinstance(e, BinOp):
+            self._collect_fn_calls_expr(e.left, out)
+            self._collect_fn_calls_expr(e.right, out)
+        elif isinstance(e, UnaryOp):
+            self._collect_fn_calls_expr(e.operand, out)
+        elif isinstance(e, IndexExpr):
+            self._collect_fn_calls_expr(e.target, out)
+            self._collect_fn_calls_expr(e.index, out)
+        elif isinstance(e, FieldExpr):
+            self._collect_fn_calls_expr(e.target, out)
+        elif isinstance(e, StructLit):
+            for _, v in e.fields:
+                self._collect_fn_calls_expr(v, out)
+        elif isinstance(e, ArrayLit):
+            for el in e.elements:
+                self._collect_fn_calls_expr(el, out)
+        elif isinstance(e, CastExpr):
+            self._collect_fn_calls_expr(e.expr, out)
+        elif isinstance(e, IfExpr):
+            self._collect_fn_calls_expr(e.cond, out)
+            self._collect_fn_calls_expr(e.then_expr, out)
+            self._collect_fn_calls_expr(e.else_expr, out)
+
+    # ------------------------------------------------------------------
+    # Single-Function Verification
+    # ------------------------------------------------------------------
+
+    def _verify_function(self, fn: FnDecl) -> FunctionVerificationResult:
+        assert self.reg is not None
+        assert fn.body is not None
+
+        self._current_fn = fn
+        self._obligations = []
+
+        env: dict[str, z3.ExprRef] = {}
+        types: dict[str, TypeNode] = {}
+        path_conds: list[z3.BoolRef] = []
+        tracked: dict[str, tuple[z3.ExprRef, TypeNode]] = {}
+
+        for p in fn.params:
+            zv = self.reg.fresh_const(p.name, p.type_ann)
+            env[p.name] = zv
+            types[p.name] = p.type_ann
+            tracked[p.name] = (zv, p.type_ann)
+            path_conds.extend(self.reg.type_bounds(zv, p.type_ann))
+
+        self._old_env = dict(env)
+
+        # Assume requires clauses
+        for req in fn.requires:
+            req_z3 = eval_spec_expr(req, env, self._old_env, types, self.reg, self.spec_fns)
+            path_conds.append(req_z3)
+
+        init_state = SymState(env=env, types=types, path_conds=path_conds, tracked=tracked)
+        end_states = self._exec_block(fn.body, [init_state])
+
+        # Void fallthrough postcondition check
+        is_void = isinstance(fn.return_type, PrimitiveType) and fn.return_type.name == "void"
+        if is_void:
+            for st in end_states:
+                if not st.returned:
+                    self._check_ensures(st, None, fn.span)
+
+        # Solve all collected obligations
+        failures: list[VerificationFailure] = []
+        for ob in self._obligations:
+            fail = self._solve_obligation(ob)
+            if fail is not None:
+                failures.append(fail)
+
+        return FunctionVerificationResult(
+            name=fn.name,
+            passed=len(failures) == 0,
+            obligations_checked=len(self._obligations),
+            failures=failures,
+        )
+
+    def _add_obligation(
+        self,
+        rule: str,
+        message: str,
+        span: Span,
+        condition: z3.BoolRef,
+        state: SymState,
+        extra_conds: Optional[list[z3.BoolRef]] = None,
+    ) -> None:
+        assert self._current_fn is not None
+        assumptions = list(state.path_conds)
+        if extra_conds:
+            assumptions.extend(extra_conds)
+        self._obligations.append(
+            ProofObligation(
+                fn_name=self._current_fn.name,
+                rule=rule,
+                message=message,
+                line=span.line,
+                col=span.col,
+                condition=condition,
+                assumptions=assumptions,
+                tracked=dict(state.tracked),
+            )
+        )
+
+    def _solve_obligation(self, ob: ProofObligation) -> Optional[VerificationFailure]:
+        assert self.reg is not None
+        solver = z3.Solver()
+        solver.set("timeout", self.timeout_ms)
+        for a in ob.assumptions:
+            solver.add(a)
+        solver.add(z3.Not(ob.condition))
+
+        res = solver.check()
+        if res == z3.unsat:
+            return None
+
+        if res == z3.sat:
+            model = solver.model()
+            ce: dict[str, Any] = {}
+            for name, (z3_val, tnode) in ob.tracked.items():
+                ce[name] = self.reg.extract_model_value(model, z3_val, tnode)
+            return VerificationFailure(
+                fn_name=ob.fn_name,
+                rule=ob.rule,
+                message=ob.message,
+                line=ob.line,
+                col=ob.col,
+                counterexample=ce,
+            )
+
+        # Never treat unknown as PASS!
+        return VerificationFailure(
+            fn_name=ob.fn_name,
+            rule=f"{ob.rule}_unknown",
+            message=f"{ob.message} (Z3 returned unknown: {solver.reason_unknown()})",
+            line=ob.line,
+            col=ob.col,
+            counterexample={"_solver_reason": solver.reason_unknown()},
+        )
+
+    def _check_ensures(self, state: SymState, ret_val: Optional[z3.ExprRef], span: Span) -> None:
+        assert self._current_fn is not None and self.reg is not None
+        # Only function parameters (post-state for mut params, entry-state for immutable params) and `result` are visible in ensures.
+        ens_env: dict[str, z3.ExprRef] = {}
+        ens_types: dict[str, TypeNode] = {}
+        for p in self._current_fn.params:
+            ens_env[p.name] = state.env[p.name] if p.mutable else self._old_env[p.name]
+            ens_types[p.name] = p.type_ann
+        ens_state = state.clone()
+        if ret_val is not None:
+            ens_env["result"] = ret_val
+            ens_types["result"] = self._current_fn.return_type
+            ens_state.tracked["result"] = (ret_val, self._current_fn.return_type)
+
+        for idx, ens in enumerate(self._current_fn.ensures, start=1):
+            ens_z3 = eval_spec_expr(ens, ens_env, self._old_env, ens_types, self.reg, self.spec_fns)
+            self._add_obligation(
+                rule="postcondition",
+                message=f"Postcondition #{idx} of '{self._current_fn.name}' may not hold",
+                span=ens.span,
+                condition=ens_z3,
+                state=ens_state,
+            )
+
+    # ------------------------------------------------------------------
+    # Statement Symbolic Execution
+    # ------------------------------------------------------------------
+
+    def _exec_block(self, stmts: list[Stmt], states: list[SymState]) -> list[SymState]:
+        # Track outer variable bindings so inner `let` bindings do not leak or overwrite shadowed outer vars
+        outer_snapshots: list[tuple[dict[str, z3.ExprRef], dict[str, TypeNode]]] = [
+            (dict(st.env), dict(st.types)) for st in states
+        ]
+        # Track which names were newly declared via LetStmt inside this block
+        declared_in_block: set[str] = {s.name for s in stmts if isinstance(s, LetStmt)}
+
+        current = states
+        for stmt in stmts:
+            next_states: list[SymState] = []
+            for st in current:
+                if st.returned:
+                    next_states.append(st)
+                else:
+                    next_states.extend(self._exec_stmt(stmt, st))
+            current = next_states
+
+        if declared_in_block and outer_snapshots:
+            # Restore shadowed outer names and drop block-local names on non-returned states
+            base_env, base_types = outer_snapshots[0]
+            for st in current:
+                if st.returned:
+                    continue
+                for name in declared_in_block:
+                    if name in base_env:
+                        st.env[name] = base_env[name]
+                        st.types[name] = base_types[name]
+                    else:
+                        st.env.pop(name, None)
+                        st.types.pop(name, None)
+        return current
+
+    def _exec_stmt(self, stmt: Stmt, state: SymState) -> list[SymState]:
+        assert self.reg is not None
+
+        if isinstance(stmt, LetStmt):
+            val_z3 = self._eval_exec_expr(stmt.value, state)
+            var_type = stmt.inferred_type or stmt.type_ann or PrimitiveType("int", stmt.span)
+            state.env[stmt.name] = val_z3
+            state.types[stmt.name] = var_type
+            state.tracked[stmt.name] = (val_z3, var_type)
+            return [state]
+
+        if isinstance(stmt, AssignStmt):
+            val_z3 = self._eval_exec_expr(stmt.value, state)
+            self._assign_target(stmt.target, val_z3, state)
+            return [state]
+
+        if isinstance(stmt, IfStmt):
+            cond_z3 = self._eval_exec_expr(stmt.cond, state)
+            then_st = state.clone()
+            then_st.path_conds.append(cond_z3)
+            then_out = self._exec_block(stmt.then_block, [then_st])
+
+            else_st = state.clone()
+            else_st.path_conds.append(z3.Not(cond_z3))
+            if stmt.else_block is not None:
+                else_out = self._exec_block(stmt.else_block, [else_st])
+            else:
+                else_out = [else_st]
+            return then_out + else_out
+
+        if isinstance(stmt, WhileStmt):
+            return self._exec_while(stmt, state)
+
+        if isinstance(stmt, AssertStmt):
+            cond_z3 = eval_spec_expr(stmt.expr, state.env, self._old_env, state.types, self.reg, self.spec_fns)
+            self._add_obligation(
+                rule="assert",
+                message="Assertion may fail",
+                span=stmt.span,
+                condition=cond_z3,
+                state=state,
+            )
+            state.path_conds.append(cond_z3)
+            return [state]
+
+        if isinstance(stmt, ReturnStmt):
+            ret_val = self._eval_exec_expr(stmt.value, state) if stmt.value is not None else None
+            self._check_ensures(state, ret_val, stmt.span)
+            state.returned = True
+            return [state]
+
+        if isinstance(stmt, ExprStmt):
+            self._eval_exec_expr(stmt.expr, state)
+            return [state]
+
+        return [state]
+
+    def _assign_target(self, target: Expr, new_val: z3.ExprRef, state: SymState) -> None:
+        assert self.reg is not None
+        if isinstance(target, VarExpr):
+            state.env[target.name] = new_val
+            if target.name in state.types:
+                state.tracked[target.name] = (new_val, state.types[target.name])
+            return
+
+        if isinstance(target, IndexExpr):
+            arr_val = self._eval_exec_expr(target.target, state)
+            idx_val = self._eval_exec_expr(target.index, state)
+            arr_t = _expr_type(target.target, state.types, self.structs, self.spec_fns)
+            assert isinstance(arr_t, ArrayType)
+            info = self.reg.array_sort_info(arr_t)
+            arr_len = info.len_acc(arr_val)
+            self._add_obligation(
+                rule="array_bounds",
+                message="Array index write may be out of bounds (requires 0 <= index < len(array))",
+                span=target.span,
+                condition=z3.And(idx_val >= 0, idx_val < arr_len),
+                state=state,
+            )
+            updated_arr = info.ctor(z3.Store(info.data_acc(arr_val), idx_val, new_val), arr_len)
+            self._assign_target(target.target, updated_arr, state)
+            return
+
+        if isinstance(target, FieldExpr):
+            obj_val = self._eval_exec_expr(target.target, state)
+            obj_t = _expr_type(target.target, state.types, self.structs, self.spec_fns)
+            assert isinstance(obj_t, StructType)
+            sinfo = self.reg.struct_sort_info(obj_t.name)
+            field_vals = [
+                new_val if f.name == target.field else sinfo.accessors[f.name](obj_val)
+                for f in sinfo.decl.fields
+            ]
+            updated_obj = sinfo.ctor(*field_vals)
+            self._assign_target(target.target, updated_obj, state)
+            return
+
+        raise ValueError(f"Unsupported assignment target: {target!r}")
+
+    # ------------------------------------------------------------------
+    # While Loop Verification (Invariant + Decreases + Havoc)
+    # ------------------------------------------------------------------
+
+    def _collect_modified_vars(self, stmts: list[Stmt], out: set[str]) -> None:
+        for s in stmts:
+            if isinstance(s, AssignStmt):
+                root = self._root_var(s.target)
+                if root is not None:
+                    out.add(root)
+            elif isinstance(s, IfStmt):
+                self._collect_modified_vars(s.then_block, out)
+                if s.else_block:
+                    self._collect_modified_vars(s.else_block, out)
+            elif isinstance(s, WhileStmt):
+                self._collect_modified_vars(s.body, out)
+            elif isinstance(s, ExprStmt):
+                self._collect_mut_call_args(s.expr, out)
+            elif isinstance(s, LetStmt):
+                self._collect_mut_call_args(s.value, out)
+
+    def _collect_mut_call_args(self, expr: Expr, out: set[str]) -> None:
+        if isinstance(expr, CallExpr) and expr.callee in self.fns:
+            fn = self.fns[expr.callee]
+            for arg, param in zip(expr.args, fn.params):
+                if param.mutable and isinstance(arg, VarExpr):
+                    out.add(arg.name)
+            for a in expr.args:
+                self._collect_mut_call_args(a, out)
+        elif isinstance(expr, BinOp):
+            self._collect_mut_call_args(expr.left, out)
+            self._collect_mut_call_args(expr.right, out)
+        elif isinstance(expr, UnaryOp):
+            self._collect_mut_call_args(expr.operand, out)
+
+    def _root_var(self, target: Expr) -> Optional[str]:
+        if isinstance(target, VarExpr):
+            return target.name
+        if isinstance(target, (IndexExpr, FieldExpr)):
+            return self._root_var(target.target)
+        return None
+
+    def _havoc_state(self, base: SymState, mod_vars: set[str], suffix: str) -> SymState:
+        assert self.reg is not None
+        st = base.clone()
+        for v in sorted(mod_vars):
+            if v in st.env and v in st.types:
+                fresh = self.reg.fresh_const(self.reg.fresh_name(f"{v}_{suffix}"), st.types[v])
+                st.env[v] = fresh
+                st.tracked[v] = (fresh, st.types[v])
+                st.path_conds.extend(self.reg.type_bounds(fresh, st.types[v]))
+        return st
+
+    def _exec_while(self, stmt: WhileStmt, state: SymState) -> list[SymState]:
+        assert self.reg is not None
+
+        # 0. Enforce presence of decreases clause for termination soundness
+        if stmt.decreases is None:
+            self._add_obligation(
+                rule="loop_decreases_missing",
+                message="while loop must declare a 'decreases { ... }' clause to prove termination",
+                span=stmt.span,
+                condition=z3.BoolVal(False),
+                state=state,
+            )
+
+        # 1. Check loop invariants on entry
+        for idx, inv in enumerate(stmt.invariants, start=1):
+            inv_entry = eval_spec_expr(inv, state.env, self._old_env, state.types, self.reg, self.spec_fns)
+            self._add_obligation(
+                rule="loop_invariant_entry",
+                message=f"Loop invariant #{idx} may not hold on loop entry",
+                span=inv.span,
+                condition=inv_entry,
+                state=state,
+            )
+
+        # Find all existing variables modified by the loop body
+        mod_vars: set[str] = set()
+        self._collect_modified_vars(stmt.body, mod_vars)
+        mod_vars = {v for v in mod_vars if v in state.env}
+
+        # 2. Arbitrary iteration state: havoc modified vars & assume invariants
+        iter_state = self._havoc_state(state, mod_vars, "loop")
+        for inv in stmt.invariants:
+            inv_iter = eval_spec_expr(inv, iter_state.env, self._old_env, iter_state.types, self.reg, self.spec_fns)
+            iter_state.path_conds.append(inv_iter)
+
+        # Evaluate loop condition (safety checks inside cond must hold under invariant!)
+        cond_iter = self._eval_exec_expr(stmt.cond, iter_state)
+        iter_state.path_conds.append(cond_iter)
+
+        # 3. Check decreases >= 0 at start of arbitrary iteration
+        d_before: Optional[z3.ExprRef] = None
+        if stmt.decreases is not None:
+            d_before = eval_spec_expr(stmt.decreases, iter_state.env, self._old_env, iter_state.types, self.reg, self.spec_fns)
+            self._add_obligation(
+                rule="loop_decreases_nonneg",
+                message="Loop termination measure 'decreases' may be negative while loop condition holds",
+                span=stmt.decreases.span,
+                condition=d_before >= 0,
+                state=iter_state,
+            )
+
+        # 4. Execute loop body symbolically
+        body_end_states = self._exec_block(stmt.body, [iter_state])
+
+        # 5. For non-returning body paths, verify invariant preservation and strict decrease
+        for end_st in body_end_states:
+            if end_st.returned:
+                continue
+            for idx, inv in enumerate(stmt.invariants, start=1):
+                inv_after = eval_spec_expr(inv, end_st.env, self._old_env, end_st.types, self.reg, self.spec_fns)
+                self._add_obligation(
+                    rule="loop_invariant_preserve",
+                    message=f"Loop invariant #{idx} may not be preserved by loop body",
+                    span=inv.span,
+                    condition=inv_after,
+                    state=end_st,
+                )
+            if stmt.decreases is not None and d_before is not None:
+                d_after = eval_spec_expr(stmt.decreases, end_st.env, self._old_env, end_st.types, self.reg, self.spec_fns)
+                self._add_obligation(
+                    rule="loop_decreases_strict",
+                    message="Loop termination measure 'decreases' does not strictly decrease on every iteration",
+                    span=stmt.decreases.span,
+                    condition=d_after < d_before,
+                    state=end_st,
+                )
+
+        # 6. Post-loop exit state: havoc modified vars, assume invariants AND !cond
+        exit_state = self._havoc_state(state, mod_vars, "after")
+        for inv in stmt.invariants:
+            inv_exit = eval_spec_expr(inv, exit_state.env, self._old_env, exit_state.types, self.reg, self.spec_fns)
+            exit_state.path_conds.append(inv_exit)
+        cond_exit = eval_spec_expr(stmt.cond, exit_state.env, self._old_env, exit_state.types, self.reg, self.spec_fns)
+        exit_state.path_conds.append(z3.Not(cond_exit))
+        return [exit_state]
+
+    # ------------------------------------------------------------------
+    # Executable Expression Evaluation (with Safety Checks & Short-Circuit)
+    # ------------------------------------------------------------------
+
+    def _eval_exec_expr(
+        self,
+        expr: Expr,
+        state: SymState,
+        extra_conds: Optional[list[z3.BoolRef]] = None,
+    ) -> z3.ExprRef:
+        assert self.reg is not None
+        ec = list(extra_conds) if extra_conds else []
+
+        if isinstance(expr, IntLit):
+            return z3.IntVal(expr.value)
+
+        if isinstance(expr, BoolLit):
+            return z3.BoolVal(expr.value)
+
+        if isinstance(expr, VarExpr):
+            return state.env[expr.name]
+
+        if isinstance(expr, CastExpr):
+            v = self._eval_exec_expr(expr.expr, state, ec)
+            if is_fixed_int_type(expr.target_type):
+                assert isinstance(expr.target_type, PrimitiveType)
+                lo, hi = INT_BOUNDS[expr.target_type.name]
+                self._add_obligation(
+                    rule="int_overflow",
+                    message=f"Cast to {expr.target_type.name} may overflow [{lo}, {hi}]",
+                    span=expr.span,
+                    condition=z3.And(v >= lo, v <= hi),
+                    state=state,
+                    extra_conds=ec,
+                )
+            return v
+
+        if isinstance(expr, UnaryOp):
+            v = self._eval_exec_expr(expr.operand, state, ec)
+            if expr.op == "!":
+                return z3.Not(v)
+            if expr.op == "-":
+                res = -v
+                t = expr.inferred_type
+                if t is not None and is_fixed_int_type(t):
+                    assert isinstance(t, PrimitiveType)
+                    lo, hi = INT_BOUNDS[t.name]
+                    self._add_obligation(
+                        rule="int_overflow",
+                        message=f"Unary negation overflow for {t.name} (must stay within [{lo}, {hi}])",
+                        span=expr.span,
+                        condition=z3.And(res >= lo, res <= hi),
+                        state=state,
+                        extra_conds=ec,
+                    )
+                return res
+            raise ValueError(f"Unknown unary op: {expr.op}")
+
+        if isinstance(expr, BinOp):
+            op = expr.op
+            # Short-circuit boolean operators propagate guards to RHS safety checks!
+            if op == "&&":
+                l = self._eval_exec_expr(expr.left, state, ec)
+                r = self._eval_exec_expr(expr.right, state, ec + [l])
+                return z3.And(l, r)
+            if op == "||":
+                l = self._eval_exec_expr(expr.left, state, ec)
+                r = self._eval_exec_expr(expr.right, state, ec + [z3.Not(l)])
+                return z3.Or(l, r)
+
+            l = self._eval_exec_expr(expr.left, state, ec)
+            r = self._eval_exec_expr(expr.right, state, ec)
+
+            if op in ("+", "-", "*"):
+                res = l + r if op == "+" else (l - r if op == "-" else l * r)
+                t = expr.inferred_type
+                if t is not None and is_fixed_int_type(t):
+                    assert isinstance(t, PrimitiveType)
+                    lo, hi = INT_BOUNDS[t.name]
+                    self._add_obligation(
+                        rule="int_overflow",
+                        message=f"Fixed-width integer overflow on '{op}' for {t.name} (must stay within [{lo}, {hi}])",
+                        span=expr.span,
+                        condition=z3.And(res >= lo, res <= hi),
+                        state=state,
+                        extra_conds=ec,
+                    )
+                return res
+
+            if op in ("/", "%"):
+                self._add_obligation(
+                    rule="div_by_zero",
+                    message=f"Potential division/modulo by zero on '{op}'",
+                    span=expr.span,
+                    condition=r != 0,
+                    state=state,
+                    extra_conds=ec,
+                )
+                t = expr.inferred_type
+                signed = isinstance(t, PrimitiveType) and t.name in SIGNED_FIXED_INT_TYPES
+                if signed:
+                    assert isinstance(t, PrimitiveType)
+                    lo, _ = INT_BOUNDS[t.name]
+                    self._add_obligation(
+                        rule="int_overflow",
+                        message=f"Signed division/modulo overflow ({t.name} MIN {op} -1)",
+                        span=expr.span,
+                        condition=z3.Not(z3.And(l == lo, r == -1)),
+                        state=state,
+                        extra_conds=ec + [r != 0],
+                    )
+                return z3_trunc_div(l, r, signed=signed) if op == "/" else z3_trunc_rem(l, r, signed=signed)
+
+            if op == "==":
+                return l == r
+            if op == "!=":
+                return l != r
+            if op == "<":
+                return l < r
+            if op == "<=":
+                return l <= r
+            if op == ">":
+                return l > r
+            if op == ">=":
+                return l >= r
+            raise ValueError(f"Unsupported binary op: {op}")
+
+        if isinstance(expr, IndexExpr):
+            arr_val = self._eval_exec_expr(expr.target, state, ec)
+            idx_val = self._eval_exec_expr(expr.index, state, ec)
+            arr_t = _expr_type(expr.target, state.types, self.structs, self.spec_fns)
+            assert isinstance(arr_t, ArrayType)
+            info = self.reg.array_sort_info(arr_t)
+            arr_len = info.len_acc(arr_val)
+            self._add_obligation(
+                rule="array_bounds",
+                message="Array index read may be out of bounds (requires 0 <= index < len(array))",
+                span=expr.span,
+                condition=z3.And(idx_val >= 0, idx_val < arr_len),
+                state=state,
+                extra_conds=ec,
+            )
+            elem = z3.Select(info.data_acc(arr_val), idx_val)
+            # Explicitly propagate element bounds under valid index for fast Z3 reasoning
+            eb = self.reg.type_bounds(elem, arr_t.elem, include_array_quantifier=False)
+            if eb:
+                state.path_conds.append(z3.Implies(z3.And(idx_val >= 0, idx_val < arr_len), z3.And(*eb)))
+            return elem
+
+        if isinstance(expr, FieldExpr):
+            obj_val = self._eval_exec_expr(expr.target, state, ec)
+            obj_t = _expr_type(expr.target, state.types, self.structs, self.spec_fns)
+            assert isinstance(obj_t, StructType)
+            sinfo = self.reg.struct_sort_info(obj_t.name)
+            return sinfo.accessors[expr.field](obj_val)
+
+        if isinstance(expr, StructLit):
+            sinfo = self.reg.struct_sort_info(expr.struct_name)
+            fmap = {fname: self._eval_exec_expr(fval, state, ec) for fname, fval in expr.fields}
+            return sinfo.ctor(*[fmap[f.name] for f in sinfo.decl.fields])
+
+        if isinstance(expr, ArrayLit):
+            at = expr.inferred_type
+            assert isinstance(at, ArrayType)
+            info = self.reg.array_sort_info(at)
+            data = z3.K(z3.IntSort(), self.reg.default_value(at.elem))
+            for i, el in enumerate(expr.elements):
+                data = z3.Store(data, z3.IntVal(i), self._eval_exec_expr(el, state, ec))
+            return info.ctor(data, z3.IntVal(len(expr.elements)))
+
+        if isinstance(expr, IfExpr):
+            c = self._eval_exec_expr(expr.cond, state, ec)
+            t = self._eval_exec_expr(expr.then_expr, state, ec + [c])
+            e = self._eval_exec_expr(expr.else_expr, state, ec + [z3.Not(c)])
+            return z3.If(c, t, e)
+
+        if isinstance(expr, CallExpr):
+            if expr.callee == "len":
+                arr_val = self._eval_exec_expr(expr.args[0], state, ec)
+                arr_t = _expr_type(expr.args[0], state.types, self.structs, self.spec_fns)
+                assert isinstance(arr_t, ArrayType)
+                info = self.reg.array_sort_info(arr_t)
+                return info.len_acc(arr_val)
+
+            if expr.callee in self.fns:
+                callee = self.fns[expr.callee]
+                arg_vals = [self._eval_exec_expr(a, state, ec) for a in expr.args]
+                callee_pre_env = {p.name: v for p, v in zip(callee.params, arg_vals)}
+                callee_types = {p.name: p.type_ann for p in callee.params}
+
+                # Check callee preconditions
+                for idx, req in enumerate(callee.requires, start=1):
+                    req_z3 = eval_spec_expr(req, callee_pre_env, callee_pre_env, callee_types, self.reg, self.spec_fns)
+                    self._add_obligation(
+                        rule="call_precondition",
+                        message=f"Precondition #{idx} of callee '{callee.name}' may not hold at call site",
+                        span=expr.span,
+                        condition=req_z3,
+                        state=state,
+                        extra_conds=ec,
+                    )
+
+                # Modular abstraction: fresh symbolic return value + post-state for mut params
+                callee_post_env = dict(callee_pre_env)
+                for arg_expr, param in zip(expr.args, callee.params):
+                    if param.mutable and isinstance(arg_expr, VarExpr):
+                        new_v = self.reg.fresh_const(self.reg.fresh_name(f"{arg_expr.name}_call"), param.type_ann)
+                        callee_post_env[param.name] = new_v
+                        state.env[arg_expr.name] = new_v
+                        state.tracked[arg_expr.name] = (new_v, param.type_ann)
+                        state.path_conds.extend(self.reg.type_bounds(new_v, param.type_ann))
+
+                is_void = isinstance(callee.return_type, PrimitiveType) and callee.return_type.name == "void"
+                if is_void:
+                    ret_sym = z3.IntVal(0)
+                else:
+                    ret_sym = self.reg.fresh_const(self.reg.fresh_name(f"ret_{callee.name}"), callee.return_type)
+                    callee_post_env["result"] = ret_sym
+                    callee_types["result"] = callee.return_type
+                    state.path_conds.extend(self.reg.type_bounds(ret_sym, callee.return_type))
+
+                # Assume callee postconditions
+                for ens in callee.ensures:
+                    ens_z3 = eval_spec_expr(ens, callee_post_env, callee_pre_env, callee_types, self.reg, self.spec_fns)
+                    if ec:
+                        state.path_conds.append(z3.Implies(z3.And(*ec), ens_z3))
+                    else:
+                        state.path_conds.append(ens_z3)
+                return ret_sym
+
+            raise ValueError(f"Unsupported call in executable expression: {expr.callee}")
+
+        raise TypeError(f"Unsupported executable expression: {expr!r}")
+
+
+def verify_program(program: Program, timeout_ms: int = 5000) -> VerificationReport:
+    return Verifier(program, timeout_ms=timeout_ms).verify()

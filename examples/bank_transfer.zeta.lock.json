@@ -1,0 +1,306 @@
+{
+  "contract_sha256": "35679995491d186ec241fae835b6676034b52a4d3eed6715bce79bd00bac5e8f",
+  "items": {
+    "fns": {
+      "transfer": {
+        "canonical": {
+          "ensures": [
+            {
+              "left": {
+                "field": "from",
+                "node": "FieldExpr",
+                "target": {
+                  "name": "result",
+                  "node": "VarExpr"
+                }
+              },
+              "node": "BinOp",
+              "op": "==",
+              "right": {
+                "left": {
+                  "expr": {
+                    "name": "from",
+                    "node": "VarExpr"
+                  },
+                  "node": "OldExpr"
+                },
+                "node": "BinOp",
+                "op": "-",
+                "right": {
+                  "name": "amount",
+                  "node": "VarExpr"
+                }
+              }
+            },
+            {
+              "left": {
+                "field": "to",
+                "node": "FieldExpr",
+                "target": {
+                  "name": "result",
+                  "node": "VarExpr"
+                }
+              },
+              "node": "BinOp",
+              "op": "==",
+              "right": {
+                "left": {
+                  "expr": {
+                    "name": "to",
+                    "node": "VarExpr"
+                  },
+                  "node": "OldExpr"
+                },
+                "node": "BinOp",
+                "op": "+",
+                "right": {
+                  "name": "amount",
+                  "node": "VarExpr"
+                }
+              }
+            },
+            {
+              "left": {
+                "field": "from",
+                "node": "FieldExpr",
+                "target": {
+                  "name": "result",
+                  "node": "VarExpr"
+                }
+              },
+              "node": "BinOp",
+              "op": ">=",
+              "right": {
+                "node": "IntLit",
+                "value": 0
+              }
+            },
+            {
+              "left": {
+                "field": "to",
+                "node": "FieldExpr",
+                "target": {
+                  "name": "result",
+                  "node": "VarExpr"
+                }
+              },
+              "node": "BinOp",
+              "op": ">=",
+              "right": {
+                "node": "IntLit",
+                "value": 0
+              }
+            },
+            {
+              "left": {
+                "args": [
+                  {
+                    "name": "result",
+                    "node": "VarExpr"
+                  }
+                ],
+                "callee": "total_balance",
+                "node": "CallExpr"
+              },
+              "node": "BinOp",
+              "op": "==",
+              "right": {
+                "left": {
+                  "expr": {
+                    "name": "from",
+                    "node": "VarExpr"
+                  },
+                  "node": "OldExpr"
+                },
+                "node": "BinOp",
+                "op": "+",
+                "right": {
+                  "expr": {
+                    "name": "to",
+                    "node": "VarExpr"
+                  },
+                  "node": "OldExpr"
+                }
+              }
+            }
+          ],
+          "name": "transfer",
+          "node": "FnContract",
+          "params": [
+            {
+              "mutable": false,
+              "name": "from",
+              "type": {
+                "name": "i64",
+                "node": "PrimitiveType"
+              }
+            },
+            {
+              "mutable": false,
+              "name": "to",
+              "type": {
+                "name": "i64",
+                "node": "PrimitiveType"
+              }
+            },
+            {
+              "mutable": false,
+              "name": "amount",
+              "type": {
+                "name": "i64",
+                "node": "PrimitiveType"
+              }
+            }
+          ],
+          "requires": [
+            {
+              "left": {
+                "name": "from",
+                "node": "VarExpr"
+              },
+              "node": "BinOp",
+              "op": ">=",
+              "right": {
+                "node": "IntLit",
+                "value": 0
+              }
+            },
+            {
+              "left": {
+                "name": "to",
+                "node": "VarExpr"
+              },
+              "node": "BinOp",
+              "op": ">=",
+              "right": {
+                "node": "IntLit",
+                "value": 0
+              }
+            },
+            {
+              "left": {
+                "name": "amount",
+                "node": "VarExpr"
+              },
+              "node": "BinOp",
+              "op": ">=",
+              "right": {
+                "node": "IntLit",
+                "value": 0
+              }
+            },
+            {
+              "left": {
+                "name": "from",
+                "node": "VarExpr"
+              },
+              "node": "BinOp",
+              "op": ">=",
+              "right": {
+                "name": "amount",
+                "node": "VarExpr"
+              }
+            },
+            {
+              "left": {
+                "left": {
+                  "name": "to",
+                  "node": "VarExpr"
+                },
+                "node": "BinOp",
+                "op": "+",
+                "right": {
+                  "name": "amount",
+                  "node": "VarExpr"
+                }
+              },
+              "node": "BinOp",
+              "op": "<=",
+              "right": {
+                "node": "IntLit",
+                "value": 9223372036854775807
+              }
+            }
+          ],
+          "return_type": {
+            "name": "Accounts",
+            "node": "StructType"
+          }
+        },
+        "sha256": "26f2c3037923d1a27750bfa2934705e49eef2b61e56dd0354db62f5745afb990"
+      }
+    },
+    "spec_fns": {
+      "total_balance": {
+        "canonical": {
+          "body": {
+            "left": {
+              "field": "from",
+              "node": "FieldExpr",
+              "target": {
+                "name": "a",
+                "node": "VarExpr"
+              }
+            },
+            "node": "BinOp",
+            "op": "+",
+            "right": {
+              "field": "to",
+              "node": "FieldExpr",
+              "target": {
+                "name": "a",
+                "node": "VarExpr"
+              }
+            }
+          },
+          "ensures": [],
+          "name": "total_balance",
+          "node": "SpecFnDecl",
+          "params": [
+            {
+              "mutable": false,
+              "name": "a",
+              "type": {
+                "name": "Accounts",
+                "node": "StructType"
+              }
+            }
+          ],
+          "requires": [],
+          "return_type": {
+            "name": "int",
+            "node": "PrimitiveType"
+          }
+        },
+        "sha256": "955aa96d481756d818d160beaedef2fb253d2ba2b3a69370df8758b736267d66"
+      }
+    },
+    "structs": {
+      "Accounts": {
+        "canonical": {
+          "fields": [
+            {
+              "name": "from",
+              "type": {
+                "name": "i64",
+                "node": "PrimitiveType"
+              }
+            },
+            {
+              "name": "to",
+              "type": {
+                "name": "i64",
+                "node": "PrimitiveType"
+              }
+            }
+          ],
+          "name": "Accounts",
+          "node": "StructDecl"
+        },
+        "sha256": "d979ef024354f2b1957fe098bb402aa654e250a2f7a3b60c91a521ae1fd8b880"
+      }
+    }
+  },
+  "schema_version": "zeta-lock-v0.1",
+  "spec_file": "bank_transfer.zeta.spec"
+}

@@ -1,0 +1,828 @@
+"""Static typechecker and purity enforcer for Zeta v0.1."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Optional
+
+from zeta.ast_nodes import (
+    ALL_INT_TYPES,
+    INT_BOUNDS,
+    RESERVED_BUILTINS,
+    ArrayLit,
+    ArrayType,
+    AssertStmt,
+    AssignStmt,
+    BinOp,
+    BoolLit,
+    CallExpr,
+    CastExpr,
+    Expr,
+    ExprStmt,
+    FieldExpr,
+    FnDecl,
+    ForbiddenExpr,
+    ForbiddenItem,
+    ForbiddenStmt,
+    IfExpr,
+    IfStmt,
+    IndexExpr,
+    IntLit,
+    LetStmt,
+    OldExpr,
+    PrimitiveType,
+    Program,
+    QuantifierExpr,
+    ReturnStmt,
+    Span,
+    SpecFnDecl,
+    Stmt,
+    StructDecl,
+    StructLit,
+    StructType,
+    TypeNode,
+    UnaryOp,
+    VarExpr,
+    WhileStmt,
+    is_bool_type,
+    is_fixed_int_type,
+    is_int_type,
+    type_to_str,
+    types_equal,
+)
+
+
+@dataclass
+class TypeErrorInfo:
+    message: str
+    line: int
+    col: int
+
+    def to_dict(self) -> dict[str, object]:
+        return {"message": self.message, "line": self.line, "col": self.col}
+
+
+class TypeCheckError(Exception):
+    def __init__(self, errors: list[TypeErrorInfo]) -> None:
+        self.errors = errors
+        lines = [f"{e.line}:{e.col}: {e.message}" for e in errors]
+        super().__init__("Type check failed:\n" + "\n".join(lines))
+
+
+@dataclass
+class VarBinding:
+    type_node: TypeNode
+    mutable: bool
+
+
+class TypeChecker:
+    def __init__(self, program: Program) -> None:
+        self.program = program
+        self.errors: list[TypeErrorInfo] = []
+        self.structs: dict[str, StructDecl] = {}
+        self.spec_fns: dict[str, SpecFnDecl] = {}
+        self.fns: dict[str, FnDecl] = {}
+        self._current_fn_return: Optional[TypeNode] = None
+        self._current_fn_params: set[str] = set()
+
+    def error(self, msg: str, span: Span) -> None:
+        self.errors.append(TypeErrorInfo(msg, span.line, span.col))
+
+    def check(self) -> None:
+        # Pass 1: collect top-level declarations and detect duplicates
+        for item in self.program.items:
+            if isinstance(item, ForbiddenItem):
+                self.error(f"Forbidden construct '{item.keyword}' is not allowed", item.span)
+                continue
+            if isinstance(item, StructDecl):
+                if item.name in self.structs:
+                    self.error(f"Duplicate struct definition '{item.name}'", item.span)
+                else:
+                    self.structs[item.name] = item
+            elif isinstance(item, SpecFnDecl):
+                if item.name in RESERVED_BUILTINS:
+                    self.error(f"Cannot redefine reserved name '{item.name}'", item.span)
+                elif item.name in self.spec_fns or item.name in self.fns:
+                    self.error(f"Duplicate function definition '{item.name}'", item.span)
+                else:
+                    self.spec_fns[item.name] = item
+            elif isinstance(item, FnDecl):
+                if item.name in RESERVED_BUILTINS:
+                    self.error(f"Cannot redefine reserved name '{item.name}'", item.span)
+                elif item.name in self.fns or item.name in self.spec_fns:
+                    self.error(f"Duplicate function definition '{item.name}'", item.span)
+                else:
+                    self.fns[item.name] = item
+
+        # Pass 2: validate struct field types and acyclicity
+        for sdecl in self.structs.values():
+            seen_fields: set[str] = set()
+            for f in sdecl.fields:
+                if f.name in seen_fields:
+                    self.error(f"Duplicate field '{f.name}' in struct '{sdecl.name}'", f.span)
+                seen_fields.add(f.name)
+                self._validate_type(f.type_ann)
+        self._check_struct_cycles()
+
+        # Pass 3: validate signatures of spec_fns and fns
+        for sfn in self.spec_fns.values():
+            self._validate_type(sfn.return_type)
+            if isinstance(sfn.return_type, PrimitiveType) and sfn.return_type.name == "void":
+                self.error(f"spec fn '{sfn.name}' must return a value, not void", sfn.span)
+            seen_p: set[str] = set()
+            for p in sfn.params:
+                if p.mutable:
+                    self.error(f"spec fn '{sfn.name}' cannot have 'mut' parameter '{p.name}'", p.span)
+                if p.name in seen_p:
+                    self.error(f"Duplicate parameter '{p.name}' in spec fn '{sfn.name}'", p.span)
+                if p.name in RESERVED_BUILTINS:
+                    self.error(f"Parameter name '{p.name}' conflicts with reserved name", p.span)
+                seen_p.add(p.name)
+                self._validate_type(p.type_ann)
+
+        for fn in self.fns.values():
+            self._validate_type(fn.return_type)
+            seen_p = set()
+            for p in fn.params:
+                if p.name in seen_p:
+                    self.error(f"Duplicate parameter '{p.name}' in fn '{fn.name}'", p.span)
+                if p.name in RESERVED_BUILTINS:
+                    self.error(f"Parameter name '{p.name}' conflicts with reserved name", p.span)
+                seen_p.add(p.name)
+                self._validate_type(p.type_ann)
+
+        # Pass 4: check spec_fn call graph for recursion (soundness)
+        self._check_spec_fn_cycles()
+
+        # Pass 5: typecheck spec_fn bodies and contracts
+        for sfn in self.spec_fns.values():
+            env = {p.name: VarBinding(p.type_ann, mutable=False) for p in sfn.params}
+            for req in sfn.requires:
+                rt = self._check_expr(req, env, spec_ctx=True, allow_old=False, expected=PrimitiveType("bool", req.span))
+                if rt and not is_bool_type(rt):
+                    self.error(f"requires clause must be bool, got {type_to_str(rt)}", req.span)
+            body_t = self._check_expr(sfn.body, env, spec_ctx=True, allow_old=False, expected=sfn.return_type)
+            if body_t and not self._type_assignable(body_t, sfn.return_type, spec_ctx=True):
+                self.error(
+                    f"spec fn '{sfn.name}' body has type {type_to_str(body_t)}, expected {type_to_str(sfn.return_type)}",
+                    sfn.body.span,
+                )
+            ens_env = dict(env)
+            ens_env["result"] = VarBinding(sfn.return_type, mutable=False)
+            for ens in sfn.ensures:
+                et = self._check_expr(ens, ens_env, spec_ctx=True, allow_old=False, expected=PrimitiveType("bool", ens.span))
+                if et and not is_bool_type(et):
+                    self.error(f"ensures clause must be bool, got {type_to_str(et)}", ens.span)
+
+        # Pass 6: typecheck fn contracts and bodies
+        for fn in self.fns.values():
+            self._current_fn_return = fn.return_type
+            self._current_fn_params = {p.name for p in fn.params}
+            env = {p.name: VarBinding(p.type_ann, mutable=p.mutable) for p in fn.params}
+            for req in fn.requires:
+                rt = self._check_expr(req, env, spec_ctx=True, allow_old=False, expected=PrimitiveType("bool", req.span))
+                if rt and not is_bool_type(rt):
+                    self.error(f"requires clause must be bool, got {type_to_str(rt)}", req.span)
+            ens_env = dict(env)
+            if not (isinstance(fn.return_type, PrimitiveType) and fn.return_type.name == "void"):
+                ens_env["result"] = VarBinding(fn.return_type, mutable=False)
+            for ens in fn.ensures:
+                et = self._check_expr(ens, ens_env, spec_ctx=True, allow_old=True, expected=PrimitiveType("bool", ens.span))
+                if et and not is_bool_type(et):
+                    self.error(f"ensures clause must be bool, got {type_to_str(et)}", ens.span)
+            if fn.body is not None:
+                body_env = dict(env)
+                guaranteed_return = self._check_block(fn.body, body_env)
+                if not (isinstance(fn.return_type, PrimitiveType) and fn.return_type.name == "void") and not guaranteed_return:
+                    self.error(
+                        f"Function '{fn.name}' does not return a value on all control-flow paths",
+                        fn.span,
+                    )
+
+        if self.errors:
+            raise TypeCheckError(self.errors)
+
+    # ------------------------------------------------------------------
+    # Type & Graph Validation
+    # ------------------------------------------------------------------
+
+    def _validate_type(self, t: TypeNode) -> None:
+        if isinstance(t, PrimitiveType):
+            if t.name not in ALL_INT_TYPES and t.name not in ("bool", "void"):
+                self.error(f"Unknown primitive type '{t.name}'", t.span)
+        elif isinstance(t, ArrayType):
+            self._validate_type(t.elem)
+            if isinstance(t.elem, PrimitiveType) and t.elem.name == "void":
+                self.error("Array element type cannot be void", t.span)
+        elif isinstance(t, StructType):
+            if t.name not in self.structs:
+                self.error(f"Unknown struct type '{t.name}'", t.span)
+
+    def _check_struct_cycles(self) -> None:
+        visiting: set[str] = set()
+        visited: set[str] = set()
+
+        def deps(t: TypeNode) -> list[str]:
+            if isinstance(t, StructType):
+                return [t.name]
+            if isinstance(t, ArrayType):
+                return deps(t.elem)
+            return []
+
+        def dfs(name: str, span: Span) -> None:
+            if name in visiting:
+                self.error(f"Cyclic struct definition involving '{name}'", span)
+                return
+            if name in visited or name not in self.structs:
+                return
+            visiting.add(name)
+            for f in self.structs[name].fields:
+                for dep in deps(f.type_ann):
+                    dfs(dep, f.span)
+            visiting.remove(name)
+            visited.add(name)
+
+        for sname, sdecl in self.structs.items():
+            dfs(sname, sdecl.span)
+
+    def _check_spec_fn_cycles(self) -> None:
+        def collect_calls(expr: Expr, out: set[str]) -> None:
+            if isinstance(expr, CallExpr):
+                if expr.callee in self.spec_fns:
+                    out.add(expr.callee)
+                for a in expr.args:
+                    collect_calls(a, out)
+            elif isinstance(expr, BinOp):
+                collect_calls(expr.left, out)
+                collect_calls(expr.right, out)
+            elif isinstance(expr, UnaryOp):
+                collect_calls(expr.operand, out)
+            elif isinstance(expr, IndexExpr):
+                collect_calls(expr.target, out)
+                collect_calls(expr.index, out)
+            elif isinstance(expr, FieldExpr):
+                collect_calls(expr.target, out)
+            elif isinstance(expr, StructLit):
+                for _, v in expr.fields:
+                    collect_calls(v, out)
+            elif isinstance(expr, ArrayLit):
+                for e in expr.elements:
+                    collect_calls(e, out)
+            elif isinstance(expr, OldExpr):
+                collect_calls(expr.expr, out)
+            elif isinstance(expr, CastExpr):
+                collect_calls(expr.expr, out)
+            elif isinstance(expr, QuantifierExpr):
+                collect_calls(expr.body, out)
+            elif isinstance(expr, IfExpr):
+                collect_calls(expr.cond, out)
+                collect_calls(expr.then_expr, out)
+                collect_calls(expr.else_expr, out)
+
+        graph: dict[str, set[str]] = {}
+        for name, sfn in self.spec_fns.items():
+            calls: set[str] = set()
+            collect_calls(sfn.body, calls)
+            for r in sfn.requires:
+                collect_calls(r, calls)
+            for e in sfn.ensures:
+                collect_calls(e, calls)
+            graph[name] = calls
+
+        visiting: set[str] = set()
+        visited: set[str] = set()
+
+        def dfs(name: str) -> None:
+            if name in visiting:
+                self.error(f"Recursive spec fn cycle involving '{name}' is not allowed", self.spec_fns[name].span)
+                return
+            if name in visited:
+                return
+            visiting.add(name)
+            for callee in graph.get(name, set()):
+                dfs(callee)
+            visiting.remove(name)
+            visited.add(name)
+
+        for name in self.spec_fns:
+            dfs(name)
+
+    def _type_assignable(self, actual: TypeNode, expected: TypeNode, spec_ctx: bool) -> bool:
+        if types_equal(actual, expected):
+            return True
+        if spec_ctx and is_int_type(actual) and is_int_type(expected):
+            return True
+        return False
+
+    # ------------------------------------------------------------------
+    # Statements
+    # ------------------------------------------------------------------
+
+    def _check_block(self, stmts: list[Stmt], env: dict[str, VarBinding]) -> bool:
+        local_env = dict(env)
+        guaranteed_return = False
+        for stmt in stmts:
+            if self._check_stmt(stmt, local_env):
+                guaranteed_return = True
+        return guaranteed_return
+
+    def _check_stmt(self, stmt: Stmt, env: dict[str, VarBinding]) -> bool:
+        if isinstance(stmt, ForbiddenStmt):
+            self.error(f"Forbidden construct '{stmt.keyword}' is not allowed", stmt.span)
+            return False
+
+        if isinstance(stmt, LetStmt):
+            if stmt.name in RESERVED_BUILTINS:
+                self.error(f"Cannot declare variable with reserved name '{stmt.name}'", stmt.span)
+            if stmt.name in self._current_fn_params:
+                self.error(f"Cannot shadow function parameter '{stmt.name}' with a local let binding", stmt.span)
+            expected = stmt.type_ann
+            if expected is not None:
+                self._validate_type(expected)
+            val_type = self._check_expr(stmt.value, env, spec_ctx=False, allow_old=False, expected=expected)
+            if expected is not None and val_type is not None:
+                if not types_equal(val_type, expected):
+                    self.error(
+                        f"Type mismatch in let '{stmt.name}': expected {type_to_str(expected)}, got {type_to_str(val_type)}",
+                        stmt.span,
+                    )
+                final_type = expected
+            elif expected is not None:
+                final_type = expected
+            elif val_type is not None:
+                final_type = val_type
+            else:
+                final_type = PrimitiveType("int", stmt.span)
+            stmt.inferred_type = final_type
+            env[stmt.name] = VarBinding(final_type, mutable=stmt.mutable)
+            return False
+
+        if isinstance(stmt, AssignStmt):
+            root_var = self._root_var_name(stmt.target)
+            if root_var is None:
+                self.error("Invalid assignment target", stmt.target.span)
+                return False
+            if root_var not in env:
+                self.error(f"Undefined variable '{root_var}'", stmt.target.span)
+                return False
+            if not env[root_var].mutable:
+                self.error(f"Cannot assign to immutable variable '{root_var}'", stmt.span)
+            target_t = self._check_expr(stmt.target, env, spec_ctx=False, allow_old=False)
+            val_t = self._check_expr(stmt.value, env, spec_ctx=False, allow_old=False, expected=target_t)
+            if target_t and val_t and not types_equal(target_t, val_t):
+                self.error(
+                    f"Assignment type mismatch: target is {type_to_str(target_t)}, value is {type_to_str(val_t)}",
+                    stmt.span,
+                )
+            return False
+
+        if isinstance(stmt, IfStmt):
+            cond_t = self._check_expr(stmt.cond, env, spec_ctx=False, allow_old=False, expected=PrimitiveType("bool", stmt.cond.span))
+            if cond_t and not is_bool_type(cond_t):
+                self.error(f"if condition must be bool, got {type_to_str(cond_t)}", stmt.cond.span)
+            then_ret = self._check_block(stmt.then_block, env)
+            else_ret = self._check_block(stmt.else_block, env) if stmt.else_block is not None else False
+            return then_ret and else_ret
+
+        if isinstance(stmt, WhileStmt):
+            cond_t = self._check_expr(stmt.cond, env, spec_ctx=False, allow_old=False, expected=PrimitiveType("bool", stmt.cond.span))
+            if cond_t and not is_bool_type(cond_t):
+                self.error(f"while condition must be bool, got {type_to_str(cond_t)}", stmt.cond.span)
+            for inv in stmt.invariants:
+                it = self._check_expr(inv, env, spec_ctx=True, allow_old=True, expected=PrimitiveType("bool", inv.span))
+                if it and not is_bool_type(it):
+                    self.error(f"invariant must be bool, got {type_to_str(it)}", inv.span)
+            if stmt.decreases is not None:
+                dt = self._check_expr(stmt.decreases, env, spec_ctx=True, allow_old=True)
+                if dt and not is_int_type(dt):
+                    self.error(f"decreases expression must be an integer type, got {type_to_str(dt)}", stmt.decreases.span)
+            self._check_block(stmt.body, env)
+            return False
+
+        if isinstance(stmt, AssertStmt):
+            at = self._check_expr(stmt.expr, env, spec_ctx=True, allow_old=True, expected=PrimitiveType("bool", stmt.expr.span))
+            if at and not is_bool_type(at):
+                self.error(f"assert expression must be bool, got {type_to_str(at)}", stmt.expr.span)
+            return False
+
+        if isinstance(stmt, ReturnStmt):
+            assert self._current_fn_return is not None
+            is_void = isinstance(self._current_fn_return, PrimitiveType) and self._current_fn_return.name == "void"
+            if stmt.value is None:
+                if not is_void:
+                    self.error(
+                        f"Missing return value; expected {type_to_str(self._current_fn_return)}",
+                        stmt.span,
+                    )
+            else:
+                if is_void:
+                    self.error("Cannot return a value from a void function", stmt.span)
+                else:
+                    vt = self._check_expr(stmt.value, env, spec_ctx=False, allow_old=False, expected=self._current_fn_return)
+                    if vt and not types_equal(vt, self._current_fn_return):
+                        self.error(
+                            f"Return type mismatch: expected {type_to_str(self._current_fn_return)}, got {type_to_str(vt)}",
+                            stmt.span,
+                        )
+            return True
+
+        if isinstance(stmt, ExprStmt):
+            self._check_expr(stmt.expr, env, spec_ctx=False, allow_old=False)
+            return False
+
+        return False
+
+    def _root_var_name(self, target: Expr) -> Optional[str]:
+        if isinstance(target, VarExpr):
+            return target.name
+        if isinstance(target, IndexExpr):
+            return self._root_var_name(target.target)
+        if isinstance(target, FieldExpr):
+            return self._root_var_name(target.target)
+        return None
+
+    # ------------------------------------------------------------------
+    # Expressions
+    # ------------------------------------------------------------------
+
+    def _check_expr(
+        self,
+        expr: Expr,
+        env: dict[str, VarBinding],
+        *,
+        spec_ctx: bool,
+        allow_old: bool,
+        expected: Optional[TypeNode] = None,
+    ) -> Optional[TypeNode]:
+        if isinstance(expr, ForbiddenExpr):
+            self.error(f"Forbidden construct '{expr.keyword}' is not allowed", expr.span)
+            return None
+
+        if isinstance(expr, IntLit):
+            if expected is not None and is_int_type(expected):
+                expr.inferred_type = expected
+                if not spec_ctx and is_fixed_int_type(expected):
+                    assert isinstance(expected, PrimitiveType)
+                    lo, hi = INT_BOUNDS[expected.name]
+                    # Allow positive literal up to |MIN| if wrapped in unary '-' (checked in UnaryOp),
+                    # otherwise check range cleanly
+                    if not (lo <= expr.value <= hi):
+                        self.error(
+                            f"Integer literal {expr.value} out of range for {expected.name} [{lo}, {hi}]",
+                            expr.span,
+                        )
+                return expected
+            inferred = PrimitiveType("int", expr.span)
+            expr.inferred_type = inferred
+            return inferred
+
+        if isinstance(expr, BoolLit):
+            return PrimitiveType("bool", expr.span)
+
+        if isinstance(expr, VarExpr):
+            if expr.name not in env:
+                self.error(f"Undefined identifier '{expr.name}'", expr.span)
+                return None
+            t = env[expr.name].type_node
+            expr.inferred_type = t
+            return t
+
+        if isinstance(expr, OldExpr):
+            if not allow_old:
+                self.error("'old(...)' is only allowed in ensures, invariant, and assert clauses", expr.span)
+            t = self._check_expr(expr.expr, env, spec_ctx=True, allow_old=False, expected=expected)
+            expr.inferred_type = t
+            return t
+
+        if isinstance(expr, CastExpr):
+            self._validate_type(expr.target_type)
+            src_t = self._check_expr(expr.expr, env, spec_ctx=spec_ctx, allow_old=allow_old)
+            if src_t is not None:
+                if not (is_int_type(src_t) and is_int_type(expr.target_type)):
+                    self.error(
+                        f"Invalid cast from {type_to_str(src_t)} to {type_to_str(expr.target_type)} (only integer casts supported)",
+                        expr.span,
+                    )
+            expr.inferred_type = expr.target_type
+            return expr.target_type
+
+        if isinstance(expr, UnaryOp):
+            if expr.op == "!":
+                ot = self._check_expr(expr.operand, env, spec_ctx=spec_ctx, allow_old=allow_old, expected=PrimitiveType("bool", expr.span))
+                if ot and not is_bool_type(ot):
+                    self.error(f"Operator '!' requires bool, got {type_to_str(ot)}", expr.span)
+                t = PrimitiveType("bool", expr.span)
+                expr.inferred_type = t
+                return t
+            if expr.op == "-":
+                # Special handling for negative fixed-width literal like -2147483648_i32 or -9223372036854775808_i64
+                if isinstance(expr.operand, IntLit) and expected is not None and is_int_type(expected):
+                    neg_val = -expr.operand.value
+                    expr.operand.inferred_type = expected
+                    expr.inferred_type = expected
+                    if not spec_ctx and is_fixed_int_type(expected):
+                        assert isinstance(expected, PrimitiveType)
+                        lo, hi = INT_BOUNDS[expected.name]
+                        if not (lo <= neg_val <= hi):
+                            self.error(
+                                f"Integer literal {neg_val} out of range for {expected.name} [{lo}, {hi}]",
+                                expr.span,
+                            )
+                    return expected
+                ot = self._check_expr(expr.operand, env, spec_ctx=spec_ctx, allow_old=allow_old, expected=expected)
+                if ot and not is_int_type(ot):
+                    self.error(f"Unary '-' requires integer type, got {type_to_str(ot)}", expr.span)
+                expr.inferred_type = ot
+                return ot
+
+        if isinstance(expr, BinOp):
+            return self._check_binop(expr, env, spec_ctx=spec_ctx, allow_old=allow_old, expected=expected)
+
+        if isinstance(expr, CallExpr):
+            return self._check_call(expr, env, spec_ctx=spec_ctx, allow_old=allow_old)
+
+        if isinstance(expr, IndexExpr):
+            arr_t = self._check_expr(expr.target, env, spec_ctx=spec_ctx, allow_old=allow_old)
+            idx_t = self._check_expr(expr.index, env, spec_ctx=spec_ctx, allow_old=allow_old)
+            if idx_t and not is_int_type(idx_t):
+                self.error(f"Array index must be an integer type, got {type_to_str(idx_t)}", expr.index.span)
+            if arr_t is None:
+                return None
+            if not isinstance(arr_t, ArrayType):
+                self.error(f"Cannot index non-array type {type_to_str(arr_t)}", expr.target.span)
+                return None
+            expr.inferred_type = arr_t.elem
+            return arr_t.elem
+
+        if isinstance(expr, FieldExpr):
+            obj_t = self._check_expr(expr.target, env, spec_ctx=spec_ctx, allow_old=allow_old)
+            if obj_t is None:
+                return None
+            if not isinstance(obj_t, StructType):
+                self.error(f"Cannot access field '{expr.field}' on non-struct type {type_to_str(obj_t)}", expr.span)
+                return None
+            sdecl = self.structs.get(obj_t.name)
+            if sdecl is None:
+                return None
+            for f in sdecl.fields:
+                if f.name == expr.field:
+                    expr.inferred_type = f.type_ann
+                    return f.type_ann
+            self.error(f"Struct '{sdecl.name}' has no field '{expr.field}'", expr.span)
+            return None
+
+        if isinstance(expr, StructLit):
+            sdecl = self.structs.get(expr.struct_name)
+            if sdecl is None:
+                self.error(f"Unknown struct '{expr.struct_name}'", expr.span)
+                return None
+            expected_fields = {f.name: f.type_ann for f in sdecl.fields}
+            seen: set[str] = set()
+            for fname, fval in expr.fields:
+                if fname in seen:
+                    self.error(f"Duplicate field '{fname}' in struct literal '{expr.struct_name}'", expr.span)
+                seen.add(fname)
+                if fname not in expected_fields:
+                    self.error(f"Struct '{expr.struct_name}' has no field '{fname}'", expr.span)
+                    self._check_expr(fval, env, spec_ctx=spec_ctx, allow_old=allow_old)
+                else:
+                    ft = self._check_expr(fval, env, spec_ctx=spec_ctx, allow_old=allow_old, expected=expected_fields[fname])
+                    if ft and not self._type_assignable(ft, expected_fields[fname], spec_ctx=spec_ctx):
+                        self.error(
+                            f"Field '{fname}' of '{expr.struct_name}' expects {type_to_str(expected_fields[fname])}, got {type_to_str(ft)}",
+                            fval.span,
+                        )
+            missing = set(expected_fields) - seen
+            if missing:
+                self.error(f"Missing field(s) {sorted(missing)} in struct literal '{expr.struct_name}'", expr.span)
+            st = StructType(expr.struct_name, expr.span)
+            expr.inferred_type = st
+            return st
+
+        if isinstance(expr, ArrayLit):
+            elem_expected = expected.elem if isinstance(expected, ArrayType) else None
+            elem_type = elem_expected
+            for el in expr.elements:
+                et = self._check_expr(el, env, spec_ctx=spec_ctx, allow_old=allow_old, expected=elem_type)
+                if elem_type is None and et is not None:
+                    elem_type = et
+                elif elem_type is not None and et is not None and not self._type_assignable(et, elem_type, spec_ctx=spec_ctx):
+                    self.error(
+                        f"Array element type mismatch: expected {type_to_str(elem_type)}, got {type_to_str(et)}",
+                        el.span,
+                    )
+            if elem_type is None:
+                elem_type = PrimitiveType("int", expr.span)
+            at = ArrayType(elem_type, expr.span)
+            expr.inferred_type = at
+            return at
+
+        if isinstance(expr, QuantifierExpr):
+            if not spec_ctx:
+                self.error(f"Quantifier '{expr.kind}' is only allowed in specification/contract expressions", expr.span)
+            q_env = dict(env)
+            for bname, btype in expr.binders:
+                self._validate_type(btype)
+                q_env[bname] = VarBinding(btype, mutable=False)
+            bt = self._check_expr(expr.body, q_env, spec_ctx=True, allow_old=allow_old, expected=PrimitiveType("bool", expr.body.span))
+            if bt and not is_bool_type(bt):
+                self.error(f"Quantifier body must be bool, got {type_to_str(bt)}", expr.body.span)
+            return PrimitiveType("bool", expr.span)
+
+        if isinstance(expr, IfExpr):
+            ct = self._check_expr(expr.cond, env, spec_ctx=spec_ctx, allow_old=allow_old, expected=PrimitiveType("bool", expr.cond.span))
+            if ct and not is_bool_type(ct):
+                self.error(f"if-expression condition must be bool, got {type_to_str(ct)}", expr.cond.span)
+            tt = self._check_expr(expr.then_expr, env, spec_ctx=spec_ctx, allow_old=allow_old, expected=expected)
+            et = self._check_expr(expr.else_expr, env, spec_ctx=spec_ctx, allow_old=allow_old, expected=tt or expected)
+            if tt and et and not self._type_assignable(et, tt, spec_ctx=spec_ctx):
+                self.error(
+                    f"if-expression branches have mismatched types: {type_to_str(tt)} vs {type_to_str(et)}",
+                    expr.span,
+                )
+            expr.inferred_type = tt or et
+            return expr.inferred_type
+
+        return None
+
+    def _is_untyped_int_lit(self, expr: Expr) -> bool:
+        if isinstance(expr, IntLit):
+            return True
+        if isinstance(expr, UnaryOp) and expr.op == "-" and isinstance(expr.operand, IntLit):
+            return True
+        return False
+
+    def _check_binop(
+        self,
+        expr: BinOp,
+        env: dict[str, VarBinding],
+        *,
+        spec_ctx: bool,
+        allow_old: bool,
+        expected: Optional[TypeNode],
+    ) -> Optional[TypeNode]:
+        op = expr.op
+
+        # Logical operators
+        if op in ("&&", "||", "==>"):
+            if op == "==>" and not spec_ctx:
+                self.error("Implication '==>' is only allowed in specification/contract expressions", expr.span)
+            bt = PrimitiveType("bool", expr.span)
+            lt = self._check_expr(expr.left, env, spec_ctx=spec_ctx, allow_old=allow_old, expected=bt)
+            rt = self._check_expr(expr.right, env, spec_ctx=spec_ctx, allow_old=allow_old, expected=bt)
+            if lt and not is_bool_type(lt):
+                self.error(f"Operator '{op}' left operand must be bool, got {type_to_str(lt)}", expr.left.span)
+            if rt and not is_bool_type(rt):
+                self.error(f"Operator '{op}' right operand must be bool, got {type_to_str(rt)}", expr.right.span)
+            expr.inferred_type = bt
+            return bt
+
+        # Arithmetic operators
+        if op in ("+", "-", "*", "/", "%"):
+            # Infer partner integer type for untyped integer literals
+            lt: Optional[TypeNode]
+            rt: Optional[TypeNode]
+            if self._is_untyped_int_lit(expr.left) and not self._is_untyped_int_lit(expr.right):
+                rt = self._check_expr(expr.right, env, spec_ctx=spec_ctx, allow_old=allow_old, expected=expected)
+                lt = self._check_expr(expr.left, env, spec_ctx=spec_ctx, allow_old=allow_old, expected=rt or expected)
+            else:
+                lt = self._check_expr(expr.left, env, spec_ctx=spec_ctx, allow_old=allow_old, expected=expected)
+                rt = self._check_expr(expr.right, env, spec_ctx=spec_ctx, allow_old=allow_old, expected=lt or expected)
+            if lt and not is_int_type(lt):
+                self.error(f"Operator '{op}' requires integer type, got {type_to_str(lt)}", expr.left.span)
+            if rt and not is_int_type(rt):
+                self.error(f"Operator '{op}' requires integer type, got {type_to_str(rt)}", expr.right.span)
+            if lt and rt and is_int_type(lt) and is_int_type(rt):
+                if spec_ctx:
+                    res = PrimitiveType("int", expr.span)
+                    expr.inferred_type = res
+                    return res
+                if not types_equal(lt, rt):
+                    self.error(
+                        f"Arithmetic type mismatch: {type_to_str(lt)} {op} {type_to_str(rt)} (use explicit 'as' cast)",
+                        expr.span,
+                    )
+                expr.inferred_type = lt
+                return lt
+            return lt or rt
+
+        # Ordering comparisons
+        if op in ("<", "<=", ">", ">="):
+            if self._is_untyped_int_lit(expr.left) and not self._is_untyped_int_lit(expr.right):
+                rt = self._check_expr(expr.right, env, spec_ctx=spec_ctx, allow_old=allow_old)
+                lt = self._check_expr(expr.left, env, spec_ctx=spec_ctx, allow_old=allow_old, expected=rt)
+            else:
+                lt = self._check_expr(expr.left, env, spec_ctx=spec_ctx, allow_old=allow_old)
+                rt = self._check_expr(expr.right, env, spec_ctx=spec_ctx, allow_old=allow_old, expected=lt)
+            if lt and not is_int_type(lt):
+                self.error(f"Operator '{op}' requires integer type, got {type_to_str(lt)}", expr.left.span)
+            if rt and not is_int_type(rt):
+                self.error(f"Operator '{op}' requires integer type, got {type_to_str(rt)}", expr.right.span)
+            if lt and rt and is_int_type(lt) and is_int_type(rt) and not spec_ctx and not types_equal(lt, rt):
+                self.error(
+                    f"Comparison type mismatch: {type_to_str(lt)} {op} {type_to_str(rt)}",
+                    expr.span,
+                )
+            bt = PrimitiveType("bool", expr.span)
+            expr.inferred_type = bt
+            return bt
+
+        # Equality comparisons
+        if op in ("==", "!="):
+            if self._is_untyped_int_lit(expr.left) and not self._is_untyped_int_lit(expr.right):
+                rt = self._check_expr(expr.right, env, spec_ctx=spec_ctx, allow_old=allow_old)
+                lt = self._check_expr(expr.left, env, spec_ctx=spec_ctx, allow_old=allow_old, expected=rt)
+            else:
+                lt = self._check_expr(expr.left, env, spec_ctx=spec_ctx, allow_old=allow_old)
+                rt = self._check_expr(expr.right, env, spec_ctx=spec_ctx, allow_old=allow_old, expected=lt)
+            if lt and rt:
+                if spec_ctx and is_int_type(lt) and is_int_type(rt):
+                    pass
+                elif not types_equal(lt, rt):
+                    self.error(
+                        f"Equality type mismatch: {type_to_str(lt)} {op} {type_to_str(rt)}",
+                        expr.span,
+                    )
+            bt = PrimitiveType("bool", expr.span)
+            expr.inferred_type = bt
+            return bt
+
+        return None
+
+    def _check_call(
+        self,
+        expr: CallExpr,
+        env: dict[str, VarBinding],
+        *,
+        spec_ctx: bool,
+        allow_old: bool,
+    ) -> Optional[TypeNode]:
+        # Built-in len(array) -> int
+        if expr.callee == "len":
+            if len(expr.args) != 1:
+                self.error(f"len() expects 1 argument, got {len(expr.args)}", expr.span)
+                return PrimitiveType("int", expr.span)
+            at = self._check_expr(expr.args[0], env, spec_ctx=spec_ctx, allow_old=allow_old)
+            if at and not isinstance(at, ArrayType):
+                self.error(f"len() expects Array<T>, got {type_to_str(at)}", expr.args[0].span)
+            t = PrimitiveType("int", expr.span)
+            expr.inferred_type = t
+            return t
+
+        if expr.callee in self.spec_fns:
+            sfn = self.spec_fns[expr.callee]
+            if not spec_ctx:
+                self.error(f"Cannot call spec fn '{expr.callee}' from executable code", expr.span)
+            if len(expr.args) != len(sfn.params):
+                self.error(
+                    f"spec fn '{expr.callee}' expects {len(sfn.params)} argument(s), got {len(expr.args)}",
+                    expr.span,
+                )
+            else:
+                for arg, param in zip(expr.args, sfn.params):
+                    at = self._check_expr(arg, env, spec_ctx=True, allow_old=allow_old, expected=param.type_ann)
+                    if at and not self._type_assignable(at, param.type_ann, spec_ctx=True):
+                        self.error(
+                            f"Argument '{param.name}' of '{expr.callee}' expects {type_to_str(param.type_ann)}, got {type_to_str(at)}",
+                            arg.span,
+                        )
+            expr.inferred_type = sfn.return_type
+            return sfn.return_type
+
+        if expr.callee in self.fns:
+            fn = self.fns[expr.callee]
+            if spec_ctx:
+                self.error(
+                    f"Cannot call non-spec function '{expr.callee}' inside specification/contract expression (side effects forbidden)",
+                    expr.span,
+                )
+            if len(expr.args) != len(fn.params):
+                self.error(
+                    f"Function '{expr.callee}' expects {len(fn.params)} argument(s), got {len(expr.args)}",
+                    expr.span,
+                )
+            else:
+                for arg, param in zip(expr.args, fn.params):
+                    if param.mutable:
+                        if not isinstance(arg, VarExpr) or arg.name not in env or not env[arg.name].mutable:
+                            self.error(
+                                f"Mutable parameter '{param.name}' of '{expr.callee}' requires a mutable variable",
+                                arg.span,
+                            )
+                    at = self._check_expr(arg, env, spec_ctx=False, allow_old=False, expected=param.type_ann)
+                    if at and not types_equal(at, param.type_ann):
+                        self.error(
+                            f"Argument '{param.name}' of '{expr.callee}' expects {type_to_str(param.type_ann)}, got {type_to_str(at)}",
+                            arg.span,
+                        )
+            expr.inferred_type = fn.return_type
+            return fn.return_type
+
+        self.error(f"Undefined function '{expr.callee}'", expr.span)
+        return None
+
+
+def typecheck_program(program: Program) -> TypeChecker:
+    checker = TypeChecker(program)
+    checker.check()
+    return checker
