@@ -1,0 +1,999 @@
+{
+  "contract_sha256": "27ee701cf8c1931328fb8a0c712dcb2685278879ed4553079ad8af5565268e00",
+  "items": {
+    "fns": {
+      "check_permission": {
+        "canonical": {
+          "ensures": [
+            {
+              "left": {
+                "name": "result",
+                "node": "VarExpr"
+              },
+              "node": "BinOp",
+              "op": "==",
+              "right": {
+                "left": {
+                  "node": "UnaryOp",
+                  "op": "!",
+                  "operand": {
+                    "field": "locked",
+                    "node": "FieldExpr",
+                    "target": {
+                      "name": "s",
+                      "node": "VarExpr"
+                    }
+                  }
+                },
+                "node": "BinOp",
+                "op": "&&",
+                "right": {
+                  "args": [
+                    {
+                      "field": "role",
+                      "node": "FieldExpr",
+                      "target": {
+                        "name": "s",
+                        "node": "VarExpr"
+                      }
+                    },
+                    {
+                      "name": "action",
+                      "node": "VarExpr"
+                    }
+                  ],
+                  "callee": "can_perform",
+                  "node": "CallExpr"
+                }
+              }
+            },
+            {
+              "left": {
+                "name": "result",
+                "node": "VarExpr"
+              },
+              "node": "BinOp",
+              "op": "==>",
+              "right": {
+                "node": "UnaryOp",
+                "op": "!",
+                "operand": {
+                  "field": "locked",
+                  "node": "FieldExpr",
+                  "target": {
+                    "name": "s",
+                    "node": "VarExpr"
+                  }
+                }
+              }
+            },
+            {
+              "left": {
+                "left": {
+                  "field": "role",
+                  "node": "FieldExpr",
+                  "target": {
+                    "name": "s",
+                    "node": "VarExpr"
+                  }
+                },
+                "node": "BinOp",
+                "op": "==",
+                "right": {
+                  "node": "IntLit",
+                  "value": 0
+                }
+              },
+              "node": "BinOp",
+              "op": "==>",
+              "right": {
+                "node": "UnaryOp",
+                "op": "!",
+                "operand": {
+                  "name": "result",
+                  "node": "VarExpr"
+                }
+              }
+            }
+          ],
+          "name": "check_permission",
+          "node": "FnContract",
+          "params": [
+            {
+              "mutable": false,
+              "name": "s",
+              "type": {
+                "name": "Session",
+                "node": "StructType"
+              }
+            },
+            {
+              "mutable": false,
+              "name": "action",
+              "type": {
+                "name": "u32",
+                "node": "PrimitiveType"
+              }
+            }
+          ],
+          "requires": [
+            {
+              "args": [
+                {
+                  "name": "s",
+                  "node": "VarExpr"
+                }
+              ],
+              "callee": "valid_session",
+              "node": "CallExpr"
+            },
+            {
+              "args": [
+                {
+                  "name": "action",
+                  "node": "VarExpr"
+                }
+              ],
+              "callee": "valid_action",
+              "node": "CallExpr"
+            }
+          ],
+          "return_type": {
+            "name": "bool",
+            "node": "PrimitiveType"
+          }
+        },
+        "sha256": "42a3ddd45d5af3b25fbf00ac7174327ea11975eb7c4dc4d5ae7694e74f8ce465"
+      },
+      "escalate_role": {
+        "canonical": {
+          "ensures": [
+            {
+              "args": [
+                {
+                  "name": "result",
+                  "node": "VarExpr"
+                }
+              ],
+              "callee": "valid_session",
+              "node": "CallExpr"
+            },
+            {
+              "left": {
+                "field": "user_id",
+                "node": "FieldExpr",
+                "target": {
+                  "name": "result",
+                  "node": "VarExpr"
+                }
+              },
+              "node": "BinOp",
+              "op": "==",
+              "right": {
+                "expr": {
+                  "field": "user_id",
+                  "node": "FieldExpr",
+                  "target": {
+                    "name": "target",
+                    "node": "VarExpr"
+                  }
+                },
+                "node": "OldExpr"
+              }
+            },
+            {
+              "left": {
+                "field": "locked",
+                "node": "FieldExpr",
+                "target": {
+                  "name": "result",
+                  "node": "VarExpr"
+                }
+              },
+              "node": "BinOp",
+              "op": "==",
+              "right": {
+                "expr": {
+                  "field": "locked",
+                  "node": "FieldExpr",
+                  "target": {
+                    "name": "target",
+                    "node": "VarExpr"
+                  }
+                },
+                "node": "OldExpr"
+              }
+            },
+            {
+              "left": {
+                "field": "failed_attempts",
+                "node": "FieldExpr",
+                "target": {
+                  "name": "result",
+                  "node": "VarExpr"
+                }
+              },
+              "node": "BinOp",
+              "op": "==",
+              "right": {
+                "expr": {
+                  "field": "failed_attempts",
+                  "node": "FieldExpr",
+                  "target": {
+                    "name": "target",
+                    "node": "VarExpr"
+                  }
+                },
+                "node": "OldExpr"
+              }
+            },
+            {
+              "left": {
+                "left": {
+                  "node": "UnaryOp",
+                  "op": "!",
+                  "operand": {
+                    "field": "locked",
+                    "node": "FieldExpr",
+                    "target": {
+                      "name": "actor",
+                      "node": "VarExpr"
+                    }
+                  }
+                },
+                "node": "BinOp",
+                "op": "&&",
+                "right": {
+                  "left": {
+                    "field": "role",
+                    "node": "FieldExpr",
+                    "target": {
+                      "name": "actor",
+                      "node": "VarExpr"
+                    }
+                  },
+                  "node": "BinOp",
+                  "op": "==",
+                  "right": {
+                    "node": "IntLit",
+                    "value": 3
+                  }
+                }
+              },
+              "node": "BinOp",
+              "op": "==>",
+              "right": {
+                "left": {
+                  "field": "role",
+                  "node": "FieldExpr",
+                  "target": {
+                    "name": "result",
+                    "node": "VarExpr"
+                  }
+                },
+                "node": "BinOp",
+                "op": "==",
+                "right": {
+                  "name": "new_role",
+                  "node": "VarExpr"
+                }
+              }
+            },
+            {
+              "left": {
+                "left": {
+                  "field": "locked",
+                  "node": "FieldExpr",
+                  "target": {
+                    "name": "actor",
+                    "node": "VarExpr"
+                  }
+                },
+                "node": "BinOp",
+                "op": "||",
+                "right": {
+                  "left": {
+                    "field": "role",
+                    "node": "FieldExpr",
+                    "target": {
+                      "name": "actor",
+                      "node": "VarExpr"
+                    }
+                  },
+                  "node": "BinOp",
+                  "op": "<",
+                  "right": {
+                    "node": "IntLit",
+                    "value": 3
+                  }
+                }
+              },
+              "node": "BinOp",
+              "op": "==>",
+              "right": {
+                "left": {
+                  "field": "role",
+                  "node": "FieldExpr",
+                  "target": {
+                    "name": "result",
+                    "node": "VarExpr"
+                  }
+                },
+                "node": "BinOp",
+                "op": "==",
+                "right": {
+                  "expr": {
+                    "field": "role",
+                    "node": "FieldExpr",
+                    "target": {
+                      "name": "target",
+                      "node": "VarExpr"
+                    }
+                  },
+                  "node": "OldExpr"
+                }
+              }
+            }
+          ],
+          "name": "escalate_role",
+          "node": "FnContract",
+          "params": [
+            {
+              "mutable": false,
+              "name": "actor",
+              "type": {
+                "name": "Session",
+                "node": "StructType"
+              }
+            },
+            {
+              "mutable": true,
+              "name": "target",
+              "type": {
+                "name": "Session",
+                "node": "StructType"
+              }
+            },
+            {
+              "mutable": false,
+              "name": "new_role",
+              "type": {
+                "name": "u32",
+                "node": "PrimitiveType"
+              }
+            }
+          ],
+          "requires": [
+            {
+              "args": [
+                {
+                  "name": "actor",
+                  "node": "VarExpr"
+                }
+              ],
+              "callee": "valid_session",
+              "node": "CallExpr"
+            },
+            {
+              "args": [
+                {
+                  "name": "target",
+                  "node": "VarExpr"
+                }
+              ],
+              "callee": "valid_session",
+              "node": "CallExpr"
+            },
+            {
+              "args": [
+                {
+                  "name": "new_role",
+                  "node": "VarExpr"
+                }
+              ],
+              "callee": "valid_role",
+              "node": "CallExpr"
+            }
+          ],
+          "return_type": {
+            "name": "Session",
+            "node": "StructType"
+          }
+        },
+        "sha256": "e8ad07c75cc7c86cf2f30fe14458bd98c129b6fefa59d0d3704427af1845bbda"
+      },
+      "record_auth_failure": {
+        "canonical": {
+          "ensures": [
+            {
+              "args": [
+                {
+                  "name": "result",
+                  "node": "VarExpr"
+                }
+              ],
+              "callee": "valid_session",
+              "node": "CallExpr"
+            },
+            {
+              "left": {
+                "field": "user_id",
+                "node": "FieldExpr",
+                "target": {
+                  "name": "result",
+                  "node": "VarExpr"
+                }
+              },
+              "node": "BinOp",
+              "op": "==",
+              "right": {
+                "expr": {
+                  "field": "user_id",
+                  "node": "FieldExpr",
+                  "target": {
+                    "name": "s",
+                    "node": "VarExpr"
+                  }
+                },
+                "node": "OldExpr"
+              }
+            },
+            {
+              "left": {
+                "field": "role",
+                "node": "FieldExpr",
+                "target": {
+                  "name": "result",
+                  "node": "VarExpr"
+                }
+              },
+              "node": "BinOp",
+              "op": "==",
+              "right": {
+                "expr": {
+                  "field": "role",
+                  "node": "FieldExpr",
+                  "target": {
+                    "name": "s",
+                    "node": "VarExpr"
+                  }
+                },
+                "node": "OldExpr"
+              }
+            },
+            {
+              "left": {
+                "left": {
+                  "expr": {
+                    "field": "failed_attempts",
+                    "node": "FieldExpr",
+                    "target": {
+                      "name": "s",
+                      "node": "VarExpr"
+                    }
+                  },
+                  "node": "OldExpr"
+                },
+                "node": "BinOp",
+                "op": "<",
+                "right": {
+                  "node": "IntLit",
+                  "value": 5
+                }
+              },
+              "node": "BinOp",
+              "op": "==>",
+              "right": {
+                "left": {
+                  "field": "failed_attempts",
+                  "node": "FieldExpr",
+                  "target": {
+                    "name": "result",
+                    "node": "VarExpr"
+                  }
+                },
+                "node": "BinOp",
+                "op": "==",
+                "right": {
+                  "left": {
+                    "expr": {
+                      "field": "failed_attempts",
+                      "node": "FieldExpr",
+                      "target": {
+                        "name": "s",
+                        "node": "VarExpr"
+                      }
+                    },
+                    "node": "OldExpr"
+                  },
+                  "node": "BinOp",
+                  "op": "+",
+                  "right": {
+                    "node": "IntLit",
+                    "value": 1
+                  }
+                }
+              }
+            },
+            {
+              "left": {
+                "left": {
+                  "expr": {
+                    "field": "failed_attempts",
+                    "node": "FieldExpr",
+                    "target": {
+                      "name": "s",
+                      "node": "VarExpr"
+                    }
+                  },
+                  "node": "OldExpr"
+                },
+                "node": "BinOp",
+                "op": "==",
+                "right": {
+                  "node": "IntLit",
+                  "value": 5
+                }
+              },
+              "node": "BinOp",
+              "op": "==>",
+              "right": {
+                "left": {
+                  "field": "failed_attempts",
+                  "node": "FieldExpr",
+                  "target": {
+                    "name": "result",
+                    "node": "VarExpr"
+                  }
+                },
+                "node": "BinOp",
+                "op": "==",
+                "right": {
+                  "node": "IntLit",
+                  "value": 5
+                }
+              }
+            },
+            {
+              "left": {
+                "left": {
+                  "field": "failed_attempts",
+                  "node": "FieldExpr",
+                  "target": {
+                    "name": "result",
+                    "node": "VarExpr"
+                  }
+                },
+                "node": "BinOp",
+                "op": "==",
+                "right": {
+                  "node": "IntLit",
+                  "value": 5
+                }
+              },
+              "node": "BinOp",
+              "op": "==>",
+              "right": {
+                "field": "locked",
+                "node": "FieldExpr",
+                "target": {
+                  "name": "result",
+                  "node": "VarExpr"
+                }
+              }
+            },
+            {
+              "left": {
+                "expr": {
+                  "field": "locked",
+                  "node": "FieldExpr",
+                  "target": {
+                    "name": "s",
+                    "node": "VarExpr"
+                  }
+                },
+                "node": "OldExpr"
+              },
+              "node": "BinOp",
+              "op": "==>",
+              "right": {
+                "field": "locked",
+                "node": "FieldExpr",
+                "target": {
+                  "name": "result",
+                  "node": "VarExpr"
+                }
+              }
+            }
+          ],
+          "name": "record_auth_failure",
+          "node": "FnContract",
+          "params": [
+            {
+              "mutable": true,
+              "name": "s",
+              "type": {
+                "name": "Session",
+                "node": "StructType"
+              }
+            }
+          ],
+          "requires": [
+            {
+              "args": [
+                {
+                  "name": "s",
+                  "node": "VarExpr"
+                }
+              ],
+              "callee": "valid_session",
+              "node": "CallExpr"
+            }
+          ],
+          "return_type": {
+            "name": "Session",
+            "node": "StructType"
+          }
+        },
+        "sha256": "a10fd4cf792621c4c5a3255936d160797201493741ddd9c3b3d2c93a6cae98f5"
+      }
+    },
+    "spec_fns": {
+      "can_perform": {
+        "canonical": {
+          "body": {
+            "left": {
+              "left": {
+                "left": {
+                  "left": {
+                    "left": {
+                      "name": "action",
+                      "node": "VarExpr"
+                    },
+                    "node": "BinOp",
+                    "op": "==",
+                    "right": {
+                      "node": "IntLit",
+                      "value": 0
+                    }
+                  },
+                  "node": "BinOp",
+                  "op": "&&",
+                  "right": {
+                    "left": {
+                      "name": "role",
+                      "node": "VarExpr"
+                    },
+                    "node": "BinOp",
+                    "op": ">=",
+                    "right": {
+                      "node": "IntLit",
+                      "value": 1
+                    }
+                  }
+                },
+                "node": "BinOp",
+                "op": "||",
+                "right": {
+                  "left": {
+                    "left": {
+                      "name": "action",
+                      "node": "VarExpr"
+                    },
+                    "node": "BinOp",
+                    "op": "==",
+                    "right": {
+                      "node": "IntLit",
+                      "value": 1
+                    }
+                  },
+                  "node": "BinOp",
+                  "op": "&&",
+                  "right": {
+                    "left": {
+                      "name": "role",
+                      "node": "VarExpr"
+                    },
+                    "node": "BinOp",
+                    "op": ">=",
+                    "right": {
+                      "node": "IntLit",
+                      "value": 2
+                    }
+                  }
+                }
+              },
+              "node": "BinOp",
+              "op": "||",
+              "right": {
+                "left": {
+                  "left": {
+                    "name": "action",
+                    "node": "VarExpr"
+                  },
+                  "node": "BinOp",
+                  "op": "==",
+                  "right": {
+                    "node": "IntLit",
+                    "value": 2
+                  }
+                },
+                "node": "BinOp",
+                "op": "&&",
+                "right": {
+                  "left": {
+                    "name": "role",
+                    "node": "VarExpr"
+                  },
+                  "node": "BinOp",
+                  "op": ">=",
+                  "right": {
+                    "node": "IntLit",
+                    "value": 3
+                  }
+                }
+              }
+            },
+            "node": "BinOp",
+            "op": "||",
+            "right": {
+              "left": {
+                "left": {
+                  "name": "action",
+                  "node": "VarExpr"
+                },
+                "node": "BinOp",
+                "op": "==",
+                "right": {
+                  "node": "IntLit",
+                  "value": 3
+                }
+              },
+              "node": "BinOp",
+              "op": "&&",
+              "right": {
+                "left": {
+                  "name": "role",
+                  "node": "VarExpr"
+                },
+                "node": "BinOp",
+                "op": ">=",
+                "right": {
+                  "node": "IntLit",
+                  "value": 3
+                }
+              }
+            }
+          },
+          "ensures": [],
+          "name": "can_perform",
+          "node": "SpecFnDecl",
+          "params": [
+            {
+              "mutable": false,
+              "name": "role",
+              "type": {
+                "name": "u32",
+                "node": "PrimitiveType"
+              }
+            },
+            {
+              "mutable": false,
+              "name": "action",
+              "type": {
+                "name": "u32",
+                "node": "PrimitiveType"
+              }
+            }
+          ],
+          "requires": [],
+          "return_type": {
+            "name": "bool",
+            "node": "PrimitiveType"
+          }
+        },
+        "sha256": "71da4923e3508518107884dcc6ea7aa83452124e3092a9b1ead3776d1160dc39"
+      },
+      "valid_action": {
+        "canonical": {
+          "body": {
+            "left": {
+              "name": "a",
+              "node": "VarExpr"
+            },
+            "node": "BinOp",
+            "op": "<=",
+            "right": {
+              "node": "IntLit",
+              "value": 3
+            }
+          },
+          "ensures": [],
+          "name": "valid_action",
+          "node": "SpecFnDecl",
+          "params": [
+            {
+              "mutable": false,
+              "name": "a",
+              "type": {
+                "name": "u32",
+                "node": "PrimitiveType"
+              }
+            }
+          ],
+          "requires": [],
+          "return_type": {
+            "name": "bool",
+            "node": "PrimitiveType"
+          }
+        },
+        "sha256": "3f7f2021b6c5a89d21ca7f45cf24dd9c6b84c22428129c3cb792f5c840155f4f"
+      },
+      "valid_role": {
+        "canonical": {
+          "body": {
+            "left": {
+              "name": "r",
+              "node": "VarExpr"
+            },
+            "node": "BinOp",
+            "op": "<=",
+            "right": {
+              "node": "IntLit",
+              "value": 3
+            }
+          },
+          "ensures": [],
+          "name": "valid_role",
+          "node": "SpecFnDecl",
+          "params": [
+            {
+              "mutable": false,
+              "name": "r",
+              "type": {
+                "name": "u32",
+                "node": "PrimitiveType"
+              }
+            }
+          ],
+          "requires": [],
+          "return_type": {
+            "name": "bool",
+            "node": "PrimitiveType"
+          }
+        },
+        "sha256": "5b85474b64e530858b4767d878c491980199a2f1c30407ed21afd515a2ddcf6e"
+      },
+      "valid_session": {
+        "canonical": {
+          "body": {
+            "left": {
+              "left": {
+                "args": [
+                  {
+                    "field": "role",
+                    "node": "FieldExpr",
+                    "target": {
+                      "name": "s",
+                      "node": "VarExpr"
+                    }
+                  }
+                ],
+                "callee": "valid_role",
+                "node": "CallExpr"
+              },
+              "node": "BinOp",
+              "op": "&&",
+              "right": {
+                "left": {
+                  "field": "failed_attempts",
+                  "node": "FieldExpr",
+                  "target": {
+                    "name": "s",
+                    "node": "VarExpr"
+                  }
+                },
+                "node": "BinOp",
+                "op": "<=",
+                "right": {
+                  "node": "IntLit",
+                  "value": 5
+                }
+              }
+            },
+            "node": "BinOp",
+            "op": "&&",
+            "right": {
+              "left": {
+                "left": {
+                  "field": "failed_attempts",
+                  "node": "FieldExpr",
+                  "target": {
+                    "name": "s",
+                    "node": "VarExpr"
+                  }
+                },
+                "node": "BinOp",
+                "op": "==",
+                "right": {
+                  "node": "IntLit",
+                  "value": 5
+                }
+              },
+              "node": "BinOp",
+              "op": "==>",
+              "right": {
+                "field": "locked",
+                "node": "FieldExpr",
+                "target": {
+                  "name": "s",
+                  "node": "VarExpr"
+                }
+              }
+            }
+          },
+          "ensures": [],
+          "name": "valid_session",
+          "node": "SpecFnDecl",
+          "params": [
+            {
+              "mutable": false,
+              "name": "s",
+              "type": {
+                "name": "Session",
+                "node": "StructType"
+              }
+            }
+          ],
+          "requires": [],
+          "return_type": {
+            "name": "bool",
+            "node": "PrimitiveType"
+          }
+        },
+        "sha256": "b2433a8729d77d39abc9218dad2c72641500810b090528b5f479197fe73063ae"
+      }
+    },
+    "structs": {
+      "Session": {
+        "canonical": {
+          "fields": [
+            {
+              "name": "user_id",
+              "type": {
+                "name": "u32",
+                "node": "PrimitiveType"
+              }
+            },
+            {
+              "name": "role",
+              "type": {
+                "name": "u32",
+                "node": "PrimitiveType"
+              }
+            },
+            {
+              "name": "locked",
+              "type": {
+                "name": "bool",
+                "node": "PrimitiveType"
+              }
+            },
+            {
+              "name": "failed_attempts",
+              "type": {
+                "name": "u32",
+                "node": "PrimitiveType"
+              }
+            }
+          ],
+          "name": "Session",
+          "node": "StructDecl"
+        },
+        "sha256": "2ee44f85032a82f326f988b0aa923c7b059430865587a3c924f4820814419416"
+      }
+    }
+  },
+  "schema_version": "zeta-lock-v0.1",
+  "spec_file": "rbac_state_machine.zeta.spec"
+}

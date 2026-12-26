@@ -1,0 +1,973 @@
+{
+  "contract_sha256": "858bcb00b3c89dd6151188dba9166f5bfa2d75da4602b6c7aa5bfc3d0cda11d6",
+  "items": {
+    "fns": {
+      "rb_find_marker": {
+        "canonical": {
+          "ensures": [
+            {
+              "left": {
+                "name": "result",
+                "node": "VarExpr"
+              },
+              "node": "BinOp",
+              "op": ">=",
+              "right": {
+                "node": "UnaryOp",
+                "op": "-",
+                "operand": {
+                  "node": "IntLit",
+                  "value": 1
+                }
+              }
+            },
+            {
+              "left": {
+                "name": "result",
+                "node": "VarExpr"
+              },
+              "node": "BinOp",
+              "op": "<",
+              "right": {
+                "field": "count",
+                "node": "FieldExpr",
+                "target": {
+                  "name": "rb",
+                  "node": "VarExpr"
+                }
+              }
+            },
+            {
+              "left": {
+                "left": {
+                  "name": "result",
+                  "node": "VarExpr"
+                },
+                "node": "BinOp",
+                "op": ">=",
+                "right": {
+                  "node": "IntLit",
+                  "value": 0
+                }
+              },
+              "node": "BinOp",
+              "op": "==>",
+              "right": {
+                "left": {
+                  "index": {
+                    "left": {
+                      "left": {
+                        "field": "head",
+                        "node": "FieldExpr",
+                        "target": {
+                          "name": "rb",
+                          "node": "VarExpr"
+                        }
+                      },
+                      "node": "BinOp",
+                      "op": "+",
+                      "right": {
+                        "name": "result",
+                        "node": "VarExpr"
+                      }
+                    },
+                    "node": "BinOp",
+                    "op": "%",
+                    "right": {
+                      "field": "cap",
+                      "node": "FieldExpr",
+                      "target": {
+                        "name": "rb",
+                        "node": "VarExpr"
+                      }
+                    }
+                  },
+                  "node": "IndexExpr",
+                  "target": {
+                    "field": "buf",
+                    "node": "FieldExpr",
+                    "target": {
+                      "name": "rb",
+                      "node": "VarExpr"
+                    }
+                  }
+                },
+                "node": "BinOp",
+                "op": "==",
+                "right": {
+                  "name": "marker",
+                  "node": "VarExpr"
+                }
+              }
+            },
+            {
+              "left": {
+                "left": {
+                  "name": "result",
+                  "node": "VarExpr"
+                },
+                "node": "BinOp",
+                "op": "==",
+                "right": {
+                  "node": "UnaryOp",
+                  "op": "-",
+                  "operand": {
+                    "node": "IntLit",
+                    "value": 1
+                  }
+                }
+              },
+              "node": "BinOp",
+              "op": "==>",
+              "right": {
+                "binders": [
+                  [
+                    "k",
+                    {
+                      "name": "int",
+                      "node": "PrimitiveType"
+                    }
+                  ]
+                ],
+                "body": {
+                  "left": {
+                    "left": {
+                      "left": {
+                        "node": "IntLit",
+                        "value": 0
+                      },
+                      "node": "BinOp",
+                      "op": "<=",
+                      "right": {
+                        "name": "k",
+                        "node": "VarExpr"
+                      }
+                    },
+                    "node": "BinOp",
+                    "op": "&&",
+                    "right": {
+                      "left": {
+                        "name": "k",
+                        "node": "VarExpr"
+                      },
+                      "node": "BinOp",
+                      "op": "<",
+                      "right": {
+                        "field": "count",
+                        "node": "FieldExpr",
+                        "target": {
+                          "name": "rb",
+                          "node": "VarExpr"
+                        }
+                      }
+                    }
+                  },
+                  "node": "BinOp",
+                  "op": "==>",
+                  "right": {
+                    "left": {
+                      "index": {
+                        "left": {
+                          "left": {
+                            "field": "head",
+                            "node": "FieldExpr",
+                            "target": {
+                              "name": "rb",
+                              "node": "VarExpr"
+                            }
+                          },
+                          "node": "BinOp",
+                          "op": "+",
+                          "right": {
+                            "name": "k",
+                            "node": "VarExpr"
+                          }
+                        },
+                        "node": "BinOp",
+                        "op": "%",
+                        "right": {
+                          "field": "cap",
+                          "node": "FieldExpr",
+                          "target": {
+                            "name": "rb",
+                            "node": "VarExpr"
+                          }
+                        }
+                      },
+                      "node": "IndexExpr",
+                      "target": {
+                        "field": "buf",
+                        "node": "FieldExpr",
+                        "target": {
+                          "name": "rb",
+                          "node": "VarExpr"
+                        }
+                      }
+                    },
+                    "node": "BinOp",
+                    "op": "!=",
+                    "right": {
+                      "name": "marker",
+                      "node": "VarExpr"
+                    }
+                  }
+                },
+                "kind": "forall",
+                "node": "QuantifierExpr"
+              }
+            },
+            {
+              "left": {
+                "binders": [
+                  [
+                    "k",
+                    {
+                      "name": "int",
+                      "node": "PrimitiveType"
+                    }
+                  ]
+                ],
+                "body": {
+                  "left": {
+                    "left": {
+                      "left": {
+                        "node": "IntLit",
+                        "value": 0
+                      },
+                      "node": "BinOp",
+                      "op": "<=",
+                      "right": {
+                        "name": "k",
+                        "node": "VarExpr"
+                      }
+                    },
+                    "node": "BinOp",
+                    "op": "&&",
+                    "right": {
+                      "left": {
+                        "name": "k",
+                        "node": "VarExpr"
+                      },
+                      "node": "BinOp",
+                      "op": "<",
+                      "right": {
+                        "field": "count",
+                        "node": "FieldExpr",
+                        "target": {
+                          "name": "rb",
+                          "node": "VarExpr"
+                        }
+                      }
+                    }
+                  },
+                  "node": "BinOp",
+                  "op": "&&",
+                  "right": {
+                    "left": {
+                      "index": {
+                        "left": {
+                          "left": {
+                            "field": "head",
+                            "node": "FieldExpr",
+                            "target": {
+                              "name": "rb",
+                              "node": "VarExpr"
+                            }
+                          },
+                          "node": "BinOp",
+                          "op": "+",
+                          "right": {
+                            "name": "k",
+                            "node": "VarExpr"
+                          }
+                        },
+                        "node": "BinOp",
+                        "op": "%",
+                        "right": {
+                          "field": "cap",
+                          "node": "FieldExpr",
+                          "target": {
+                            "name": "rb",
+                            "node": "VarExpr"
+                          }
+                        }
+                      },
+                      "node": "IndexExpr",
+                      "target": {
+                        "field": "buf",
+                        "node": "FieldExpr",
+                        "target": {
+                          "name": "rb",
+                          "node": "VarExpr"
+                        }
+                      }
+                    },
+                    "node": "BinOp",
+                    "op": "==",
+                    "right": {
+                      "name": "marker",
+                      "node": "VarExpr"
+                    }
+                  }
+                },
+                "kind": "exists",
+                "node": "QuantifierExpr"
+              },
+              "node": "BinOp",
+              "op": "==>",
+              "right": {
+                "left": {
+                  "name": "result",
+                  "node": "VarExpr"
+                },
+                "node": "BinOp",
+                "op": ">=",
+                "right": {
+                  "node": "IntLit",
+                  "value": 0
+                }
+              }
+            }
+          ],
+          "name": "rb_find_marker",
+          "node": "FnContract",
+          "params": [
+            {
+              "mutable": false,
+              "name": "rb",
+              "type": {
+                "name": "RingBuffer",
+                "node": "StructType"
+              }
+            },
+            {
+              "mutable": false,
+              "name": "marker",
+              "type": {
+                "name": "i64",
+                "node": "PrimitiveType"
+              }
+            }
+          ],
+          "requires": [
+            {
+              "args": [
+                {
+                  "name": "rb",
+                  "node": "VarExpr"
+                }
+              ],
+              "callee": "rb_valid",
+              "node": "CallExpr"
+            }
+          ],
+          "return_type": {
+            "name": "int",
+            "node": "PrimitiveType"
+          }
+        },
+        "sha256": "a966dfe2352009cdf79f286e0e0f771e886c2e4f90ee96849a4d429661727205"
+      },
+      "rb_peek_at": {
+        "canonical": {
+          "ensures": [
+            {
+              "left": {
+                "name": "result",
+                "node": "VarExpr"
+              },
+              "node": "BinOp",
+              "op": "==",
+              "right": {
+                "index": {
+                  "left": {
+                    "left": {
+                      "field": "head",
+                      "node": "FieldExpr",
+                      "target": {
+                        "name": "rb",
+                        "node": "VarExpr"
+                      }
+                    },
+                    "node": "BinOp",
+                    "op": "+",
+                    "right": {
+                      "name": "offset",
+                      "node": "VarExpr"
+                    }
+                  },
+                  "node": "BinOp",
+                  "op": "%",
+                  "right": {
+                    "field": "cap",
+                    "node": "FieldExpr",
+                    "target": {
+                      "name": "rb",
+                      "node": "VarExpr"
+                    }
+                  }
+                },
+                "node": "IndexExpr",
+                "target": {
+                  "field": "buf",
+                  "node": "FieldExpr",
+                  "target": {
+                    "name": "rb",
+                    "node": "VarExpr"
+                  }
+                }
+              }
+            }
+          ],
+          "name": "rb_peek_at",
+          "node": "FnContract",
+          "params": [
+            {
+              "mutable": false,
+              "name": "rb",
+              "type": {
+                "name": "RingBuffer",
+                "node": "StructType"
+              }
+            },
+            {
+              "mutable": false,
+              "name": "offset",
+              "type": {
+                "name": "int",
+                "node": "PrimitiveType"
+              }
+            }
+          ],
+          "requires": [
+            {
+              "args": [
+                {
+                  "name": "rb",
+                  "node": "VarExpr"
+                }
+              ],
+              "callee": "rb_valid",
+              "node": "CallExpr"
+            },
+            {
+              "left": {
+                "node": "IntLit",
+                "value": 0
+              },
+              "node": "BinOp",
+              "op": "<=",
+              "right": {
+                "name": "offset",
+                "node": "VarExpr"
+              }
+            },
+            {
+              "left": {
+                "name": "offset",
+                "node": "VarExpr"
+              },
+              "node": "BinOp",
+              "op": "<",
+              "right": {
+                "field": "count",
+                "node": "FieldExpr",
+                "target": {
+                  "name": "rb",
+                  "node": "VarExpr"
+                }
+              }
+            }
+          ],
+          "return_type": {
+            "name": "i64",
+            "node": "PrimitiveType"
+          }
+        },
+        "sha256": "05678fee780dd3665b2196259fe55067dfa0ba65293c175d708b9d8bc287c0d5"
+      },
+      "rb_push": {
+        "canonical": {
+          "ensures": [
+            {
+              "args": [
+                {
+                  "name": "result",
+                  "node": "VarExpr"
+                }
+              ],
+              "callee": "rb_valid",
+              "node": "CallExpr"
+            },
+            {
+              "left": {
+                "field": "cap",
+                "node": "FieldExpr",
+                "target": {
+                  "name": "result",
+                  "node": "VarExpr"
+                }
+              },
+              "node": "BinOp",
+              "op": "==",
+              "right": {
+                "expr": {
+                  "field": "cap",
+                  "node": "FieldExpr",
+                  "target": {
+                    "name": "rb",
+                    "node": "VarExpr"
+                  }
+                },
+                "node": "OldExpr"
+              }
+            },
+            {
+              "left": {
+                "field": "head",
+                "node": "FieldExpr",
+                "target": {
+                  "name": "result",
+                  "node": "VarExpr"
+                }
+              },
+              "node": "BinOp",
+              "op": "==",
+              "right": {
+                "expr": {
+                  "field": "head",
+                  "node": "FieldExpr",
+                  "target": {
+                    "name": "rb",
+                    "node": "VarExpr"
+                  }
+                },
+                "node": "OldExpr"
+              }
+            },
+            {
+              "left": {
+                "field": "count",
+                "node": "FieldExpr",
+                "target": {
+                  "name": "result",
+                  "node": "VarExpr"
+                }
+              },
+              "node": "BinOp",
+              "op": "==",
+              "right": {
+                "left": {
+                  "expr": {
+                    "field": "count",
+                    "node": "FieldExpr",
+                    "target": {
+                      "name": "rb",
+                      "node": "VarExpr"
+                    }
+                  },
+                  "node": "OldExpr"
+                },
+                "node": "BinOp",
+                "op": "+",
+                "right": {
+                  "node": "IntLit",
+                  "value": 1
+                }
+              }
+            },
+            {
+              "left": {
+                "index": {
+                  "expr": {
+                    "field": "tail",
+                    "node": "FieldExpr",
+                    "target": {
+                      "name": "rb",
+                      "node": "VarExpr"
+                    }
+                  },
+                  "node": "OldExpr"
+                },
+                "node": "IndexExpr",
+                "target": {
+                  "field": "buf",
+                  "node": "FieldExpr",
+                  "target": {
+                    "name": "result",
+                    "node": "VarExpr"
+                  }
+                }
+              },
+              "node": "BinOp",
+              "op": "==",
+              "right": {
+                "name": "val",
+                "node": "VarExpr"
+              }
+            }
+          ],
+          "name": "rb_push",
+          "node": "FnContract",
+          "params": [
+            {
+              "mutable": true,
+              "name": "rb",
+              "type": {
+                "name": "RingBuffer",
+                "node": "StructType"
+              }
+            },
+            {
+              "mutable": false,
+              "name": "val",
+              "type": {
+                "name": "i64",
+                "node": "PrimitiveType"
+              }
+            }
+          ],
+          "requires": [
+            {
+              "args": [
+                {
+                  "name": "rb",
+                  "node": "VarExpr"
+                }
+              ],
+              "callee": "rb_valid",
+              "node": "CallExpr"
+            },
+            {
+              "left": {
+                "field": "count",
+                "node": "FieldExpr",
+                "target": {
+                  "name": "rb",
+                  "node": "VarExpr"
+                }
+              },
+              "node": "BinOp",
+              "op": "<",
+              "right": {
+                "field": "cap",
+                "node": "FieldExpr",
+                "target": {
+                  "name": "rb",
+                  "node": "VarExpr"
+                }
+              }
+            }
+          ],
+          "return_type": {
+            "name": "RingBuffer",
+            "node": "StructType"
+          }
+        },
+        "sha256": "2c67a7e786aedaa1d482d7499b540354634eb6692bd11a811fe1448424c1db82"
+      }
+    },
+    "spec_fns": {
+      "rb_valid": {
+        "canonical": {
+          "body": {
+            "left": {
+              "left": {
+                "left": {
+                  "left": {
+                    "left": {
+                      "left": {
+                        "left": {
+                          "left": {
+                            "left": {
+                              "field": "cap",
+                              "node": "FieldExpr",
+                              "target": {
+                                "name": "rb",
+                                "node": "VarExpr"
+                              }
+                            },
+                            "node": "BinOp",
+                            "op": ">",
+                            "right": {
+                              "node": "IntLit",
+                              "value": 0
+                            }
+                          },
+                          "node": "BinOp",
+                          "op": "&&",
+                          "right": {
+                            "left": {
+                              "args": [
+                                {
+                                  "field": "buf",
+                                  "node": "FieldExpr",
+                                  "target": {
+                                    "name": "rb",
+                                    "node": "VarExpr"
+                                  }
+                                }
+                              ],
+                              "callee": "len",
+                              "node": "CallExpr"
+                            },
+                            "node": "BinOp",
+                            "op": "==",
+                            "right": {
+                              "field": "cap",
+                              "node": "FieldExpr",
+                              "target": {
+                                "name": "rb",
+                                "node": "VarExpr"
+                              }
+                            }
+                          }
+                        },
+                        "node": "BinOp",
+                        "op": "&&",
+                        "right": {
+                          "left": {
+                            "node": "IntLit",
+                            "value": 0
+                          },
+                          "node": "BinOp",
+                          "op": "<=",
+                          "right": {
+                            "field": "head",
+                            "node": "FieldExpr",
+                            "target": {
+                              "name": "rb",
+                              "node": "VarExpr"
+                            }
+                          }
+                        }
+                      },
+                      "node": "BinOp",
+                      "op": "&&",
+                      "right": {
+                        "left": {
+                          "field": "head",
+                          "node": "FieldExpr",
+                          "target": {
+                            "name": "rb",
+                            "node": "VarExpr"
+                          }
+                        },
+                        "node": "BinOp",
+                        "op": "<",
+                        "right": {
+                          "field": "cap",
+                          "node": "FieldExpr",
+                          "target": {
+                            "name": "rb",
+                            "node": "VarExpr"
+                          }
+                        }
+                      }
+                    },
+                    "node": "BinOp",
+                    "op": "&&",
+                    "right": {
+                      "left": {
+                        "node": "IntLit",
+                        "value": 0
+                      },
+                      "node": "BinOp",
+                      "op": "<=",
+                      "right": {
+                        "field": "tail",
+                        "node": "FieldExpr",
+                        "target": {
+                          "name": "rb",
+                          "node": "VarExpr"
+                        }
+                      }
+                    }
+                  },
+                  "node": "BinOp",
+                  "op": "&&",
+                  "right": {
+                    "left": {
+                      "field": "tail",
+                      "node": "FieldExpr",
+                      "target": {
+                        "name": "rb",
+                        "node": "VarExpr"
+                      }
+                    },
+                    "node": "BinOp",
+                    "op": "<",
+                    "right": {
+                      "field": "cap",
+                      "node": "FieldExpr",
+                      "target": {
+                        "name": "rb",
+                        "node": "VarExpr"
+                      }
+                    }
+                  }
+                },
+                "node": "BinOp",
+                "op": "&&",
+                "right": {
+                  "left": {
+                    "node": "IntLit",
+                    "value": 0
+                  },
+                  "node": "BinOp",
+                  "op": "<=",
+                  "right": {
+                    "field": "count",
+                    "node": "FieldExpr",
+                    "target": {
+                      "name": "rb",
+                      "node": "VarExpr"
+                    }
+                  }
+                }
+              },
+              "node": "BinOp",
+              "op": "&&",
+              "right": {
+                "left": {
+                  "field": "count",
+                  "node": "FieldExpr",
+                  "target": {
+                    "name": "rb",
+                    "node": "VarExpr"
+                  }
+                },
+                "node": "BinOp",
+                "op": "<=",
+                "right": {
+                  "field": "cap",
+                  "node": "FieldExpr",
+                  "target": {
+                    "name": "rb",
+                    "node": "VarExpr"
+                  }
+                }
+              }
+            },
+            "node": "BinOp",
+            "op": "&&",
+            "right": {
+              "left": {
+                "left": {
+                  "left": {
+                    "field": "head",
+                    "node": "FieldExpr",
+                    "target": {
+                      "name": "rb",
+                      "node": "VarExpr"
+                    }
+                  },
+                  "node": "BinOp",
+                  "op": "+",
+                  "right": {
+                    "field": "count",
+                    "node": "FieldExpr",
+                    "target": {
+                      "name": "rb",
+                      "node": "VarExpr"
+                    }
+                  }
+                },
+                "node": "BinOp",
+                "op": "%",
+                "right": {
+                  "field": "cap",
+                  "node": "FieldExpr",
+                  "target": {
+                    "name": "rb",
+                    "node": "VarExpr"
+                  }
+                }
+              },
+              "node": "BinOp",
+              "op": "==",
+              "right": {
+                "field": "tail",
+                "node": "FieldExpr",
+                "target": {
+                  "name": "rb",
+                  "node": "VarExpr"
+                }
+              }
+            }
+          },
+          "ensures": [],
+          "name": "rb_valid",
+          "node": "SpecFnDecl",
+          "params": [
+            {
+              "mutable": false,
+              "name": "rb",
+              "type": {
+                "name": "RingBuffer",
+                "node": "StructType"
+              }
+            }
+          ],
+          "requires": [],
+          "return_type": {
+            "name": "bool",
+            "node": "PrimitiveType"
+          }
+        },
+        "sha256": "b86b7939ebcc7c212da5f0ab27c4a43e9f8e616e6d28c9242be0148fabc19e33"
+      }
+    },
+    "structs": {
+      "RingBuffer": {
+        "canonical": {
+          "fields": [
+            {
+              "name": "buf",
+              "type": {
+                "elem": {
+                  "name": "i64",
+                  "node": "PrimitiveType"
+                },
+                "node": "ArrayType"
+              }
+            },
+            {
+              "name": "head",
+              "type": {
+                "name": "int",
+                "node": "PrimitiveType"
+              }
+            },
+            {
+              "name": "tail",
+              "type": {
+                "name": "int",
+                "node": "PrimitiveType"
+              }
+            },
+            {
+              "name": "count",
+              "type": {
+                "name": "int",
+                "node": "PrimitiveType"
+              }
+            },
+            {
+              "name": "cap",
+              "type": {
+                "name": "int",
+                "node": "PrimitiveType"
+              }
+            }
+          ],
+          "name": "RingBuffer",
+          "node": "StructDecl"
+        },
+        "sha256": "34d82b117771623f1dbeff37d48202e945921840378439b7b7129496ba3d6cbd"
+      }
+    }
+  },
+  "schema_version": "zeta-lock-v0.1",
+  "spec_file": "ring_buffer.zeta.spec"
+}

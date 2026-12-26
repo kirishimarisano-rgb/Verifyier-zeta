@@ -802,6 +802,7 @@ class TypeChecker:
                     expr.span,
                 )
             else:
+                seen_mut_args: set[str] = set()
                 for arg, param in zip(expr.args, fn.params):
                     if param.mutable:
                         if not isinstance(arg, VarExpr) or arg.name not in env or not env[arg.name].mutable:
@@ -809,6 +810,13 @@ class TypeChecker:
                                 f"Mutable parameter '{param.name}' of '{expr.callee}' requires a mutable variable",
                                 arg.span,
                             )
+                        elif arg.name in seen_mut_args:
+                            self.error(
+                                f"Mutable variable '{arg.name}' cannot be passed to multiple 'mut' parameters in a single call (aliasing forbidden)",
+                                arg.span,
+                            )
+                        else:
+                            seen_mut_args.add(arg.name)
                     at = self._check_expr(arg, env, spec_ctx=False, allow_old=False, expected=param.type_ann)
                     if at and not types_equal(at, param.type_ann):
                         self.error(

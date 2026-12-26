@@ -447,12 +447,20 @@ class ContractAuditor:
         samples: list[dict[str, Any]] = []
         blocking: list[z3.BoolRef] = []
 
-        # Prefer small readable arrays (len <= 4) first, fall back to unrestricted if needed
+        # Prefer small readable arrays (len <= 4) first, including arrays inside structs
         small_array_hints: list[z3.BoolRef] = []
+
+        def collect_array_hints(val: z3.ExprRef, t: TypeNode) -> None:
+            if isinstance(t, ArrayType):
+                info = reg.array_sort_info(t)
+                small_array_hints.append(info.len_acc(val) <= 4)
+            elif isinstance(t, StructType):
+                sinfo = reg.struct_sort_info(t.name)
+                for f in sinfo.decl.fields:
+                    collect_array_hints(sinfo.accessors[f.name](val), f.type_ann)
+
         for p in fn.params:
-            if isinstance(p.type_ann, ArrayType):
-                info = reg.array_sort_info(p.type_ann)
-                small_array_hints.append(info.len_acc(env[p.name]) <= 4)
+            collect_array_hints(env[p.name], p.type_ann)
 
         for _ in range(count):
             model: Optional[z3.ModelRef] = None

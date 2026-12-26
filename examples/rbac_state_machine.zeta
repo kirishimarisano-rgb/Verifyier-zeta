@@ -1,0 +1,97 @@
+// RBAC Permission State Machine Implementation
+
+struct Session {
+    user_id: u32,
+    role: u32,
+    locked: bool,
+    failed_attempts: u32,
+}
+
+spec fn valid_role(r: u32) -> bool {
+    r <= 3
+}
+
+spec fn valid_action(a: u32) -> bool {
+    a <= 3
+}
+
+spec fn valid_session(s: Session) -> bool {
+    valid_role(s.role)
+    && s.failed_attempts <= 5
+    && (s.failed_attempts == 5 ==> s.locked)
+}
+
+spec fn can_perform(role: u32, action: u32) -> bool {
+    (action == 0 && role >= 1)
+    || (action == 1 && role >= 2)
+    || (action == 2 && role >= 3)
+    || (action == 3 && role >= 3)
+}
+
+fn check_permission(s: Session, action: u32) -> bool
+    requires {
+        valid_session(s);
+        valid_action(action);
+    }
+    ensures {
+        result == (!s.locked && can_perform(s.role, action));
+        result ==> !s.locked;
+        s.role == 0 ==> !result;
+    }
+{
+    if s.locked {
+        return false;
+    }
+    if action == 0 {
+        return s.role >= 1;
+    } else if action == 1 {
+        return s.role >= 2;
+    } else {
+        return s.role >= 3;
+    }
+}
+
+fn record_auth_failure(mut s: Session) -> Session
+    requires {
+        valid_session(s);
+    }
+    ensures {
+        valid_session(result);
+        result.user_id == old(s.user_id);
+        result.role == old(s.role);
+        old(s.failed_attempts) < 5 ==> result.failed_attempts == old(s.failed_attempts) + 1;
+        old(s.failed_attempts) == 5 ==> result.failed_attempts == 5;
+        result.failed_attempts == 5 ==> result.locked;
+        old(s.locked) ==> result.locked;
+    }
+{
+    if s.failed_attempts < 5 {
+        s.failed_attempts = s.failed_attempts + 1;
+        if s.failed_attempts == 5 {
+            s.locked = true;
+        }
+    }
+    return s;
+}
+
+fn escalate_role(actor: Session, mut target: Session, new_role: u32) -> Session
+    requires {
+        valid_session(actor);
+        valid_session(target);
+        valid_role(new_role);
+    }
+    ensures {
+        valid_session(result);
+        result.user_id == old(target.user_id);
+        result.locked == old(target.locked);
+        result.failed_attempts == old(target.failed_attempts);
+        (!actor.locked && actor.role == 3) ==> result.role == new_role;
+        (actor.locked || actor.role < 3) ==> result.role == old(target.role);
+    }
+{
+    let allowed: bool = check_permission(actor, 3);
+    if allowed {
+        target.role = new_role;
+    }
+    return target;
+}

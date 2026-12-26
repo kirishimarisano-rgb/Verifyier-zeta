@@ -789,37 +789,37 @@ class Verifier:
     # ------------------------------------------------------------------
 
     def _exec_block(self, stmts: list[Stmt], states: list[SymState]) -> list[SymState]:
-        # Track outer variable bindings so inner `let` bindings do not leak or overwrite shadowed outer vars
-        outer_snapshots: list[tuple[dict[str, z3.ExprRef], dict[str, TypeNode]]] = [
-            (dict(st.env), dict(st.types)) for st in states
-        ]
-        # Track which names were newly declared via LetStmt inside this block
+        # Track outer variable bindings per incoming state so inner `let` bindings never leak or overwrite shadowed outer vars
         declared_in_block: set[str] = {s.name for s in stmts if isinstance(s, LetStmt)}
+        all_results: list[SymState] = []
 
-        current = states
-        for stmt in stmts:
-            next_states: list[SymState] = []
-            for st in current:
-                if st.returned:
-                    next_states.append(st)
-                else:
-                    next_states.extend(self._exec_stmt(stmt, st))
-            current = next_states
-
-        if declared_in_block and outer_snapshots:
-            # Restore shadowed outer names and drop block-local names on non-returned states
-            base_env, base_types = outer_snapshots[0]
-            for st in current:
-                if st.returned:
-                    continue
-                for name in declared_in_block:
-                    if name in base_env:
-                        st.env[name] = base_env[name]
-                        st.types[name] = base_types[name]
+        for init_st in states:
+            base_env = dict(init_st.env)
+            base_types = dict(init_st.types)
+            current = [init_st]
+            for stmt in stmts:
+                next_states: list[SymState] = []
+                for st in current:
+                    if st.returned:
+                        next_states.append(st)
                     else:
-                        st.env.pop(name, None)
-                        st.types.pop(name, None)
-        return current
+                        next_states.extend(self._exec_stmt(stmt, st))
+                current = next_states
+
+            if declared_in_block:
+                for st in current:
+                    if st.returned:
+                        continue
+                    for name in declared_in_block:
+                        if name in base_env:
+                            st.env[name] = base_env[name]
+                            st.types[name] = base_types[name]
+                        else:
+                            st.env.pop(name, None)
+                            st.types.pop(name, None)
+            all_results.extend(current)
+
+        return all_results
 
     def _exec_stmt(self, stmt: Stmt, state: SymState) -> list[SymState]:
         assert self.reg is not None
@@ -929,15 +929,20 @@ class Verifier:
                 root = self._root_var(s.target)
                 if root is not None:
                     out.add(root)
+                self._collect_mut_call_args(s.value, out)
             elif isinstance(s, IfStmt):
+                self._collect_mut_call_args(s.cond, out)
                 self._collect_modified_vars(s.then_block, out)
                 if s.else_block:
                     self._collect_modified_vars(s.else_block, out)
             elif isinstance(s, WhileStmt):
+                self._collect_mut_call_args(s.cond, out)
                 self._collect_modified_vars(s.body, out)
             elif isinstance(s, ExprStmt):
                 self._collect_mut_call_args(s.expr, out)
             elif isinstance(s, LetStmt):
+                self._collect_mut_call_args(s.value, out)
+            elif isinstance(s, ReturnStmt) and s.value is not None:
                 self._collect_mut_call_args(s.value, out)
 
     def _collect_mut_call_args(self, expr: Expr, out: set[str]) -> None:
@@ -1054,7 +1059,10 @@ class Verifier:
         for inv in stmt.invariants:
             inv_exit = eval_spec_expr(inv, exit_state.env, self._old_env, exit_state.types, self.reg, self.spec_fns)
             exit_state.path_conds.append(inv_exit)
-        cond_exit = eval_spec_expr(stmt.cond, exit_state.env, self._old_env, exit_state.types, self.reg, self.spec_fns)
+        # Evaluate cond with executable semantics (without duplicating obligations already proved in iter_state)
+        saved_ob_len = len(self._obligations)
+        cond_exit = self._eval_exec_expr(stmt.cond, exit_state)
+        del self._obligations[saved_ob_len:]
         exit_state.path_conds.append(z3.Not(cond_exit))
         return [exit_state]
 
