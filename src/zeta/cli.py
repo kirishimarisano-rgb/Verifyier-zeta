@@ -7,16 +7,21 @@ import json
 import sys
 import traceback
 from pathlib import Path
-from typing import Any, Sequence
+from typing import TYPE_CHECKING, Any, Sequence
 
 from zeta.agent import CircuitBreakerConfig, run_agent_loop
-from zeta.anticheat import lock_spec_file, monitor_files
+from zeta.anticheat import default_lock_path, lock_spec_file, monitor_files
+from zeta.ast_nodes import Program
 from zeta.auditor import audit_program
 from zeta.codegen import build_verified
 from zeta.lexer import LexError
 from zeta.parser import ParseError, parse_source, read_source
+from zeta.registry import PROFILES, CasesError, PluginConfigError, plugins_for
 from zeta.typecheck import TypeCheckError
 from zeta.verifier import verify_program
+
+if TYPE_CHECKING:
+    from zeta.plugins import PluginConfig, PluginSession
 
 
 def _emit(payload: dict[str, Any], as_json: bool, human_lines: list[str]) -> None:
@@ -29,15 +34,74 @@ def _emit(payload: dict[str, Any], as_json: bool, human_lines: list[str]) -> Non
             print(line.encode(encoding, "backslashreplace").decode(encoding))
 
 
+def _printable(text: object, limit: int = 2000) -> str:
+    """One line of visible characters, so that text from a plugin cannot forge a `[PASS]` line of its own."""
+    plain = "".join(c if c.isprintable() else c.encode("unicode_escape").decode("ascii") for c in str(text)[: limit + 1])
+    return plain if len(plain) <= limit else plain[:limit] + "..."
+
+
+def _plugin_config(args: argparse.Namespace) -> PluginConfig | None:
+    """The requested plugins, or None for a plain run. Raises PluginConfigError if a request cannot be met."""
+    paths = {name: Path(value) if (value := getattr(args, option, None)) is not None else None
+             for name, option in (("cases_path", "cases"), ("receipt_path", "receipt"), ("receipt_md_path", "receipt_md"))}
+    if not args.plugin and not args.external_plugin and args.profile == "fast" and not any(paths.values()):
+        return None
+    from zeta.plugins import PluginConfig
+
+    config = PluginConfig(plugins=tuple(args.plugin), profile=args.profile, external=tuple(args.external_plugin),
+                          timeout_ms=args.plugin_timeout_ms or args.timeout_ms, **paths)
+    config.names(args.subcommand)
+    return config
+
+
+def _open_session(config: PluginConfig | None, *args: Any) -> PluginSession | None:
+    if config is None:
+        return None
+    from zeta.plugins import PluginSession
+
+    return PluginSession(config, *args)
+
+
+def _plugin_lines(results: list[dict[str, Any]]) -> list[str]:
+    lines = []
+    for result in results:
+        lines.append(f"  plugin {result['name']}: {result['status']} ({result['duration_ms']}ms)")
+        for finding in result["findings"]:
+            place = " ".join([*([_printable(finding["function"])] if "function" in finding else []),
+                              *([f"(line {finding['line']})"] if "line" in finding else [])])
+            place += ": " if place else ""
+            lines.append(f"    {finding['severity']} [{_printable(finding['rule'])}]: {place}{_printable(finding['message'])}")
+            if "evidence" in finding:
+                lines.append(f"      evidence: {_printable(json.dumps(finding['evidence']))}")
+    return lines
+
+
+def _finish_with_plugins(
+    args: argparse.Namespace, payload: dict[str, Any], lines: list[str], core_passed: bool, session: PluginSession | None
+) -> int:
+    """Print the verdict. The command passes only if the core AND every plugin passed."""
+    passed = core_passed
+    if session is not None:
+        session.check_inputs()
+        passed = core_passed and session.passed
+        payload.update(status="PASS" if passed else "FAIL", core_status="PASS" if core_passed else "FAIL", plugins=session.to_list())
+        lines[0] = f"[{'PASS' if passed else 'FAIL'}] zeta {args.subcommand} {args.file}"
+        lines += _plugin_lines(payload["plugins"])
+    _emit(payload, args.json, lines)
+    return 0 if passed else 1
+
+
 def _cmd_audit(args: argparse.Namespace) -> int:
     path = Path(args.file)
+    config = _plugin_config(args)
     if not path.exists():
         payload = {"command": "audit", "status": "FAIL", "file": str(path), "errors": [{"rule": "FILE_NOT_FOUND", "message": f"File not found: {path}"}]}
         _emit(payload, args.json, [f"[FAIL] audit: file not found: {path}"])
         return 1
 
     try:
-        prog = parse_source(read_source(path), source_path=str(path))
+        text = read_source(path)
+        prog = parse_source(text, source_path=str(path))
     except (LexError, ParseError) as exc:
         payload = {
             "command": "audit",
@@ -48,8 +112,11 @@ def _cmd_audit(args: argparse.Namespace) -> int:
         _emit(payload, args.json, [f"[FAIL] audit: {exc}"])
         return 1
 
+    session = _open_session(config, "audit", {"spec": (path, text)})
     report = audit_program(prog, timeout_ms=args.timeout_ms)
     payload = {"command": "audit", "file": str(path), **report.to_dict()}
+    if session is not None:
+        _run_audit_plugins(session, prog, report.to_dict(), bool(report.errors))
 
     lines: list[str] = [f"[{'PASS' if report.passed else 'FAIL'}] zeta audit {path}"]
     for err in report.errors:
@@ -61,20 +128,56 @@ def _cmd_audit(args: argparse.Namespace) -> int:
         for finding in fn.findings:
             lines.append(f"    {finding.severity} [{finding.rule}]: {finding.message}")
 
-    _emit(payload, args.json, lines)
-    return 0 if report.passed else 1
+    return _finish_with_plugins(args, payload, lines, report.passed, session)
+
+
+def _run_audit_plugins(session: PluginSession, program: Program, report: dict[str, Any], malformed: bool) -> None:
+    if malformed:
+        session.skip("Not run: the contract is not well-formed")
+        return
+    # A weak contract is still worth examining: the caller ANDs both verdicts, so nothing here can rescue it.
+    session.run_contract_plugins(program)
+    session.run_external_plugins(program, {"audit": report, "plugins": session.to_list()})
 
 
 def _cmd_lock(args: argparse.Namespace) -> int:
     spec_path = Path(args.file)
+    config = _plugin_config(args)
     if not spec_path.exists():
         payload = {"command": "lock", "status": "FAIL", "spec_file": str(spec_path), "errors": [{"rule": "FILE_NOT_FOUND", "message": f"File not found: {spec_path}"}]}
         _emit(payload, args.json, [f"[FAIL] lock: file not found: {spec_path}"])
         return 1
 
     out_path = Path(args.out) if args.out else None
+    session: PluginSession | None = None
+
+    def before_write(program: Program, text: str) -> dict[str, Any]:
+        """Everything a contract must survive before its lockfile exists."""
+        nonlocal session
+        target = out_path if out_path is not None else default_lock_path(spec_path)
+        assert config is not None
+        session = _open_session(config, "lock", {"spec": (spec_path, text)}, [target])
+        cases = session.cases
+        if cases is not None and target.resolve() == cases.path.resolve():
+            raise ValueError("Refusing to overwrite the golden cases with the lockfile")
+        if set(session.names) - {"golden-cases"} or config.external:
+            audit = audit_program(program, timeout_ms=args.timeout_ms)
+            if not audit.passed:
+                session.skip("Not run: zeta audit rejects this contract")
+                raise ValueError("The requested plugins need a contract that passes zeta audit; run zeta audit for details")
+            _run_audit_plugins(session, program, audit.to_dict(), False)
+        else:
+            session.run_contract_plugins(program)
+        session.check_inputs()
+        if not session.passed:
+            raise ValueError(f"No lockfile was written because of: {session.failed_names()}")
+        return {"golden_cases": cases.lock_entry()} if cases is not None else {}
+
     try:
-        written_path, lock_data = lock_spec_file(spec_path, out_path=out_path)
+        written_path, lock_data = lock_spec_file(
+            spec_path, out_path=out_path, before_write=before_write if config is not None else None)
+    except CasesError:
+        raise  # reported by main() under its own rule
     except (LexError, ParseError) as exc:
         payload = {
             "command": "lock",
@@ -99,8 +202,9 @@ def _cmd_lock(args: argparse.Namespace) -> int:
             "status": "FAIL",
             "spec_file": str(spec_path),
             "errors": [{"rule": "LOCK_REJECTED", "message": str(exc)}],
+            **({"plugins": session.to_list()} if session is not None else {}),
         }
-        _emit(payload, args.json, [f"[FAIL] lock: {exc}"])
+        _emit(payload, args.json, [f"[FAIL] lock: {exc}", *_plugin_lines(payload.get("plugins", []))])
         return 1
 
     payload = {
@@ -115,19 +219,27 @@ def _cmd_lock(args: argparse.Namespace) -> int:
         f"[PASS] zeta lock {spec_path} -> {written_path}",
         f"  contract_sha256: {lock_data['contract_sha256']}",
     ]
+    if session is not None:
+        payload["plugins"] = session.to_list()
+        lines += _plugin_lines(payload["plugins"])
+    if "golden_cases" in lock_data:
+        payload["golden_cases"] = lock_data["golden_cases"]
+        lines.append(f"  golden_cases: {lock_data['golden_cases']['count']} case(s), sha256 {lock_data['golden_cases']['sha256']}")
     _emit(payload, args.json, lines)
     return 0
 
 
 def _cmd_verify(args: argparse.Namespace) -> int:
     path = Path(args.file)
+    config = _plugin_config(args)
     if not path.exists():
         payload = {"command": "verify", "status": "FAIL", "file": str(path), "errors": [{"rule": "FILE_NOT_FOUND", "message": f"File not found: {path}"}]}
         _emit(payload, args.json, [f"[FAIL] verify: file not found: {path}"])
         return 1
 
     try:
-        prog = parse_source(read_source(path), source_path=str(path))
+        text = read_source(path)
+        prog = parse_source(text, source_path=str(path))
     except (LexError, ParseError) as exc:
         payload = {
             "command": "verify",
@@ -138,8 +250,14 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         _emit(payload, args.json, [f"[FAIL] verify: {exc}"])
         return 1
 
+    session = _open_session(config, "verify", {"impl": (path, text)})
     report = verify_program(prog, timeout_ms=args.timeout_ms)
     payload = {"command": "verify", "file": str(path), **report.to_dict()}
+    if session is not None and report.passed:
+        session.run_contract_plugins(prog)
+        session.run_external_plugins(prog, {"verify": report.to_dict(), "plugins": session.to_list()})
+    elif session is not None:
+        session.skip("Not run: zeta verify already failed")
 
     lines = [f"[{'PASS' if report.passed else 'FAIL'}] zeta verify {path}"]
     for err in report.errors:
@@ -150,8 +268,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
             lines.append(f"    FAIL [{fail.rule}] at line {fail.line}:{fail.col}: {fail.message}")
             lines.append(f"      counterexample: {json.dumps(fail.counterexample)}")
 
-    _emit(payload, args.json, lines)
-    return 0 if report.passed else 1
+    return _finish_with_plugins(args, payload, lines, report.passed, session)
 
 
 def _cmd_monitor(args: argparse.Namespace) -> int:
@@ -159,7 +276,12 @@ def _cmd_monitor(args: argparse.Namespace) -> int:
     lock_path = Path(args.lock)
     impl_path = Path(args.impl)
 
-    report = monitor_files(spec_path=spec_path, lock_path=lock_path, impl_path=impl_path)
+    cases = None
+    if args.cases is not None:
+        from zeta.cases import load_cases
+
+        cases = load_cases(Path(args.cases))
+    report = monitor_files(spec_path=spec_path, lock_path=lock_path, impl_path=impl_path, cases=cases)
     payload = {
         "command": "monitor",
         "spec_file": str(spec_path),
@@ -194,6 +316,7 @@ def _cmd_build(args: argparse.Namespace) -> int:
         out_path=out_path,
         timeout_ms=args.timeout_ms,
         compile_check=args.compile_check,
+        plugins=_plugin_config(args),
     )
     payload = {
         "command": "build",
@@ -212,6 +335,8 @@ def _cmd_build(args: argparse.Namespace) -> int:
         lines.append(f"  compile_check: {'PASS' if report.compile_check_passed else 'FAIL'}")
     for err in report.errors:
         lines.append(f"  ERROR [{err.get('rule')}]: {err.get('message')}")
+    lines += _plugin_lines(report.plugins or [])
+    lines += [f"  receipt: {path}" for path in report.receipt_files]
 
     _emit(payload, args.json, lines)
     return 0 if report.passed else 1
@@ -257,10 +382,21 @@ def _positive_int(text: str) -> int:
     return value
 
 
+def _add_plugin_options(parser: argparse.ArgumentParser, command: str) -> None:
+    group = parser.add_argument_group("plugins", "Extra checks. They can fail the command, never rescue it.")
+    group.add_argument("--plugin", action="append", default=[], choices=plugins_for(command), help="Enable a built-in plugin (repeatable)")
+    group.add_argument("--profile", choices=PROFILES, default="fast", help="deep adds frame-check and ambiguity-check (default: fast, no plugins)")
+    group.add_argument("--external-plugin", action="append", default=[], metavar="CMD",
+                       help="Run CMD without a shell: JSON snapshot on stdin, JSON verdict on stdout (repeatable)")
+    group.add_argument("--plugin-timeout-ms", type=_positive_int, default=None, help="Time limit for each plugin in ms (default: --timeout-ms)")
+    if command != "verify":
+        group.add_argument("--cases", default=None, metavar="FILE", help="Golden cases (.zeta.cases.json) the contract must agree with")
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="zeta",
-        description="Verifyier-zeta v0.1: formal verification CLI for Zeta (.zeta / .zeta.spec)",
+        description="Verifyier-zeta v0.2: formal verification CLI for Zeta (.zeta / .zeta.spec)",
     )
     parser.add_argument("--json", action="store_true", default=False, help="Emit structured JSON output")
 
@@ -271,6 +407,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_audit.add_argument("file", help="Path to .zeta.spec file")
     p_audit.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit structured JSON output")
     p_audit.add_argument("--timeout-ms", type=_positive_int, default=5000, help="Per-query Z3 timeout in ms")
+    _add_plugin_options(p_audit, "audit")
     p_audit.set_defaults(func=_cmd_audit)
 
     # lock
@@ -278,6 +415,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_lock.add_argument("file", help="Path to .zeta.spec file")
     p_lock.add_argument("-o", "--out", default=None, help="Output lockfile path (default: <file>.zeta.lock.json)")
     p_lock.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit structured JSON output")
+    p_lock.add_argument("--timeout-ms", type=_positive_int, default=5000, help="Per-query Z3 timeout in ms for the audit that plugins require")
+    _add_plugin_options(p_lock, "lock")
     p_lock.set_defaults(func=_cmd_lock)
 
     # verify
@@ -285,6 +424,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_verify.add_argument("file", help="Path to .zeta file")
     p_verify.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit structured JSON output")
     p_verify.add_argument("--timeout-ms", type=_positive_int, default=5000, help="Per-obligation Z3 timeout in ms")
+    _add_plugin_options(p_verify, "verify")
     p_verify.set_defaults(func=_cmd_verify)
 
     # monitor
@@ -293,6 +433,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_mon.add_argument("--lock", required=True, help="Path to .zeta.lock.json file")
     p_mon.add_argument("--impl", required=True, help="Path to .zeta implementation file")
     p_mon.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit structured JSON output")
+    p_mon.add_argument("--cases", default=None, metavar="FILE", help="Also compare this golden case file with the lockfile")
     p_mon.set_defaults(func=_cmd_monitor)
 
     # build (verified-only Python/Rust codegen)
@@ -305,6 +446,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p_build.add_argument("--compile-check", action="store_true", default=False, help="Compile-check emitted code with rustc/python")
     p_build.add_argument("--timeout-ms", type=_positive_int, default=5000, help="Per-obligation Z3 timeout in ms")
     p_build.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit structured JSON output")
+    _add_plugin_options(p_build, "build")
+    p_build.add_argument("--receipt", default=None, metavar="FILE", help="Write a JSON verification receipt here (enables the receipt plugin)")
+    p_build.add_argument("--receipt-md", default=None, metavar="FILE", help="Also write the receipt as Markdown")
     p_build.set_defaults(func=_cmd_build)
 
     # run-agent (model-agnostic agent dispatch with circuit breaker)
@@ -336,6 +480,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.json = False
     try:
         return int(args.func(args))
+    except (PluginConfigError, CasesError) as exc:
+        rule = "CASES_INVALID" if isinstance(exc, CasesError) else "PLUGIN_CONFIG_INVALID"
+        payload = {"command": args.subcommand, "status": "FAIL", "errors": [{"rule": rule, "message": str(exc)}]}
+        _emit(payload, args.json, [f"[FAIL] {args.subcommand}: {rule}: {_printable(exc)}"])
+        return 1
     except Exception as exc:  # fail closed, and keep --json output parseable for orchestrators
         traceback.print_exc(file=sys.stderr)
         message = f"{type(exc).__name__}: {exc}"

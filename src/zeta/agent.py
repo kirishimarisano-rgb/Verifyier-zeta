@@ -110,9 +110,6 @@ def _file_sha256(path: Path) -> str:
         return f"UNREADABLE:{type(exc).__name__}"
 
 
-PLACEHOLDERS: frozenset[str] = frozenset(
-    {"spec_file", "lock_file", "impl_file", "feedback_json", "feedback_md", "iteration"}
-)
 # cmd.exe interprets these even inside an argument that CreateProcess passes to a .bat/.cmd file.
 _CMD_METACHARACTERS: frozenset[str] = frozenset('&|<>^%!"\r\n')
 
@@ -145,7 +142,7 @@ def _fill_token(token: str, values: dict[str, object]) -> str:
         if name is None:
             continue
         if name not in values or spec or conversion:
-            allowed = ", ".join(f"{{{n}}}" for n in sorted(PLACEHOLDERS))
+            allowed = ", ".join(f"{{{n}}}" for n in sorted(values)) or "none here"
             raise AgentCommandError(
                 f"Unknown placeholder {{{name}}} in {token!r}; use one of {allowed} (write literal braces as '{{{{' and '}}}}')"
             )
@@ -179,6 +176,11 @@ def build_agent_argv(template: str, values: dict[str, object], *, windows: Optio
 def _is_batch_file(program: str) -> bool:
     resolved = shutil.which(program) or program
     return resolved.rstrip(" .").lower().endswith((".bat", ".cmd"))
+
+
+def resolve_program(program: str) -> str:
+    """CreateProcess only appends .exe, so npm-style shims (`agent.cmd`) need a PATH lookup on Windows."""
+    return (shutil.which(program) or program) if os.name == "nt" else program
 
 
 def _tail(stream: Any) -> str:
@@ -283,9 +285,7 @@ def run_agent_loop(
             "spec_file": spec_path, "lock_file": lock_path, "impl_file": impl_path,
             "feedback_json": fb_json, "feedback_md": fb_md, "iteration": iteration,
         })
-        if os.name == "nt":
-            # CreateProcess only appends .exe, so npm-style shims (`agent.cmd`) need a PATH lookup.
-            argv[0] = shutil.which(argv[0]) or argv[0]
+        argv[0] = resolve_program(argv[0])
         return argv
 
     try:
