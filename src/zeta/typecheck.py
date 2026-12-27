@@ -85,6 +85,7 @@ class TypeChecker:
         self._current_fn_return: Optional[TypeNode] = None
         self._current_fn_params: set[str] = set()
         self._effect_root: Expr | None = None
+        self._void_root: Expr | None = None
         self._bound_names: set[str] = set()
 
     def error(self, msg: str, span: Span) -> None:
@@ -432,6 +433,7 @@ class TypeChecker:
             return True
 
         if isinstance(stmt, ExprStmt):
+            self._void_root = stmt.expr
             self._check_expr(stmt.expr, env, spec_ctx=False, allow_old=False)
             return False
 
@@ -627,7 +629,13 @@ class TypeChecker:
             if not spec_ctx:
                 self.error(f"Quantifier '{expr.kind}' is only allowed in specification/contract expressions", expr.span)
             q_env = dict(env)
+            bound: set[str] = set()
             for bname, btype in expr.binders:
+                if bname in RESERVED_BUILTINS:
+                    self.error(f"Quantifier variable '{bname}' conflicts with reserved name", expr.span)
+                if bname in bound:
+                    self.error(f"Duplicate quantifier variable '{bname}'", expr.span)
+                bound.add(bname)
                 self._validate_type(btype)
                 q_env[bname] = VarBinding(btype, mutable=False)
             previous = self._bound_names
@@ -834,6 +842,8 @@ class TypeChecker:
                             f"Argument '{param.name}' of '{expr.callee}' expects {type_to_str(param.type_ann)}, got {type_to_str(at)}",
                             arg.span,
                         )
+            if isinstance(fn.return_type, PrimitiveType) and fn.return_type.name == "void" and expr is not self._void_root:
+                self.error(f"Function '{expr.callee}' returns nothing; call it as a standalone statement", expr.span)
             expr.inferred_type = fn.return_type
             return fn.return_type
 

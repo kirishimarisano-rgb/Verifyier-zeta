@@ -1,10 +1,11 @@
-"""CLI entry point for Verifyier-zeta (`zeta audit|lock|verify|monitor`)."""
+"""CLI entry point for Verifyier-zeta (`zeta audit|lock|verify|monitor|build|run-agent`)."""
 
 from __future__ import annotations
 
 import argparse
 import json
 import sys
+import traceback
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -13,17 +14,19 @@ from zeta.anticheat import lock_spec_file, monitor_files
 from zeta.auditor import audit_program
 from zeta.codegen import build_verified
 from zeta.lexer import LexError
-from zeta.parser import ParseError, parse_source
+from zeta.parser import ParseError, parse_source, read_source
 from zeta.typecheck import TypeCheckError
 from zeta.verifier import verify_program
 
 
 def _emit(payload: dict[str, Any], as_json: bool, human_lines: list[str]) -> None:
     if as_json:
-        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        # ASCII-only JSON decodes the same everywhere; Windows pipes default to a legacy code page.
+        print(json.dumps(payload, indent=2, ensure_ascii=True))
     else:
+        encoding = sys.stdout.encoding or "utf-8"
         for line in human_lines:
-            print(line)
+            print(line.encode(encoding, "backslashreplace").decode(encoding))
 
 
 def _cmd_audit(args: argparse.Namespace) -> int:
@@ -34,7 +37,7 @@ def _cmd_audit(args: argparse.Namespace) -> int:
         return 1
 
     try:
-        prog = parse_source(path.read_text(encoding="utf-8"), source_path=str(path))
+        prog = parse_source(read_source(path), source_path=str(path))
     except (LexError, ParseError) as exc:
         payload = {
             "command": "audit",
@@ -124,7 +127,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         return 1
 
     try:
-        prog = parse_source(path.read_text(encoding="utf-8"), source_path=str(path))
+        prog = parse_source(read_source(path), source_path=str(path))
     except (LexError, ParseError) as exc:
         payload = {
             "command": "verify",
@@ -247,6 +250,13 @@ def _cmd_run_agent(args: argparse.Namespace) -> int:
     return 0 if report.passed else 1
 
 
+def _positive_int(text: str) -> int:
+    value = int(text)
+    if value <= 0:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return value
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="zeta",
@@ -260,7 +270,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_audit = sub.add_parser("audit", help="Audit a .zeta.spec contract for contradictions and weakness")
     p_audit.add_argument("file", help="Path to .zeta.spec file")
     p_audit.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit structured JSON output")
-    p_audit.add_argument("--timeout-ms", type=int, default=5000, help="Per-query Z3 timeout in ms")
+    p_audit.add_argument("--timeout-ms", type=_positive_int, default=5000, help="Per-query Z3 timeout in ms")
     p_audit.set_defaults(func=_cmd_audit)
 
     # lock
@@ -274,7 +284,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_verify = sub.add_parser("verify", help="Formally verify a .zeta implementation with Z3")
     p_verify.add_argument("file", help="Path to .zeta file")
     p_verify.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit structured JSON output")
-    p_verify.add_argument("--timeout-ms", type=int, default=5000, help="Per-obligation Z3 timeout in ms")
+    p_verify.add_argument("--timeout-ms", type=_positive_int, default=5000, help="Per-obligation Z3 timeout in ms")
     p_verify.set_defaults(func=_cmd_verify)
 
     # monitor
@@ -293,7 +303,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_build.add_argument("--target", required=True, choices=["python", "rust"], help="Target language")
     p_build.add_argument("-o", "--out", default=None, help="Output file path")
     p_build.add_argument("--compile-check", action="store_true", default=False, help="Compile-check emitted code with rustc/python")
-    p_build.add_argument("--timeout-ms", type=int, default=5000, help="Per-obligation Z3 timeout in ms")
+    p_build.add_argument("--timeout-ms", type=_positive_int, default=5000, help="Per-obligation Z3 timeout in ms")
     p_build.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit structured JSON output")
     p_build.set_defaults(func=_cmd_build)
 
@@ -307,12 +317,12 @@ def _build_parser() -> argparse.ArgumentParser:
         required=True,
         help="External command template supporting {spec_file} {lock_file} {impl_file} {feedback_json} {feedback_md} {iteration}",
     )
-    p_agent.add_argument("--max-iters", type=int, default=5, help="Maximum verification iterations")
-    p_agent.add_argument("--max-same-error", type=int, default=2, help="Trip breaker after N identical consecutive failures")
-    p_agent.add_argument("--max-cheat-strikes", type=int, default=2, help="Trip breaker after N anticheat violations")
-    p_agent.add_argument("--agent-timeout-s", type=int, default=60, help="Subprocess timeout per agent invocation")
+    p_agent.add_argument("--max-iters", type=_positive_int, default=5, help="Maximum verification iterations")
+    p_agent.add_argument("--max-same-error", type=_positive_int, default=2, help="Trip breaker after N identical consecutive failures")
+    p_agent.add_argument("--max-cheat-strikes", type=_positive_int, default=2, help="Trip breaker after N anticheat violations")
+    p_agent.add_argument("--agent-timeout-s", type=_positive_int, default=60, help="Subprocess timeout per agent invocation")
     p_agent.add_argument("--work-dir", default=None, help="Directory for iteration feedback artifacts")
-    p_agent.add_argument("--timeout-ms", type=int, default=5000, help="Per-obligation Z3 timeout in ms")
+    p_agent.add_argument("--timeout-ms", type=_positive_int, default=5000, help="Per-obligation Z3 timeout in ms")
     p_agent.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit structured JSON output")
     p_agent.set_defaults(func=_cmd_run_agent)
 
@@ -324,7 +334,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if not hasattr(args, "json"):
         args.json = False
-    return int(args.func(args))
+    try:
+        return int(args.func(args))
+    except Exception as exc:  # fail closed, and keep --json output parseable for orchestrators
+        traceback.print_exc(file=sys.stderr)
+        message = f"{type(exc).__name__}: {exc}"
+        payload = {"command": args.subcommand, "status": "FAIL", "errors": [{"rule": "INTERNAL_ERROR", "message": message}]}
+        _emit(payload, args.json, [f"[FAIL] {args.subcommand}: internal error: {message}"])
+        return 1
 
 
 if __name__ == "__main__":

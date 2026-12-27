@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import z3
 
@@ -46,7 +46,7 @@ from zeta.ast_nodes import (
     is_fixed_int_type,
     type_to_str,
 )
-from zeta.typecheck import TypeCheckError, typecheck_program
+from zeta.typecheck import TypeChecker, TypeCheckError, typecheck_program
 
 
 @dataclass
@@ -156,8 +156,8 @@ class Z3TypeRegistry:
         if key in self._array_sorts:
             return self._array_sorts[key]
         elem_sort = self.z3_sort(t.elem)
-        safe_key = key.replace("<", "_").replace(">", "_").replace(" ", "")
-        dt = z3.Datatype(f"Zeta_{safe_key}_{self._reg_id}")
+        # Numbered, not spelled: `Array<Array<int>>` and an array of `struct Array_int_` must not share a name.
+        dt = z3.Datatype(f"ZetaArray_{self._reg_id}_{len(self._array_sorts)}")
         dt.declare("mk", ("data", z3.ArraySort(z3.IntSort(), elem_sort)), ("len", z3.IntSort()))
         sort = dt.create()
         info = ArraySortInfo(
@@ -174,12 +174,14 @@ class Z3TypeRegistry:
         if name in self._struct_sorts:
             return self._struct_sorts[name]
         decl = self.structs[name]
-        field_sorts = [(f.name, self.z3_sort(f.type_ann)) for f in decl.fields]
+        # z3py publishes accessors as attributes of the sort, so a raw field name such as `ctx` or `ast`
+        # would overwrite z3's own state. Prefix the names and read them back by position.
+        field_sorts = [(f"field_{f.name}", self.z3_sort(f.type_ann)) for f in decl.fields]
         dt = z3.Datatype(f"ZetaStruct_{name}_{self._reg_id}")
         dt.declare(f"mk_{name}", *field_sorts)
         sort = dt.create()
-        ctor = getattr(sort, f"mk_{name}")
-        accessors = {f.name: getattr(sort, f.name) for f in decl.fields}
+        ctor = sort.constructor(0)
+        accessors = {f.name: sort.accessor(0, i) for i, f in enumerate(decl.fields)}
         info = StructSortInfo(decl=decl, sort=sort, ctor=ctor, accessors=accessors)
         self._struct_sorts[name] = info
         return info
@@ -237,6 +239,15 @@ class Z3TypeRegistry:
             return constraints
         return []
 
+    @staticmethod
+    def _int_or_text(value: z3.ExprRef) -> Any:
+        if z3.is_int_value(value):
+            try:
+                return value.as_long()
+            except ValueError:  # CPython refuses to convert integers beyond 4300 digits
+                return value.as_string()
+        return str(value)
+
     def extract_model_value(self, model: z3.ModelRef, val: z3.ExprRef, t: TypeNode, max_array_elems: int = 8) -> Any:
         evaled = model.eval(val, model_completion=True)
         if isinstance(t, PrimitiveType):
@@ -246,13 +257,11 @@ class Z3TypeRegistry:
                 if z3.is_false(evaled):
                     return False
                 return str(evaled)
-            if z3.is_int_value(evaled):
-                return evaled.as_long()
-            return str(evaled)
+            return self._int_or_text(evaled)
         if isinstance(t, ArrayType):
             info = self.array_sort_info(t)
             length_val = model.eval(info.len_acc(val), model_completion=True)
-            length = length_val.as_long() if z3.is_int_value(length_val) else str(length_val)
+            length = self._int_or_text(length_val)
             data_expr = info.data_acc(val)
             sample: list[Any] = []
             if isinstance(length, int) and length >= 0:
@@ -272,22 +281,27 @@ class Z3TypeRegistry:
         return str(evaled)
 
 
-def _contains_quantifier(expr: z3.ExprRef) -> bool:
-    if z3.is_quantifier(expr):
-        return True
-    if z3.is_app(expr):
-        return any(_contains_quantifier(expr.arg(i)) for i in range(expr.num_args()))
+def _any_subterm(root: z3.ExprRef, found: Callable[[z3.ExprRef], bool]) -> bool:
+    """Search a term as a DAG: joined paths share subterms, so walking it as a tree would be exponential."""
+    seen: set[int] = set()
+    stack = [root]
+    while stack:
+        term = stack.pop()
+        if term.get_id() in seen:
+            continue
+        seen.add(term.get_id())
+        if found(term):
+            return True
+        stack.extend([term.body()] if z3.is_quantifier(term) else term.children())
     return False
+
+
+def _contains_quantifier(expr: z3.ExprRef) -> bool:
+    return _any_subterm(expr, z3.is_quantifier)
 
 
 def _contains_mod(expr: z3.ExprRef) -> bool:
-    if z3.is_quantifier(expr):
-        return _contains_mod(expr.body())
-    if z3.is_app(expr):
-        if expr.decl().kind() == z3.Z3_OP_MOD:
-            return True
-        return any(_contains_mod(expr.arg(i)) for i in range(expr.num_args()))
-    return False
+    return _any_subterm(expr, lambda t: z3.is_app(t) and t.decl().kind() == z3.Z3_OP_MOD)
 
 
 def _abstract_mod_expr(expr: z3.ExprRef, fn_mod: z3.FuncDeclRef, cache: dict[int, z3.ExprRef]) -> z3.ExprRef:
@@ -413,7 +427,12 @@ def eval_spec_expr(
     if isinstance(expr, OldExpr):
         return evaluate(expr.expr, old_env, old_env, types, reg, spec_fns)
     if isinstance(expr, CastExpr):
-        return evaluate(expr.expr, env, old_env, types, reg, spec_fns)
+        v = evaluate(expr.expr, env, old_env, types, reg, spec_fns)
+        if is_fixed_int_type(expr.target_type):
+            # A cast never wraps in Zeta, so an out-of-range one has no meaning in a contract either.
+            lo, hi = INT_BOUNDS[expr.target_type.name]
+            checks.append(z3.And(v >= lo, v <= hi))
+        return v
     if isinstance(expr, UnaryOp):
         v = evaluate(expr.operand, env, old_env, types, reg, spec_fns)
         if expr.op == "-":
@@ -463,6 +482,8 @@ def eval_spec_expr(
         info = reg.array_sort_info(arr_t)
         arr_val = evaluate(expr.target, env, old_env, types, reg, spec_fns)
         idx_val = evaluate(expr.index, env, old_env, types, reg, spec_fns)
+        # Z3 arrays are total: outside the bounds they hold arbitrary values a contract must not observe.
+        checks.append(z3.And(idx_val >= 0, idx_val < info.len_acc(arr_val)))
         return z3.Select(info.data_acc(arr_val), idx_val)
     if isinstance(expr, FieldExpr):
         obj_t = _expr_type(expr.target, types, reg.structs, spec_fns)
@@ -567,6 +588,12 @@ def _expr_type(
 # ---------------------------------------------------------------------------
 
 
+# Every `if` doubles the symbolic paths of the code after it. Separate paths give the clearest
+# counterexamples, so a block joins them only after it has carried more than this many, and from then on
+# after every statement.
+MAX_LIVE_PATHS = 64
+
+
 class Verifier:
     def __init__(self, program: Program, timeout_ms: int = 5000) -> None:
         self.program = program
@@ -597,10 +624,13 @@ class Verifier:
                 errors=[{"rule": "TYPE_ERROR", **e.to_dict()} for e in exc.errors],
             )
 
-        self.structs = checker.structs
-        self.spec_fns = checker.spec_fns
-        self.fns = checker.fns
-        self.reg = Z3TypeRegistry(self.structs)
+        self.load(checker, Z3TypeRegistry(checker.structs))
+
+        if not self.fns and not self.spec_fns:
+            return VerificationReport(
+                passed=False,
+                errors=[{"rule": "EMPTY_PROGRAM", "message": "Nothing to verify: the file declares no fn or spec fn"}],
+            )
 
         # Soundness check: reject body-less fn declarations in implementation files (prevents axiom injection)
         unimplemented = [fn for fn in self.fns.values() if fn.body is None]
@@ -651,6 +681,25 @@ class Verifier:
                 fn_results.append(res)
                 all_passed = False
         return VerificationReport(passed=all_passed, functions=fn_results)
+
+    def load(self, checker: TypeChecker, reg: Z3TypeRegistry) -> None:
+        self.structs = checker.structs
+        self.spec_fns = checker.spec_fns
+        self.fns = checker.fns
+        self.reg = reg
+
+    def verify_spec_fn(self, spec: SpecFnDecl) -> FunctionVerificationResult:
+        """Check one spec fn on its own: defined on every input it requires, and true to its ensures."""
+        return self._verify_function(spec)
+
+    def prove(
+        self, rule: str, message: str, span: Span, condition: z3.BoolRef, assumptions: list[z3.BoolRef],
+        tracked: dict[str, tuple[z3.ExprRef, TypeNode]],
+    ) -> Optional[VerificationFailure]:
+        """Discharge a stand-alone obligation. Returns None only when Z3 proves it."""
+        return self._solve_obligation(ProofObligation(
+            fn_name="", rule=rule, message=message, line=span.line, col=span.col,
+            condition=condition, assumptions=assumptions, array_elem_axioms=[], tracked=tracked))
 
     def _find_fn_recursion_cycles(self) -> list[str]:
         graph: dict[str, set[str]] = {}
@@ -767,6 +816,16 @@ class Verifier:
             req_z3 = self._spec(init_state, req, env, self._old_env, types)
             path_conds.append(req_z3)
 
+        if fn.requires and self._is_unsatisfiable(path_conds):
+            # Every obligation would hold vacuously. Only a definite UNSAT counts: this is a guard against
+            # meaningless PASS results, and an undecided query proves nothing about the contract.
+            return FunctionVerificationResult(
+                name=fn.name, passed=False, obligations_checked=1,
+                failures=[VerificationFailure(
+                    fn_name=fn.name, rule="contradictory_precondition",
+                    message=f"The requires clauses of '{fn.name}' contradict each other, so any body would verify",
+                    line=fn.span.line, col=fn.span.col)])
+
         if isinstance(fn, SpecFnDecl):
             result = self._spec(init_state, fn.body, env, env, types)
             self._check_ensures(init_state, result, fn.span)
@@ -795,12 +854,26 @@ class Verifier:
             failures=failures,
         )
 
-    def _spec(self, state, expr, env, old, types):
+    def _is_unsatisfiable(self, conds: list[z3.BoolRef]) -> bool:
+        solver = z3.Solver()
+        solver.set("timeout", min(self.timeout_ms, 1000))
+        solver.add(*conds)
+        return solver.check() == z3.unsat
+
+    def _spec(self, state, expr, env, old, types, prior=()):
+        """Evaluate a spec expression and require it to be defined.
+
+        `prior` holds the earlier clauses of the same block. Clauses are read left to right, so a clause
+        may rely on them for its own domain. That is sound because each one is an obligation of its own.
+        """
         checks = []
         value = eval_spec_expr(expr, env, old, types, self.reg, self.spec_fns, checks)
         if checks:
-            self._add_obligation("spec_domain", "Undefined division, remainder or unmet spec precondition",
-                                 expr.span, z3.And(*checks), state)
+            self._add_obligation(
+                "spec_domain",
+                "Specification may be undefined (index out of bounds, zero divisor, cast out of range, "
+                "or unmet spec fn precondition)",
+                expr.span, z3.And(*checks), state, extra_conds=list(prior))
         return value
 
     def _add_obligation(
@@ -914,8 +987,10 @@ class Verifier:
             ens_types["result"] = self._current_fn.return_type
             ens_state.tracked["result"] = (ret_val, self._current_fn.return_type)
 
+        prior: list[z3.BoolRef] = []
         for idx, ens in enumerate(self._current_fn.ensures, start=1):
-            ens_z3 = self._spec(ens_state, ens, ens_env, self._old_env, ens_types)
+            ens_z3 = self._spec(ens_state, ens, ens_env, self._old_env, ens_types, prior)
+            prior.append(ens_z3)
             self._add_obligation(
                 rule="postcondition",
                 message=f"Postcondition #{idx} of '{self._current_fn.name}' may not hold",
@@ -936,6 +1011,8 @@ class Verifier:
         for init_st in states:
             base_env = dict(init_st.env)
             base_types = dict(init_st.types)
+            shared_conds = len(init_st.path_conds)
+            path_limit = MAX_LIVE_PATHS
             current = [init_st]
             for stmt in stmts:
                 next_states: list[SymState] = []
@@ -944,6 +1021,10 @@ class Verifier:
                         next_states.append(st)
                     else:
                         next_states.extend(self._exec_stmt(stmt, st))
+                live = [st for st in next_states if not st.returned]
+                if len(live) > path_limit:
+                    path_limit = 1
+                    next_states = [st for st in next_states if st.returned] + [self._join(live, shared_conds)]
                 current = next_states
 
             if declared_in_block:
@@ -960,6 +1041,27 @@ class Verifier:
             all_results.extend(current)
 
         return all_results
+
+    @staticmethod
+    def _join(states: list[SymState], shared_conds: int) -> SymState:
+        """Merge the live paths of one block into a single state.
+
+        All of them extend the same first `shared_conds` conditions. Any two diverged at some `if`, where
+        one assumed its condition and the other the negation, so at most one path condition is true and the
+        nested If below selects exactly the values of the path that was taken.
+        """
+        guards = [z3.And(*st.path_conds[shared_conds:]) for st in states]
+        joined = states[-1].clone()
+        joined.path_conds = states[0].path_conds[:shared_conds] + [z3.Or(*guards)]
+        for name in joined.env:
+            value = joined.env[name]
+            for guard, st in zip(reversed(guards[:-1]), reversed(states[:-1])):
+                if not st.env[name].eq(value):
+                    value = z3.If(guard, st.env[name], value)
+            joined.env[name] = value
+            if name in joined.tracked:
+                joined.tracked[name] = (value, joined.types[name])
+        return joined
 
     def _exec_stmt(self, stmt: Stmt, state: SymState) -> list[SymState]:
         assert self.reg is not None
@@ -1129,8 +1231,10 @@ class Verifier:
             )
 
         # 1. Check loop invariants on entry
+        prior: list[z3.BoolRef] = []
         for idx, inv in enumerate(stmt.invariants, start=1):
-            inv_entry = self._spec(state, inv, state.env, self._old_env, state.types)
+            inv_entry = self._spec(state, inv, state.env, self._old_env, state.types, prior)
+            prior.append(inv_entry)
             self._add_obligation(
                 rule="loop_invariant_entry",
                 message=f"Loop invariant #{idx} may not hold on loop entry",
@@ -1173,8 +1277,10 @@ class Verifier:
         for end_st in body_end_states:
             if end_st.returned:
                 continue
+            prior = []
             for idx, inv in enumerate(stmt.invariants, start=1):
-                inv_after = self._spec(end_st, inv, end_st.env, self._old_env, end_st.types)
+                inv_after = self._spec(end_st, inv, end_st.env, self._old_env, end_st.types, prior)
+                prior.append(inv_after)
                 self._add_obligation(
                     rule="loop_invariant_preserve",
                     message=f"Loop invariant #{idx} may not be preserved by loop body",
@@ -1183,7 +1289,7 @@ class Verifier:
                     state=end_st,
                 )
             if stmt.decreases is not None and d_before is not None:
-                d_after = self._spec(end_st, stmt.decreases, end_st.env, self._old_env, end_st.types)
+                d_after = self._spec(end_st, stmt.decreases, end_st.env, self._old_env, end_st.types, prior)
                 self._add_obligation(
                     rule="loop_decreases_strict",
                     message="Loop termination measure 'decreases' does not strictly decrease on every iteration",

@@ -7,15 +7,21 @@ template placeholders while enforcing strict circuit-breaker trip conditions:
   - NO_PROGRESS_DIFF
   - OSCILLATION_DETECTED
   - CHEAT_ATTEMPT_TRIP (forbidden constructs or contract tampering)
-  - AGENT_TIMEOUT / AGENT_NONZERO_EXIT
+  - CONTRACT_CHANGED (spec or lock differs from the one the run started with)
+  - AGENT_TIMEOUT / AGENT_NONZERO_EXIT / AGENT_LAUNCH_FAILED
+  - AGENT_CMD_INVALID (the command template or a substituted path is unusable)
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shlex
+import shutil
+import string
 import subprocess
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -96,9 +102,88 @@ class AgentRunReport:
 
 
 def _file_sha256(path: Path) -> str:
-    if not path.exists():
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except FileNotFoundError:
         return "MISSING"
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError as exc:  # for example the agent replaced the file with a directory
+        return f"UNREADABLE:{type(exc).__name__}"
+
+
+PLACEHOLDERS: frozenset[str] = frozenset(
+    {"spec_file", "lock_file", "impl_file", "feedback_json", "feedback_md", "iteration"}
+)
+# cmd.exe interprets these even inside an argument that CreateProcess passes to a .bat/.cmd file.
+_CMD_METACHARACTERS: frozenset[str] = frozenset('&|<>^%!"\r\n')
+
+
+class AgentCommandError(ValueError):
+    """The agent command template, or a value substituted into it, cannot be used safely."""
+
+
+def _split_template(template: str, windows: bool) -> list[str]:
+    lexer = shlex.shlex(template, posix=True, punctuation_chars=False)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    if windows:
+        lexer.escape = ""  # backslash is the path separator, not an escape character
+    try:
+        return list(lexer)
+    except ValueError as exc:
+        raise AgentCommandError(f"Cannot parse agent command: {exc}") from exc
+
+
+def _fill_token(token: str, values: dict[str, object]) -> str:
+    """Substitute `{name}` once. Values are data: braces or quotes inside them are never reinterpreted."""
+    try:
+        pieces = list(string.Formatter().parse(token))
+    except ValueError as exc:
+        raise AgentCommandError(f"Bad placeholder in {token!r}: {exc} (write literal braces as '{{{{' and '}}}}')") from exc
+    out: list[str] = []
+    for literal, name, spec, conversion in pieces:
+        out.append(literal)
+        if name is None:
+            continue
+        if name not in values or spec or conversion:
+            allowed = ", ".join(f"{{{n}}}" for n in sorted(PLACEHOLDERS))
+            raise AgentCommandError(
+                f"Unknown placeholder {{{name}}} in {token!r}; use one of {allowed} (write literal braces as '{{{{' and '}}}}')"
+            )
+        out.append(str(values[name]))
+    return "".join(out)
+
+
+def build_agent_argv(template: str, values: dict[str, object], *, windows: Optional[bool] = None) -> list[str]:
+    """Turn a command template into argv.
+
+    The template is split into tokens first and each placeholder is filled inside its own token, so a path
+    can never add, split or merge arguments, whatever spaces or quotes it contains.
+    """
+    windows = os.name == "nt" if windows is None else windows
+    tokens = _split_template(template, windows)
+    if not tokens:
+        raise AgentCommandError("Agent command is empty")
+    argv = [_fill_token(token, values) for token in tokens]
+    if any("\0" in arg for arg in argv):
+        raise AgentCommandError("Agent command contains a NUL character")
+    if windows and _is_batch_file(argv[0]):
+        for token, arg in zip(tokens[1:], argv[1:]):
+            if token != arg and (bad := _CMD_METACHARACTERS.intersection(arg)):
+                raise AgentCommandError(
+                    f"Refusing to pass {arg!r} to a batch file: cmd.exe would interpret {''.join(sorted(bad))!r}. "
+                    "Rename the path or call the underlying program directly"
+                )
+    return argv
+
+
+def _is_batch_file(program: str) -> bool:
+    resolved = shutil.which(program) or program
+    return resolved.rstrip(" .").lower().endswith((".bat", ".cmd"))
+
+
+def _tail(stream: Any) -> str:
+    stream.seek(0)
+    return stream.read().decode("utf-8", errors="replace").strip()[:200]
 
 
 def _failure_signature_from_monitor(mon: MonitorReport) -> str:
@@ -193,7 +278,25 @@ def run_agent_loop(
     def contract_snapshot():
         return _file_sha256(spec_path), _file_sha256(lock_path)
 
+    def command(iteration: int, fb_json: Path, fb_md: Path) -> list[str]:
+        argv = build_agent_argv(agent_cmd_template, {
+            "spec_file": spec_path, "lock_file": lock_path, "impl_file": impl_path,
+            "feedback_json": fb_json, "feedback_md": fb_md, "iteration": iteration,
+        })
+        if os.name == "nt":
+            # CreateProcess only appends .exe, so npm-style shims (`agent.cmd`) need a PATH lookup.
+            argv[0] = shutil.which(argv[0]) or argv[0]
+        return argv
+
+    try:
+        # Report an unusable template before spending any work on it.
+        command(1, wdir / "feedback_iter_1.json", wdir / "feedback_iter_1.md")
+    except AgentCommandError as exc:
+        return AgentRunReport(passed=False, breaker_tripped=True, breaker_reason="AGENT_CMD_INVALID",
+                              breaker_detail=str(exc))
+
     original = contract_snapshot()
+    trusted_contract: Optional[str] = None
     for it in range(1, cfg.max_iters + 1):
         t0 = time.monotonic()
         pre_hash = _file_sha256(impl_path)
@@ -201,6 +304,14 @@ def run_agent_loop(
         # Step 1: Run monitor
         mon = monitor_files(spec_path=spec_path, lock_path=lock_path, impl_path=impl_path)
         ver: Optional[VerificationReport] = None
+        if it == 1:
+            trusted_contract = mon.lock_sha256
+        elif mon.lock_sha256 != trusted_contract:
+            # A process the agent left running can swap the files after the byte comparison below. The
+            # monitor judged one consistent snapshot, so the contract it actually read must be ours.
+            return AgentRunReport(passed=False, breaker_tripped=True, breaker_reason="CONTRACT_CHANGED",
+                                  breaker_detail="The locked contract changed after the run started",
+                                  iterations=iterations, final_monitor=mon.to_dict())
 
         if not mon.passed:
             stage = "monitor"
@@ -314,35 +425,35 @@ def run_agent_loop(
 
         # Invoke model-agnostic external agent with structured feedback
         fb_json, fb_md = _write_feedback(wdir, it, stage, spec_path, impl_path, mon, ver)
-        cmd_str = agent_cmd_template.format(
-            spec_file=str(spec_path),
-            lock_file=str(lock_path),
-            impl_file=str(impl_path),
-            feedback_json=str(fb_json),
-            feedback_md=str(fb_md),
-            iteration=it,
-        )
-        argv = shlex.split(cmd_str, posix=False)
-        # Strip surrounding quotes left by posix=False shlex on Windows paths
-        argv = [a[1:-1] if len(a) >= 2 and a[0] == a[-1] and a[0] in ('"', "'") else a for a in argv]
-
         rec.agent_invoked = True
-        try:
-            proc = subprocess.run(
-                argv,
-                capture_output=True,
-                text=True,
-                timeout=cfg.agent_timeout_s,
-            )
-            rec.agent_exit_code = proc.returncode
-        except subprocess.TimeoutExpired:
+        launch_error: Optional[str] = None
+        output = ""
+        # Files instead of pipes: after a timeout, a surviving grandchild that holds a pipe open would
+        # block subprocess.run forever.
+        with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+            try:
+                proc = subprocess.run(
+                    command(it, fb_json, fb_md),
+                    stdin=subprocess.DEVNULL,
+                    stdout=out,
+                    stderr=err,
+                    timeout=cfg.agent_timeout_s,
+                )
+                rec.agent_exit_code = proc.returncode
+                output = _tail(err) or _tail(out)
+            except OSError as exc:
+                launch_error = f"Agent command could not be started: {exc}"
+            except subprocess.TimeoutExpired:
+                launch_error = ""
+
+        if launch_error is not None:
             rec.duration_ms = int((time.monotonic() - t0) * 1000)
             iterations.append(rec)
             return AgentRunReport(
                 passed=False,
                 breaker_tripped=True,
-                breaker_reason="AGENT_TIMEOUT",
-                breaker_detail=f"Agent command timed out after {cfg.agent_timeout_s}s",
+                breaker_reason="AGENT_LAUNCH_FAILED" if launch_error else "AGENT_TIMEOUT",
+                breaker_detail=launch_error or f"Agent command timed out after {cfg.agent_timeout_s}s",
                 iterations=iterations,
                 final_monitor=mon.to_dict(),
                 final_verify=ver.to_dict() if ver else None,
@@ -355,7 +466,7 @@ def run_agent_loop(
                 passed=False,
                 breaker_tripped=True,
                 breaker_reason="AGENT_NONZERO_EXIT",
-                breaker_detail=f"Agent exited with code {rec.agent_exit_code}: {(proc.stderr or proc.stdout).strip()[:200]}",
+                breaker_detail=f"Agent exited with code {rec.agent_exit_code}: {output}",
                 iterations=iterations,
                 final_monitor=mon.to_dict(),
                 final_verify=ver.to_dict() if ver else None,

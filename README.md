@@ -3,11 +3,12 @@
 A mini Rust-like formal verification language (**Zeta**, `.zeta` / `.zeta.spec`) built on **Python 3.12 + Z3**, featuring:
 
 - **Static Frontend & Purity Typechecker** (`lexer.py`, `ast_nodes.py`, `parser.py`, `typecheck.py`): `int`, `i64`, `u64`, `i32`, `u32`, `bool`, `Array<T>`, `struct`, `spec fn`, `requires`, `ensures`, `old(...)`, `invariant`, `decreases`, `assert`, `forall`, `exists`, `==>`, `let`, `let mut`, `if/else`, `while`, `return`, `as`.
+  Contracts and code are read strictly: no chained comparisons, no invisible or bidirectional control characters, and clean errors for over-deep input. See the [language cheat sheet](docs/zeta-lang.md).
 - **AST-Level Anticheat & Lockfile Monitor** (`anticheat.py`): Blocks `assume`, `unsafe`, `sorry`, `admit`, `extern`, `panic` across the entire AST (plus ASCII-only identifiers blocking Unicode homoglyph spoofing), canonicalizes contract ASTs to SHA-256 lockfiles (`.zeta.lock.json`), and rejects any contract drift or unimplemented helper axioms.
-- **Z3 Mathematical Verifier** (`verifier.py`): Automatically proves absence of div/mod by zero, signed `MIN / -1` overflow, fixed-width integer overflow (`+`, `-`, `*`, unary `-`, narrowing `as` casts), array read/write out-of-bounds, loop invariant entry/preservation, mandatory `decreases` termination, callee preconditions, `assert`, and `ensures`, emitting concrete Z3 counterexamples on failure.
-- **Contract Auditor** (`auditor.py`): Detects contradictory `requires`, infeasible `ensures`, generates 2 valid + 2 invalid concrete inputs, and tests lazy/trivial implementations (`0`, `1`, `-1`, `false`, `true`, `[]`, zero-struct, no-op struct, unchanged param) to reject overly loose specs.
-- **Verified-Only Code Generator** (`codegen.py`): `zeta build --target python|rust` emits executable Python 3.12 or Rust ONLY after both `monitor` and `verify` pass (no bypass flag), with optional `--compile-check` via `rustc` / Python compiler.
-- **Model-Agnostic Agent Dispatch & Circuit Breaker** (`agent.py`): `zeta run-agent` orchestrates any external agent CLI with automatic trip conditions (`CHEAT_ATTEMPT_TRIP`, `REPEATED_FAILURE_SIGNATURE`, `NO_PROGRESS_DIFF`, `OSCILLATION_DETECTED`, `MAX_ITERS_EXCEEDED`, `AGENT_TIMEOUT`).
+- **Z3 Mathematical Verifier** (`verifier.py`): Automatically proves absence of div/mod by zero, signed `MIN / -1` overflow, fixed-width integer overflow (`+`, `-`, `*`, unary `-`, narrowing `as` casts), array read/write out-of-bounds, loop invariant entry/preservation, mandatory `decreases` termination, callee preconditions, `assert`, and `ensures`, emitting concrete Z3 counterexamples on failure. Contracts must be well defined too: an out-of-range index, zero divisor, narrowing cast or unmet `spec fn` precondition inside a specification is an error unless an earlier clause or guard rules it out.
+- **Contract Auditor** (`auditor.py`): Detects contradictory `requires` (including those of a `spec fn`), infeasible `ensures` and undefined contract expressions, generates 2 valid + 2 invalid concrete inputs, and rejects overly loose specs by trying lazy implementations (`false`, `true`, `[]`, zero-struct, no-op, unchanged param) and searching for **any** constant that satisfies `ensures` on every valid input.
+- **Verified-Only Code Generator** (`codegen.py`): `zeta build --target python|rust` emits executable Python 3.12 or Rust ONLY after both `monitor` and `verify` pass (no bypass flag), with optional `--compile-check` via `rustc`. If the target compiler rejects the code, no file is written. User names may collide with anything in the target language (`struct Vec`, `struct std`, `fn drop`, a parameter named like a function).
+- **Model-Agnostic Agent Dispatch & Circuit Breaker** (`agent.py`): `zeta run-agent` orchestrates any external agent CLI with automatic trip conditions (`CHEAT_ATTEMPT_TRIP`, `REPEATED_FAILURE_SIGNATURE`, `NO_PROGRESS_DIFF`, `OSCILLATION_DETECTED`, `MAX_ITERS_EXCEEDED`, `CONTRACT_CHANGED`, `AGENT_TIMEOUT`, `AGENT_NONZERO_EXIT`, `AGENT_LAUNCH_FAILED`, `AGENT_CMD_INVALID`).
 
 ## Quickstart
 
@@ -47,6 +48,16 @@ zeta run-agent --spec examples/bank_transfer.zeta.spec \
                --agent-cmd 'python my_agent.py --feedback "{feedback_json}" --impl "{impl_file}"'
 ```
 
+### The `--agent-cmd` template
+
+The template is split into arguments first; each placeholder is then filled in inside its own argument. A path with spaces, quotes or braces therefore always stays one argument, with or without quotes around the placeholder.
+
+- Placeholders: `{spec_file}`, `{lock_file}`, `{impl_file}`, `{feedback_json}`, `{feedback_md}`, `{iteration}`. Write literal braces as `{{` and `}}`. Anything else is `AGENT_CMD_INVALID`.
+- Quotes group words on every platform. A backslash escapes the next character on Linux/macOS and is an ordinary path character on Windows.
+- No shell is involved. If you start one yourself, pass paths as its arguments (`sh -c 'my-agent "$1"' _ {impl_file}`) and never inside the script text, which the shell would parse again.
+- On Windows, a path containing any of `& | < > ^ % ! "` is refused when the command is a `.cmd`/`.bat` file, because `cmd.exe` would interpret it.
+- The agent reads no standard input. It can report a contract it cannot satisfy by explaining it on standard error and exiting with a non-zero code.
+
 ## Included Verified Examples
 
 | Example | Highlights |
@@ -55,6 +66,7 @@ zeta run-agent --spec examples/bank_transfer.zeta.spec \
 | `examples/binary_search` | `Array<i64>`, `forall`, `invariant`, `decreases`, bounds safety, termination, soundness + completeness |
 | `examples/rbac_state_machine` | Multi-function modular verification, `u32` + `bool` state transitions, struct field mutation, lockout & non-escalation |
 | `examples/ring_buffer` | Nested struct array mutation (`rb.buf[rb.tail] = val`), wrap-around modulo invariants, `forall` + `exists`, modular call inside loop |
+| `examples/order_settlement` | Order lifecycle (created → paid → shipped → settled / refunded), escrow and partial refunds, basis-point commission split that conserves every cent, first-match queue scan over `Array<Order>` |
 
 ## Repository Layout
 
@@ -70,7 +82,8 @@ src/zeta/
   codegen.py     # Verified-only Python & Rust code generator
   agent.py       # Model-agnostic repair orchestrator & loop circuit breaker
   cli.py         # `zeta` CLI entry point
-examples/        # 4 verified specs, lockfiles, and implementations
-prompts/         # Role prompts for spec authoring, impl repair, and security audit
-tests/           # 74 pytest tests (functional, bug-injection, rustc execution, red-team)
+docs/            # zeta-lang.md: language cheat sheet, executed by the tests
+examples/        # 5 verified specs, lockfiles, and implementations
+prompts/         # Role prompts: spec interviewer, implementer, security auditor
+tests/           # 387 pytest tests (functional, bug-injection, rustc execution, red-team)
 ```

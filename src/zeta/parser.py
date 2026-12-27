@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Optional
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Iterator, Optional
 
 from zeta.ast_nodes import (
     ArrayLit,
@@ -44,7 +46,7 @@ from zeta.ast_nodes import (
     VarExpr,
     WhileStmt,
 )
-from zeta.lexer import Token, tokenize
+from zeta.lexer import LexError, Token, tokenize
 
 
 class ParseError(Exception):
@@ -55,11 +57,32 @@ class ParseError(Exception):
         self.col = col
 
 
+# Deterministic structural limits. Every later pass (typechecker, verifier, code generators, and the
+# Python and Rust compilers) recurses over this tree, so an unbounded one would crash them instead.
+MAX_EXPR_DEPTH = 128
+MAX_BLOCK_DEPTH = 64
+MAX_ELSE_IF_CHAIN = 256
+
+
 class Parser:
     def __init__(self, tokens: list[Token], source_path: Optional[str] = None) -> None:
         self.tokens = tokens
         self.pos = 0
         self.source_path = source_path
+        self._expr_depth = 0
+        self._block_depth = 0
+
+    @contextmanager
+    def _nested(self, counter: str, limit: int, what: str) -> Iterator[None]:
+        depth = getattr(self, counter) + 1
+        if depth > limit:
+            tok = self.peek()
+            raise ParseError(f"{what} nested deeper than {limit} levels", tok.line, tok.col)
+        setattr(self, counter, depth)
+        try:
+            yield
+        finally:
+            setattr(self, counter, depth - 1)
 
     # ------------------------------------------------------------------
     # Token helpers
@@ -130,6 +153,7 @@ class Parser:
         items: list[Item] = []
         while self.peek().kind != "EOF":
             items.append(self.parse_item())
+        _check_expression_depth(items)
         return Program(items=items, source_path=self.source_path)
 
     def parse_item(self) -> Item:
@@ -280,6 +304,10 @@ class Parser:
     # ------------------------------------------------------------------
 
     def parse_type(self) -> TypeNode:
+        with self._nested("_expr_depth", MAX_EXPR_DEPTH, "Type"):
+            return self._parse_type()
+
+    def _parse_type(self) -> TypeNode:
         tok = self.peek()
         if tok.kind == "TYPE_PRIM":
             self.advance()
@@ -319,6 +347,10 @@ class Parser:
         return stmts
 
     def parse_stmt(self, allow_no_semi: bool = False) -> Stmt:
+        with self._nested("_block_depth", MAX_BLOCK_DEPTH, "Statement"):
+            return self._parse_stmt(allow_no_semi)
+
+    def _parse_stmt(self, allow_no_semi: bool) -> Stmt:
         tok = self.peek()
 
         if tok.kind == "FORBIDDEN":
@@ -375,16 +407,24 @@ class Parser:
         return LetStmt(name=name_tok.value, mutable=mutable, type_ann=type_ann, value=value, span=kw.span)
 
     def parse_if_stmt(self) -> IfStmt:
-        kw = self.expect("IF")
-        cond = self.parse_expr(allow_struct_lit=False)
-        then_block = self.parse_block()
+        # Collect the `else if` chain iteratively, then fold it into nested IfStmt nodes.
+        arms: list[tuple[Token, Expr, list[Stmt]]] = []
         else_block: Optional[list[Stmt]] = None
-        if self.match("ELSE"):
-            if self.peek().kind == "IF":
-                else_block = [self.parse_if_stmt()]
-            else:
+        while True:
+            kw = self.expect("IF")
+            if len(arms) >= MAX_ELSE_IF_CHAIN:
+                raise ParseError(f"'else if' chain longer than {MAX_ELSE_IF_CHAIN} arms", kw.line, kw.col)
+            cond = self.parse_expr(allow_struct_lit=False)
+            arms.append((kw, cond, self.parse_block()))
+            if not self.match("ELSE"):
+                break
+            if self.peek().kind != "IF":
                 else_block = self.parse_block()
-        return IfStmt(cond=cond, then_block=then_block, else_block=else_block, span=kw.span)
+                break
+        for kw, cond, then_block in reversed(arms):
+            stmt = IfStmt(cond=cond, then_block=then_block, else_block=else_block, span=kw.span)
+            else_block = [stmt]
+        return stmt
 
     def parse_while_stmt(self) -> WhileStmt:
         kw = self.expect("WHILE")
@@ -461,6 +501,10 @@ class Parser:
         return self.parse_quantifier_or_implies(allow_struct_lit)
 
     def parse_quantifier_or_implies(self, allow_struct_lit: bool) -> Expr:
+        with self._nested("_expr_depth", MAX_EXPR_DEPTH, "Expression"):
+            return self._parse_quantifier_or_implies(allow_struct_lit)
+
+    def _parse_quantifier_or_implies(self, allow_struct_lit: bool) -> Expr:
         tok = self.peek()
         if tok.kind in ("FORALL", "EXISTS"):
             self.advance()
@@ -501,11 +545,16 @@ class Parser:
         return left
 
     def parse_comparison(self, allow_struct_lit: bool) -> Expr:
+        comparisons = ("EQ", "NEQ", "LT", "LE", "GT", "GE")
         left = self.parse_additive(allow_struct_lit)
-        while self.peek().kind in ("EQ", "NEQ", "LT", "LE", "GT", "GE"):
+        if self.peek().kind in comparisons:
             op_tok = self.advance()
             right = self.parse_additive(allow_struct_lit)
             left = BinOp(op=op_tok.value, left=left, right=right, span=left.span)
+            if self.peek().kind in comparisons:
+                # `a == b == c` would silently mean `(a == b) == c`, a trap in a contract.
+                tok = self.peek()
+                raise ParseError("Comparisons cannot be chained; use '&&' or parentheses", tok.line, tok.col)
         return left
 
     def parse_additive(self, allow_struct_lit: bool) -> Expr:
@@ -535,7 +584,8 @@ class Parser:
         tok = self.peek()
         if tok.kind in ("MINUS", "BANG"):
             self.advance()
-            operand = self.parse_unary(allow_struct_lit)
+            with self._nested("_expr_depth", MAX_EXPR_DEPTH, "Expression"):
+                operand = self.parse_unary(allow_struct_lit)
             return UnaryOp(op=tok.value, operand=operand, span=tok.span)
         return self.parse_postfix(allow_struct_lit)
 
@@ -599,7 +649,8 @@ class Parser:
             self.expect("RBRACE")
             self.expect("ELSE", "if-expression requires an else branch")
             if self.peek().kind == "IF":
-                else_expr = self.parse_primary(allow_struct_lit=True)
+                with self._nested("_expr_depth", MAX_EXPR_DEPTH, "Expression"):
+                    else_expr = self.parse_primary(allow_struct_lit=True)
             else:
                 self.expect("LBRACE")
                 else_expr = self.parse_expr(allow_struct_lit=True)
@@ -653,6 +704,33 @@ class Parser:
         raise ParseError(f"Unexpected token {tok.kind} ({tok.value!r}) in expression", tok.line, tok.col)
 
 
+def _check_expression_depth(items: list[Item]) -> None:
+    """Bound tree depth. Operator and postfix chains grow the tree without growing the parser's stack."""
+    stack: list[tuple[object, int]] = [(item, 0) for item in items]
+    while stack:
+        node, depth = stack.pop()
+        if isinstance(node, (list, tuple)):
+            stack.extend((child, depth) for child in node)
+        elif isinstance(node, (Item, Stmt, Expr)):
+            if isinstance(node, Expr):
+                depth += 1
+                if depth > MAX_EXPR_DEPTH:
+                    raise ParseError(
+                        f"Expression nested deeper than {MAX_EXPR_DEPTH} levels", node.span.line, node.span.col
+                    )
+            stack.extend((child, depth) for child in vars(node).values())
+
+
 def parse_source(source: str, source_path: Optional[str] = None) -> Program:
     tokens = tokenize(source)
     return Parser(tokens, source_path=source_path).parse_program()
+
+
+def read_source(path: Path) -> str:
+    """Read UTF-8 source text, reporting unreadable or undecodable files as a located LexError."""
+    try:
+        return path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as exc:
+        raise LexError(f"File is not valid UTF-8 (byte offset {exc.start})", 1, 1) from exc
+    except OSError as exc:
+        raise LexError(f"Cannot read file: {exc.strerror or exc}", 1, 1) from exc

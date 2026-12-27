@@ -9,6 +9,7 @@ There is intentionally NO flag or backdoor to bypass verification.
 from __future__ import annotations
 
 import keyword
+import os
 import shutil
 import subprocess
 import tempfile
@@ -18,6 +19,8 @@ from typing import Any, Optional
 
 from zeta.anticheat import MonitorReport, monitor_files
 from zeta.ast_nodes import (
+    INT_BOUNDS,
+    UNSIGNED_FIXED_INT_TYPES,
     ArrayLit,
     ArrayType,
     AssertStmt,
@@ -93,6 +96,20 @@ def _is_non_copy_rust(t: TypeNode) -> bool:
 # ---------------------------------------------------------------------------
 
 
+# Module-level names the generated Python relies on; user declarations must never rebind them.
+_PY_RUNTIME_NAMES: frozenset[str] = frozenset(
+    {
+        "copy", "dataclass", "abs", "list", "isinstance", "vars", "TypeError", "property",
+        "int", "len", "bool", "object", "annotations",
+    }
+)
+
+
+def _is_fresh_value(expr: Expr) -> bool:
+    """True when the emitted expression builds a new object nobody else can reference."""
+    return isinstance(expr, (StructLit, ArrayLit)) or (isinstance(expr, CallExpr) and expr.callee != "len")
+
+
 def _accept_owned_argument(fn: FnDecl, t: TypeNode) -> bool:
     # Preserve the external aggregate-in/aggregate-out convenience API.
     # Zeta callers always supply references, independently of the return type.
@@ -116,9 +133,25 @@ class PythonCodegen:
     def _py_ident(name: str) -> str:
         if keyword.iskeyword(name):
             return name + "_"
-        if (name.endswith("_") and keyword.iskeyword(name[:-1])) or name.startswith(("_zeta_", "__")) or name in {"copy", "dataclass", "abs", "list", "isinstance", "vars", "TypeError", "property"}:
+        if (name.endswith("_") and keyword.iskeyword(name[:-1])) or name.startswith(("_zeta_", "__")) or name in _PY_RUNTIME_NAMES:
             return "_zeta_user_" + name
         return name
+
+    # Zeta keeps functions, structs and variables in separate namespaces; Python has only one.
+    # The public function name wins, then the struct, and variables yield to both.
+
+    def _py_struct(self, name: str) -> str:
+        return f"_zeta_struct_{name}" if name in self.fns else self._py_ident(name)
+
+    def _py_param(self, name: str) -> str:
+        return f"_zeta_var_{name}" if name in self.fns or name in self.structs else self._py_ident(name)
+
+    def _emit_owned(self, expr: Expr, t: Optional[TypeNode]) -> str:
+        """Emit a value the receiver may keep and mutate. Scalars and fresh objects need no copy."""
+        code = self._emit_expr(expr)
+        if isinstance(t, PrimitiveType) or _is_fresh_value(expr):
+            return code
+        return f"copy.deepcopy({code})"
 
     def generate(self) -> str:
         self.lines = [
@@ -178,12 +211,12 @@ class PythonCodegen:
         if isinstance(t, ArrayType):
             return f"list[{self._py_type(t.elem)}]"
         if isinstance(t, StructType):
-            return t.name
+            return self._py_struct(t.name)
         return "object"
 
     def _emit_struct(self, s: StructDecl) -> None:
         self.lines.append("@dataclass")
-        self.lines.append(f"class {self._py_ident(s.name)}:")
+        self.lines.append(f"class {self._py_struct(s.name)}:")
         if not s.fields:
             self.lines.append("    pass")
         else:
@@ -193,13 +226,20 @@ class PythonCodegen:
 
     def _emit_fn(self, fn: FnDecl) -> None:
         assert fn.body is not None
-        params_str = ", ".join(f"{self._py_ident(p.name)}: {self._py_type(p.type_ann)}" for p in fn.params)
+        params_str = ", ".join(f"{self._py_param(p.name)}: {self._py_type(p.type_ann)}" for p in fn.params)
         ret_str = self._py_type(fn.return_type)
         self.lines.append(f"def {self._py_ident(fn.name)}({params_str}) -> {ret_str}:")
         self._bindings = {}
         self._serial = 0
+        self._return_type = fn.return_type
+        if any(p.mutable for p in fn.params):
+            # Snapshot by-value aggregates first: a caller may pass the same object as a mut argument.
+            for p in fn.params:
+                if not p.mutable and not isinstance(p.type_ann, PrimitiveType):
+                    name = self._py_param(p.name)
+                    self.lines.append(f"    {name} = copy.deepcopy({name})")
         for p in fn.params:
-            name = self._py_ident(p.name)
+            name = self._py_param(p.name)
             if p.mutable:
                 self.lines.append(f"    if not isinstance({name}, _zeta_ref):")
                 if isinstance(p.type_ann, PrimitiveType):
@@ -226,56 +266,50 @@ class PythonCodegen:
             # Ghost assertion proved statically by Z3; erased at runtime
             return False
         if isinstance(stmt, LetStmt):
-            value = self._emit_expr(stmt.value)
+            value = self._emit_owned(stmt.value, stmt.inferred_type)
             self._serial += 1
             name = f"_zeta_local_{self._serial}"
             self._bindings[stmt.name] = name
-            self.lines.append(f"{pad}{name} = _zeta_ref(copy.deepcopy({value}))")
+            self.lines.append(f"{pad}{name} = _zeta_ref({value})")
             return True
         if isinstance(stmt, AssignStmt):
-            self.lines.append(f"{pad}{self._emit_expr(stmt.target)} = copy.deepcopy({self._emit_expr(stmt.value)})")
+            target_type = getattr(stmt.target, "inferred_type", None)
+            self.lines.append(f"{pad}{self._emit_expr(stmt.target)} = {self._emit_owned(stmt.value, target_type)}")
             return True
         if isinstance(stmt, IfStmt):
-            self.lines.append(f"{pad}if {self._emit_expr(stmt.cond)}:")
-            outer = self._bindings.copy()
-            then_any = False
-            for s in stmt.then_block:
-                if self._emit_stmt(s, indent + 1):
-                    then_any = True
-            self._bindings = outer.copy()
-            if not then_any:
-                self.lines.append(f"{pad}    pass")
-            if stmt.else_block is not None:
+            keyword_ = "if"
+            while True:
+                self.lines.append(f"{pad}{keyword_} {self._emit_expr(stmt.cond)}:")
+                self._emit_suite(stmt.then_block, indent + 1)
+                rest = stmt.else_block
+                if rest is None or len(rest) != 1 or not isinstance(rest[0], IfStmt):
+                    break
+                stmt, keyword_ = rest[0], "elif"
+            if rest is not None:
                 self.lines.append(f"{pad}else:")
-                else_any = False
-                for s in stmt.else_block:
-                    if self._emit_stmt(s, indent + 1):
-                        else_any = True
-                self._bindings = outer
-                if not else_any:
-                    self.lines.append(f"{pad}    pass")
+                self._emit_suite(rest, indent + 1)
             return True
         if isinstance(stmt, WhileStmt):
             self.lines.append(f"{pad}while {self._emit_expr(stmt.cond)}:")
-            outer = self._bindings.copy()
-            body_any = False
-            for s in stmt.body:
-                if self._emit_stmt(s, indent + 1):
-                    body_any = True
-            self._bindings = outer
-            if not body_any:
-                self.lines.append(f"{pad}    pass")
+            self._emit_suite(stmt.body, indent + 1)
             return True
         if isinstance(stmt, ReturnStmt):
             if stmt.value is None:
                 self.lines.append(f"{pad}return None")
             else:
-                self.lines.append(f"{pad}return copy.deepcopy({self._emit_expr(stmt.value)})")
+                self.lines.append(f"{pad}return {self._emit_owned(stmt.value, self._return_type)}")
             return True
         if isinstance(stmt, ExprStmt):
             self.lines.append(f"{pad}{self._emit_expr(stmt.expr)}")
             return True
         return False
+
+    def _emit_suite(self, stmts: list[Stmt], indent: int) -> None:
+        outer = self._bindings.copy()
+        emitted = [self._emit_stmt(s, indent) for s in stmts]
+        self._bindings = outer
+        if not any(emitted):
+            self.lines.append("    " * indent + "pass")
 
     def _emit_expr(self, expr: Expr) -> str:
         if isinstance(expr, IntLit):
@@ -285,7 +319,7 @@ class PythonCodegen:
         if isinstance(expr, VarExpr):
             if expr.name in self._bindings:
                 return self._bindings[expr.name] + ".value"
-            return self._py_ident(expr.name)
+            return self._py_param(expr.name)
         if isinstance(expr, CastExpr):
             return f"int({self._emit_expr(expr.expr)})"
         if isinstance(expr, UnaryOp):
@@ -310,18 +344,23 @@ class PythonCodegen:
         if isinstance(expr, FieldExpr):
             return f"{self._emit_expr(expr.target)}.{self._py_ident(expr.field)}"
         if isinstance(expr, StructLit):
-            fields_str = ", ".join(f"{self._py_ident(fname)}=copy.deepcopy({self._emit_expr(fval)})" for fname, fval in expr.fields)
-            return f"{self._py_ident(expr.struct_name)}({fields_str})"
+            field_types = {f.name: f.type_ann for f in self.structs[expr.struct_name].fields}
+            fields_str = ", ".join(
+                f"{self._py_ident(fname)}={self._emit_owned(fval, field_types[fname])}" for fname, fval in expr.fields
+            )
+            return f"{self._py_struct(expr.struct_name)}({fields_str})"
         if isinstance(expr, ArrayLit):
-            els = ", ".join(f"copy.deepcopy({self._emit_expr(el)})" for el in expr.elements)
-            return f"[{els}]"
+            elem = expr.inferred_type.elem if isinstance(expr.inferred_type, ArrayType) else None
+            return f"[{', '.join(self._emit_owned(el, elem) for el in expr.elements)}]"
         if isinstance(expr, IfExpr):
             return f"({self._emit_expr(expr.then_expr)} if {self._emit_expr(expr.cond)} else {self._emit_expr(expr.else_expr)})"
         if isinstance(expr, CallExpr):
             if expr.callee == "len":
                 return f"len({self._emit_expr(expr.args[0])})"
+            # By-value arguments need no copy here: callees never write to them, and callees that
+            # also take a mut parameter snapshot their by-value aggregates on entry.
             args = ", ".join(
-                self._bindings[a.name] if p.mutable else f"copy.deepcopy({self._emit_expr(a)})"
+                self._bindings[a.name] if p.mutable else self._emit_expr(a)
                 for a, p in zip(expr.args, self.fns[expr.callee].params)
             )
             return f"{self._py_ident(expr.callee)}({args})"
@@ -341,9 +380,21 @@ _RUST_STRICT_KEYWORDS: frozenset[str] = frozenset(
         "self", "Self", "static", "struct", "super", "trait", "true", "type",
         "unsafe", "use", "where", "while", "abstract", "become", "box", "do",
         "final", "macro", "override", "priv", "try", "typeof", "unsized",
-        "virtual", "yield",
+        "virtual", "yield", "gen",
     }
 )
+
+# Prelude enum variants: a `let` or parameter with one of these names is a pattern, not a binding.
+_RUST_PRELUDE_VARIANTS: frozenset[str] = frozenset({"None", "Some", "Ok", "Err"})
+
+# User declarations live in the generated module, so anything resolved through the Rust prelude can be
+# shadowed (`struct Vec`, `struct usize`, ...). Every std item is therefore named from the crate root.
+_RS_PRIM = "::std::primitive::"
+_RS_VEC = "::std::vec::Vec"
+_RS_USIZE = _RS_PRIM + "usize"
+_RS_BORROW_MUT = "::std::borrow::BorrowMut"
+_RS_CLONE = "::std::clone::Clone::clone"
+_RS_DERIVES = "::std::fmt::Debug, ::std::clone::Clone, ::std::cmp::PartialEq, ::std::cmp::Eq"
 
 
 class RustCodegen:
@@ -366,13 +417,18 @@ class RustCodegen:
             return "_zeta_user_" + name
         return f"r#{name}" if name in _RUST_STRICT_KEYWORDS else name
 
+    def _rs_var(self, name: str) -> str:
+        return "_zeta_user_" + name if name in _RUST_PRELUDE_VARIANTS else self._rs_ident(name)
+
     def generate(self) -> str:
         self.lines = [
             f"// Generated by Verifyier-zeta v0.1 (VERIFIED).",
             f"// Source (UTF-8 hex): {self.source_name.encode().hex()}",
             f"// Contract SHA-256: {self.contract_sha256}",
             "// Mathematical int uses checked i64 operations and traps outside its range.",
-            "#![allow(unused_variables, unused_mut, dead_code, unused_parens, clippy::all)]",
+            "#![allow(unused, non_snake_case, non_camel_case_types, clippy::all)]",
+            # Statically unreachable branches may still contain constant expressions that would trap.
+            "#![allow(arithmetic_overflow, unconditional_panic)]",
             "",
         ]
         for item in self.program.items:
@@ -384,19 +440,17 @@ class RustCodegen:
 
     def _rs_type(self, t: TypeNode) -> str:
         if isinstance(t, PrimitiveType):
-            if t.name == "int":
-                return "i64"
             if t.name == "void":
                 return "()"
-            return t.name  # i64, u64, i32, u32, bool
+            return _RS_PRIM + ("i64" if t.name == "int" else t.name)
         if isinstance(t, ArrayType):
-            return f"Vec<{self._rs_type(t.elem)}>"
+            return f"{_RS_VEC}<{self._rs_type(t.elem)}>"
         if isinstance(t, StructType):
             return self._rs_ident(t.name)
-        return "i64"
+        raise TypeError(f"Unsupported type in Rust codegen: {t!r}")
 
     def _emit_struct(self, s: StructDecl) -> None:
-        self.lines.append("#[derive(Debug, Clone, PartialEq, Eq)]")
+        self.lines.append(f"#[derive({_RS_DERIVES})]")
         self.lines.append(f"pub struct {self._rs_ident(s.name)} {{")
         for f in s.fields:
             self.lines.append(f"    pub {self._rs_ident(f.name)}: {self._rs_type(f.type_ann)},")
@@ -409,11 +463,11 @@ class RustCodegen:
         param_parts: list[str] = []
         for p in fn.params:
             rt = self._rs_type(p.type_ann)
-            pname = self._rs_ident(p.name)
+            pname = self._rs_var(p.name)
             if p.mutable:
                 self._current_ref_params.add(p.name)
                 if _accept_owned_argument(fn, p.type_ann):
-                    param_parts.append(f"mut {pname}: impl std::borrow::BorrowMut<{rt}>")
+                    param_parts.append(f"mut {pname}: impl {_RS_BORROW_MUT}<{rt}>")
                 else:
                     param_parts.append(f"{pname}: &mut {rt}")
             else:
@@ -423,8 +477,9 @@ class RustCodegen:
         self.lines.append(f"pub fn {self._rs_ident(fn.name)}({', '.join(param_parts)}){ret_sig} {{")
         for p in fn.params:
             if p.mutable and _accept_owned_argument(fn, p.type_ann):
-                name = self._rs_ident(p.name)
-                self.lines.append(f"    let {name}: &mut {self._rs_type(p.type_ann)} = {name}.borrow_mut();")
+                name = self._rs_var(p.name)
+                rt = self._rs_type(p.type_ann)
+                self.lines.append(f"    let {name}: &mut {rt} = {_RS_BORROW_MUT}::<{rt}>::borrow_mut(&mut {name});")
         for st in fn.body:
             self._emit_stmt(st, indent=1)
         self.lines.append("}")
@@ -438,7 +493,7 @@ class RustCodegen:
             mut_kw = "mut " if stmt.mutable else ""
             t_node = stmt.type_ann or stmt.inferred_type
             t_ann = f": {self._rs_type(t_node)}" if t_node is not None else ""
-            self.lines.append(f"{pad}let {mut_kw}{self._rs_ident(stmt.name)}{t_ann} = {self._emit_expr(stmt.value)};")
+            self.lines.append(f"{pad}let {mut_kw}{self._rs_var(stmt.name)}{t_ann} = {self._emit_expr(stmt.value)};")
             return
         if isinstance(stmt, AssignStmt):
             rhs = self._emit_expr(stmt.value)
@@ -446,16 +501,22 @@ class RustCodegen:
             indices = []
             lhs = self._emit_lvalue(stmt.target, indices)
             for i, index in enumerate(indices):
-                self.lines.append(f"{pad}let _zeta_idx_{i} = ({index}) as usize;")
+                self.lines.append(f"{pad}let _zeta_idx_{i} = ({index}) as {_RS_USIZE};")
             self.lines.append(f"{pad}{lhs} = _zeta_rhs;")
             return
         if isinstance(stmt, IfStmt):
-            self.lines.append(f"{pad}if {self._emit_expr(stmt.cond)} {{")
-            for s in stmt.then_block:
-                self._emit_stmt(s, indent + 1)
-            if stmt.else_block is not None:
+            head = "if"
+            while True:
+                self.lines.append(f"{pad}{head} {self._emit_expr(stmt.cond)} {{")
+                for s in stmt.then_block:
+                    self._emit_stmt(s, indent + 1)
+                rest = stmt.else_block
+                if rest is None or len(rest) != 1 or not isinstance(rest[0], IfStmt):
+                    break
+                stmt, head = rest[0], "} else if"
+            if rest is not None:
                 self.lines.append(f"{pad}}} else {{")
-                for s in stmt.else_block:
+                for s in rest:
                     self._emit_stmt(s, indent + 1)
             self.lines.append(f"{pad}}}")
             return
@@ -477,7 +538,7 @@ class RustCodegen:
 
     def _emit_lvalue(self, target: Expr, indices: list[str] | None = None) -> str:
         if isinstance(target, VarExpr):
-            vname = self._rs_ident(target.name)
+            vname = self._rs_var(target.name)
             if target.name in self._current_ref_params:
                 return f"(*{vname})"
             return vname
@@ -490,57 +551,85 @@ class RustCodegen:
             return f"{self._emit_lvalue(target.target, indices)}.{self._rs_ident(target.field)}"
         return self._emit_expr(target)
 
-    def _emit_expr(self, expr: Expr) -> str:
+    def _emit_place(self, expr: Expr) -> str:
+        """Emit a path that can be read or borrowed in place, without cloning its container."""
+        if isinstance(expr, VarExpr):
+            return self._emit_lvalue(expr)
+        if isinstance(expr, FieldExpr):
+            return f"{self._emit_place(expr.target)}.{self._rs_ident(expr.field)}"
+        if isinstance(expr, IndexExpr):
+            return f"{self._emit_place(expr.target)}[({self._emit_expr(expr.index)}) as {_RS_USIZE}]"
+        return f"({self._emit_expr(expr)})"
+
+    @staticmethod
+    def _literal_value(expr: Expr) -> Optional[int]:
         if isinstance(expr, IntLit):
-            if isinstance(expr.inferred_type, PrimitiveType) and expr.inferred_type.name == "int":
-                return f"{expr.value}i64"
-            return str(expr.value)
+            return expr.value
+        if isinstance(expr, UnaryOp) and expr.op == "-" and isinstance(expr.operand, IntLit):
+            return -expr.operand.value
+        return None
+
+    @staticmethod
+    def _rs_int(value: int, type_name: str) -> str:
+        suffix = "i64" if type_name == "int" else type_name
+        if value < 0 and value == INT_BOUNDS[suffix][0]:
+            # rustc's literal lint miscounts the signs in `-(-9223372036854775808)`.
+            return f"{_RS_PRIM}{suffix}::MIN"
+        return f"(-{-value}{suffix})" if value < 0 else f"{value}{suffix}"
+
+    def _emit_expr(self, expr: Expr) -> str:
+        t = getattr(expr, "inferred_type", None)
+        type_name = t.name if isinstance(t, PrimitiveType) else "int"
+        literal = self._literal_value(expr)
+        if literal is not None:
+            return self._rs_int(literal, type_name)
         if isinstance(expr, BoolLit):
             return "true" if expr.value else "false"
-        if isinstance(expr, VarExpr):
-            value = self._emit_lvalue(expr)
-            return f"{value}.clone()" if _is_non_copy_rust(expr.inferred_type) else value
+        if isinstance(expr, (VarExpr, FieldExpr, IndexExpr)):
+            place = self._emit_place(expr)
+            return f"{_RS_CLONE}(&{place})" if t is None or _is_non_copy_rust(t) else place
         if isinstance(expr, CastExpr):
+            assert isinstance(expr.target_type, PrimitiveType)
+            target = expr.target_type.name
+            literal = self._literal_value(expr.expr)
+            if literal is not None and target != "int" and INT_BOUNDS[target][0] <= literal <= INT_BOUNDS[target][1]:
+                return self._rs_int(literal, target)
             value = self._emit_expr(expr.expr)
-            if expr.target_type.name == "int":
-                return f'i64::try_from({value}).expect("Zeta int cast overflow")'
+            if target == "int":
+                return f'<{_RS_PRIM}i64 as ::std::convert::TryFrom<_>>::try_from({value}).expect("Zeta int cast overflow")'
             return f"(({value}) as {self._rs_type(expr.target_type)})"
         if isinstance(expr, UnaryOp):
-            if expr.op == "-" and isinstance(expr.inferred_type, PrimitiveType) and expr.inferred_type.name == "int":
-                if isinstance(expr.operand, IntLit) and expr.operand.value == 2**63:
-                    return "i64::MIN"
-                return f'({self._emit_expr(expr.operand)}).checked_neg().expect("Zeta int overflow")'
-            return f"({expr.op}({self._emit_expr(expr.operand)}))"
+            operand = self._emit_expr(expr.operand)
+            if expr.op == "-" and type_name == "int":
+                return f'({operand}).checked_neg().expect("Zeta int overflow")'
+            if expr.op == "-" and type_name in UNSIGNED_FIXED_INT_TYPES:
+                # Rust has no unsigned negation. The verifier proved the operand is zero.
+                return f"(0{type_name} - ({operand}))"
+            return f"({expr.op}({operand}))"
         if isinstance(expr, BinOp):
             l = self._emit_expr(expr.left)
             r = self._emit_expr(expr.right)
             op = expr.op
-            if isinstance(expr.inferred_type, PrimitiveType) and expr.inferred_type.name == "int":
-                method = {"+": "add", "-": "sub", "*": "mul", "/": "div", "%": "rem"}[op]
+            method = {"+": "add", "-": "sub", "*": "mul", "/": "div", "%": "rem"}.get(op)
+            if method is not None and type_name == "int":
                 return f'({l}).checked_{method}({r}).expect("Zeta int overflow")'
             return f"({l} {op} {r})"
-        if isinstance(expr, IndexExpr):
-            base = self._emit_expr(expr.target)
-            idx = self._emit_expr(expr.index)
-            val = f"{base}[({idx}) as usize]"
-            if expr.inferred_type is not None and _is_non_copy_rust(expr.inferred_type):
-                return f"{val}.clone()"
-            return val
-        if isinstance(expr, FieldExpr):
-            val = f"{self._emit_expr(expr.target)}.{self._rs_ident(expr.field)}"
-            return val
         if isinstance(expr, StructLit):
             fields_str = ", ".join(f"{self._rs_ident(fname)}: {self._emit_expr(fval)}" for fname, fval in expr.fields)
-            return f"{self._rs_ident(expr.struct_name)} {{ {fields_str} }}"
+            # Parentheses keep the literal legal in `if` and `while` conditions.
+            return f"({self._rs_ident(expr.struct_name)} {{ {fields_str} }})"
         if isinstance(expr, ArrayLit):
-            els = ", ".join(self._emit_expr(el) for el in expr.elements)
-            return f"vec![{els}]"
+            return f"::std::vec![{', '.join(self._emit_expr(el) for el in expr.elements)}]"
         if isinstance(expr, IfExpr):
             return f"(if {self._emit_expr(expr.cond)} {{ {self._emit_expr(expr.then_expr)} }} else {{ {self._emit_expr(expr.else_expr)} }})"
         if isinstance(expr, CallExpr):
             if expr.callee == "len":
-                return f"(({self._emit_expr(expr.args[0])}).len() as i64)"
+                return f"({self._emit_place(expr.args[0])}.len() as {_RS_PRIM}i64)"
             callee = self.fns[expr.callee]
+            # `self::` reaches the function even when a local variable has the same name.
+            name = f"self::{self._rs_ident(expr.callee)}"
+            if not any(p.mutable for p in callee.params):
+                return f"{name}({', '.join(self._emit_expr(a) for a in expr.args)})"
             arg_strs: list[str] = []
             # Snapshot value arguments before borrowing any mutable argument.
             setup = []
@@ -548,17 +637,56 @@ class RustCodegen:
                 if param.mutable:
                     arg_strs.append(f"&mut {self._emit_lvalue(arg)}")
                 else:
-                    name = f"_zeta_arg_{idx}"
-                    setup.append(f"let {name} = {self._emit_expr(arg)};")
-                    arg_strs.append(name)
-            call = f"{self._rs_ident(expr.callee)}({', '.join(arg_strs)})"
-            return "({ " + " ".join(setup + [call]) + " })"
+                    setup.append(f"let _zeta_arg_{idx} = {self._emit_expr(arg)};")
+                    arg_strs.append(f"_zeta_arg_{idx}")
+            return "({ " + " ".join(setup + [f"{name}({', '.join(arg_strs)})"]) + " })"
         raise TypeError(f"Unsupported expression in Rust codegen: {expr!r}")
 
 
 # ---------------------------------------------------------------------------
 # Verified Build Orchestrator
 # ---------------------------------------------------------------------------
+
+
+def _same_file(a: Path, b: Path) -> bool:
+    try:
+        return a.resolve() == b.resolve() or (a.exists() and b.exists() and os.path.samefile(a, b))
+    except OSError:
+        return False
+
+
+def _rustc_check(code: str) -> tuple[bool, Optional[str], Optional[str]]:
+    """Return (ok, stderr, failure rule) for one library crate compiled in a private directory."""
+    rustc_bin = shutil.which("rustc")
+    if rustc_bin is None:
+        return False, "rustc not found on PATH", "RUSTC_NOT_FOUND"
+    with tempfile.TemporaryDirectory() as td:
+        # Fixed names: the user's output path may not be a legal crate name.
+        source = Path(td) / "zeta_check.rs"
+        source.write_text(code, encoding="utf-8", newline="\n")
+        try:
+            proc = subprocess.run(
+                [rustc_bin, "--crate-type", "lib", "--crate-name", "zeta_check", "--edition", "2021",
+                 str(source), "-o", str(Path(td) / "libzeta_check.rlib")],
+                capture_output=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=60,
+            )
+        except subprocess.TimeoutExpired:
+            return False, "rustc timed out after 60s", "RUSTC_TIMEOUT"
+        except OSError as exc:
+            return False, f"rustc could not be started: {exc}", "RUSTC_NOT_FOUND"
+    stderr = proc.stderr.strip() or None
+    return (True, stderr, None) if proc.returncode == 0 else (False, stderr, "RUSTC_COMPILE_FAILED")
+
+
+def _python_check(code: str, filename: str) -> tuple[bool, Optional[str], Optional[str]]:
+    try:
+        compile(code, filename, "exec")
+    except (SyntaxError, ValueError, RecursionError, MemoryError) as exc:
+        return False, str(exc) or type(exc).__name__, "PYTHON_SYNTAX_FAILED"
+    return True, None, None
 
 
 def build_verified(
@@ -577,6 +705,17 @@ def build_verified(
             target=target,
             errors=[{"rule": "UNSUPPORTED_TARGET", "message": f"Unsupported target '{target}' (expected 'python' or 'rust')"}],
         )
+
+    if out_path is None:
+        stem = impl_path.name[:-5] if impl_path.name.endswith(".zeta") else impl_path.stem
+        out_path = impl_path.with_name(stem + (".py" if target == "python" else ".rs"))
+    for source in (spec_path, lock_path, impl_path):
+        if _same_file(out_path, source):
+            return BuildReport(
+                passed=False,
+                target=target,
+                errors=[{"rule": "OUTPUT_OVERWRITES_INPUT", "message": f"Refusing to overwrite build input {source}"}],
+            )
 
     # Gate 1: Anticheat + Lock + Contract AST Equivalence + Typecheck
     mon = monitor_files(spec_path=spec_path, lock_path=lock_path, impl_path=impl_path)
@@ -607,62 +746,33 @@ def build_verified(
     typecheck_program(prog)
     contract_sha = mon.lock_sha256 or ""
 
+    # Gate 3: the target compiler must accept the code before anything reaches out_path.
+    # Python's check is free, so it always runs; rustc runs on request.
+    check: Optional[tuple[bool, Optional[str], Optional[str]]] = None
     if target == "python":
         code = PythonCodegen(prog, contract_sha, impl_path.name).generate()
-        default_ext = ".py"
+        check = _python_check(code, str(out_path))
     else:
         code = RustCodegen(prog, contract_sha, impl_path.name).generate()
-        default_ext = ".rs"
+        if compile_check:
+            check = _rustc_check(code)
 
-    if out_path is None:
-        stem = impl_path.name[:-5] if impl_path.name.endswith(".zeta") else impl_path.stem
-        out_path = impl_path.with_name(f"{stem}{default_ext}")
-
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(code, encoding="utf-8")
-
-    compile_ok: Optional[bool] = None
-    compile_stderr: Optional[str] = None
     errors: list[dict[str, Any]] = []
-
-    if compile_check:
-        if target == "rust":
-            rustc_bin = shutil.which("rustc")
-            if rustc_bin is None:
-                compile_ok = False
-                compile_stderr = "rustc not found on PATH"
-                errors.append({"rule": "RUSTC_NOT_FOUND", "message": "rustc not found on PATH"})
-            else:
-                with tempfile.TemporaryDirectory() as td:
-                    rlib = Path(td) / "libzeta_check.rlib"
-                    proc = subprocess.run(
-                        [rustc_bin, "--crate-type", "lib", "--edition", "2021", str(out_path), "-o", str(rlib)],
-                        capture_output=True,
-                        text=True,
-                        timeout=30,
-                    )
-                    compile_ok = proc.returncode == 0
-                    compile_stderr = proc.stderr.strip() or None
-                    if not compile_ok:
-                        errors.append({"rule": "RUSTC_COMPILE_FAILED", "message": proc.stderr.strip()})
-        else:
-            try:
-                compile(code, str(out_path), "exec")
-                compile_ok = True
-            except SyntaxError as exc:
-                compile_ok = False
-                compile_stderr = str(exc)
-                errors.append({"rule": "PYTHON_SYNTAX_FAILED", "message": str(exc)})
+    if check is not None and not check[0]:
+        errors.append({"rule": check[2], "message": check[1] or "Generated code does not compile"})
+    else:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(code, encoding="utf-8", newline="\n")
 
     return BuildReport(
-        passed=(not compile_check) or bool(compile_ok),
+        passed=not errors,
         target=target,
-        out_file=str(out_path),
+        out_file=None if errors else str(out_path),
         contract_sha256=contract_sha,
         monitor_report=mon,
         verify_report=ver,
         compile_checked=compile_check,
-        compile_check_passed=compile_ok,
-        compile_check_stderr=compile_stderr,
+        compile_check_passed=check[0] if compile_check and check is not None else None,
+        compile_check_stderr=check[1] if compile_check and check is not None else None,
         errors=errors,
     )

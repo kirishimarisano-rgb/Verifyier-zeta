@@ -5,12 +5,16 @@ Checks:
 2. Postcondition feasibility (detects impossible ensures clauses).
 3. Concrete sample generation: 2 valid (requires-satisfying) and 2 invalid (requires-violating) inputs.
 4. Lazy/trivial implementation smuggling tests (e.g., return 0 / 1 / -1 / false / true / [] / zero-struct / identity).
+5. Constant-function search: is there any constant c with `forall valid inputs. ensures(result = c)`?
+6. Spec fn sanity: contradictory requires, undefined bodies, and ensures their body does not meet.
 """
 
 from __future__ import annotations
 
+import json
+import time
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
 
 import z3
 
@@ -18,16 +22,24 @@ from zeta.anticheat import check_forbidden
 from zeta.ast_nodes import (
     SIGNED_FIXED_INT_TYPES,
     ArrayType,
+    Expr,
     FnDecl,
+    Param,
     PrimitiveType,
     Program,
+    SpecFnDecl,
     StructDecl,
     StructType,
     TypeNode,
     types_equal,
 )
 from zeta.typecheck import TypeCheckError, typecheck_program
-from zeta.verifier import Z3TypeRegistry, eval_spec_expr
+from zeta.verifier import Verifier, Z3TypeRegistry, eval_spec_expr
+
+# Constant-function search limits. Running out of either reports CONSTANT_SOLVER_UNKNOWN, never PASS.
+MAX_CONSTANT_ROUNDS = 24
+MAX_CONCRETE_ARRAY = 64
+SHAPE_SIZES = (1, 2, 0, 3)
 
 
 @dataclass
@@ -113,17 +125,69 @@ class ContractAuditor:
                 errors=[{"rule": "TYPE_ERROR", **e.to_dict()} for e in exc.errors],
             )
 
+        if not checker.fns:
+            return AuditReport(
+                passed=False,
+                errors=[{"rule": "EMPTY_CONTRACT", "message": "The spec declares no fn, so there is no contract to audit"}],
+            )
+
         reg = Z3TypeRegistry(checker.structs)
-        results: list[FunctionAuditResult] = []
-        all_passed = True
+        self._prover = Verifier(self.program, timeout_ms=self.timeout_ms)
+        self._prover.load(checker, reg)
+        results = [self._audit_function(fn, reg, checker.structs, checker.spec_fns) for fn in checker.fns.values()]
+        # Like the verifier, list a spec fn only when something is wrong with it.
+        results += [res for spec in checker.spec_fns.values() if not (res := self._audit_spec_fn(spec, reg, checker.spec_fns)).passed]
+        return AuditReport(passed=all(res.passed for res in results), functions=results)
 
-        for fn in checker.fns.values():
-            res = self._audit_function(fn, reg, checker.structs, checker.spec_fns)
-            results.append(res)
-            if not res.passed:
-                all_passed = False
+    def _audit_spec_fn(self, spec: SpecFnDecl, reg: Z3TypeRegistry, spec_fns: dict[str, SpecFnDecl]) -> FunctionAuditResult:
+        findings: list[AuditFinding] = []
 
-        return AuditReport(passed=all_passed, functions=results)
+        def report(rule: str, message: str, line: int = spec.span.line, col: int = spec.span.col) -> None:
+            findings.append(AuditFinding(severity="ERROR", rule=rule, message=message, function=spec.name, line=line, col=col))
+
+        satisfiable = z3.sat
+        if spec.requires:
+            types = {p.name: p.type_ann for p in spec.params}
+            env = {p.name: reg.fresh_const(p.name, p.type_ann) for p in spec.params}
+            solver = z3.Solver()
+            solver.set("timeout", self.timeout_ms)
+            for name, value in env.items():
+                solver.add(*reg.type_bounds(value, types[name]))
+            solver.add(*[eval_spec_expr(r, env, env, types, reg, spec_fns) for r in spec.requires])
+            satisfiable = self._check_with_witness(solver, [(env[n], t) for n, t in types.items()], reg)
+            if satisfiable == z3.unsat:
+                report("CONTRADICTORY_SPEC_FN_PRECONDITION",
+                       f"Preconditions (requires) of spec fn '{spec.name}' are contradictory / unsatisfiable")
+            elif satisfiable == z3.unknown:
+                report("SPEC_FN_PRECONDITION_SOLVER_UNKNOWN",
+                       f"Z3 could not determine satisfiability of requires for spec fn '{spec.name}': {solver.reason_unknown()}")
+
+        if satisfiable == z3.sat:
+            for fail in self._prover.verify_spec_fn(spec).failures:
+                rule = "SPEC_DOMAIN" if fail.rule.startswith("spec_domain") else "SPEC_FN_POSTCONDITION"
+                report(rule, f"spec fn '{spec.name}': {fail.message}; counterexample: {fail.counterexample}", fail.line, fail.col)
+
+        return FunctionAuditResult(
+            name=spec.name, passed=not findings, requires_satisfiable=satisfiable == z3.sat, findings=findings)
+
+    def _check_with_witness(
+        self, solver: z3.Solver, values: list[tuple[z3.ExprRef, TypeNode]], reg: Z3TypeRegistry
+    ) -> z3.CheckSatResult:
+        """Decide satisfiability, retrying an `unknown` under *stronger* constraints.
+
+        Only SAT transfers back to the original query, so only SAT is taken from the retry.
+        """
+        result = solver.check()
+        if result != z3.unknown:
+            return result
+        hints = [h for value, t in values for h in self._singleton_arrays(value, t, reg)]
+        if hints:
+            witness = z3.Solver()
+            witness.set("timeout", self.timeout_ms)
+            witness.add(*solver.assertions(), *hints)
+            if witness.check() == z3.sat:
+                return z3.sat
+        return z3.sat if _small_witness(reg, values, solver.assertions(), self.timeout_ms) else z3.unknown
 
     def _audit_function(
         self,
@@ -143,13 +207,14 @@ class ContractAuditor:
             types[p.name] = p.type_ann
             param_bounds.extend(reg.type_bounds(zv, p.type_ann))
 
-        req_exprs = []
-        domains = []
+        # Clauses are read left to right: each one may rely on the earlier ones for its own domain.
+        req_exprs: list[z3.BoolRef] = []
+        domains: list[tuple[Expr, list[z3.BoolRef], z3.BoolRef]] = []
         for req in fn.requires:
-            checks = []
+            checks: list[z3.BoolRef] = []
             value = eval_spec_expr(req, env, env, types, reg, spec_fns, checks)
             if checks:
-                domains.append(z3.Implies(z3.And(*req_exprs), z3.And(*checks)))
+                domains.append((req, list(req_exprs), z3.And(*checks)))
             req_exprs.append(value)
         req_conj = z3.And(*req_exprs) if req_exprs else z3.BoolVal(True)
 
@@ -224,7 +289,10 @@ class ContractAuditor:
                 base_constraints=param_bounds + [z3.Not(req_conj)],
                 count=2,
             )
-            if not invalid_samples:
+            violated = z3.Solver()
+            violated.set("timeout", self.timeout_ms)
+            violated.add(*param_bounds, z3.Not(req_conj))
+            if not invalid_samples and violated.check() == z3.unsat:
                 findings.append(
                     AuditFinding(
                         severity="INFO",
@@ -280,33 +348,41 @@ class ContractAuditor:
             feas_types["result"] = fn.return_type
             for bc in reg.type_bounds(ret_sym, fn.return_type):
                 feas_solver.add(bc)
-        checks = []
-        feas_ens = [eval_spec_expr(e, feas_post_env, env, feas_types, reg, spec_fns, checks) for e in fn.ensures]
-        if checks:
-            domains.append(z3.Implies(req_conj, z3.And(*checks)))
-        if domains:
-            domain_solver = z3.Solver()
-            domain_solver.set(timeout=self.timeout_ms)
-            domain_solver.add(*param_bounds, z3.Not(z3.And(*domains)))
-            if domain_solver.check() != z3.unsat:
-                findings.append(AuditFinding(severity="ERROR", rule="SPEC_DOMAIN",
-                                             message="Cannot prove contract is defined", function=fn.name))
+        feas_ens: list[z3.BoolRef] = []
+        for ens in fn.ensures:
+            checks = []
+            value = eval_spec_expr(ens, feas_post_env, env, feas_types, reg, spec_fns, checks)
+            if checks:
+                domains.append((ens, [req_conj, *feas_ens], z3.And(*checks)))
+            feas_ens.append(value)
+        post_bounds = [
+            bound for name, value in feas_post_env.items() if value is not env.get(name)
+            for bound in reg.type_bounds(value, feas_types[name])
+        ]
+        tracked = {name: (value, feas_types[name]) for name, value in {**env, "result": feas_post_env.get("result")}.items()
+                   if value is not None}
+        for clause, assumptions, condition in domains:
+            fail = self._prover.prove(
+                "spec_domain", "Contract clause may be undefined (index out of bounds, zero divisor, cast out of range, "
+                "or unmet spec fn precondition)", clause.span, condition,
+                [*param_bounds, *post_bounds, *assumptions], tracked)
+            if fail is not None:
+                findings.append(
+                    AuditFinding(
+                        severity="ERROR",
+                        rule="SPEC_DOMAIN",
+                        message=f"{fail.message}; counterexample: {fail.counterexample}",
+                        function=fn.name,
+                        line=fail.line,
+                        col=fail.col,
+                    )
+                )
         feas_solver.add(z3.And(*feas_ens))
-        feasibility = feas_solver.check()
-        if feasibility == z3.unknown:
-            # Search for a concrete witness under *stronger* constraints.
-            # Only SAT transfers to the original feasibility query.
-            hints = []
-            for name, t in feas_types.items():
-                hints.extend(self._singleton_arrays(feas_post_env[name], t, reg))
-                if name in env:
-                    hints.extend(self._singleton_arrays(env[name], t, reg))
-            if hints:
-                witness = z3.Solver()
-                witness.set("timeout", self.timeout_ms)
-                witness.add(*feas_solver.assertions(), *hints)
-                if witness.check() == z3.sat:
-                    feasibility = z3.sat
+        feasibility = self._check_with_witness(
+            feas_solver,
+            [(v, feas_types[n]) for n, v in feas_post_env.items()] + [(v, types[n]) for n, v in env.items()],
+            reg,
+        )
         if feasibility == z3.unknown:
             findings.append(AuditFinding(severity="ERROR", rule="POSTCONDITION_SOLVER_UNKNOWN",
                                          message=feas_solver.reason_unknown(), function=fn.name))
@@ -345,7 +421,8 @@ class ContractAuditor:
             s.add(req_conj)
             s.add(z3.Not(ens_conj))
             res = s.check()
-            if res == z3.unknown:
+            if res == z3.unknown and not _small_witness(
+                    reg, [(env[p.name], p.type_ann) for p in fn.params], s.assertions(), self.timeout_ms):
                 findings.append(AuditFinding(severity="ERROR", rule="CANDIDATE_SOLVER_UNKNOWN",
                                              message=s.reason_unknown(), function=fn.name, candidate=label))
             if res == z3.unsat:
@@ -361,6 +438,16 @@ class ContractAuditor:
                         col=fn.span.col,
                     )
                 )
+
+        # 5. The catalog above only knows a few constants; search all of them.
+        if feasibility == z3.sat and not smuggled:
+            search = _ConstantSearch(self, fn, env, types, param_bounds, req_conj, reg, spec_fns)
+            for label, finding in search.run():
+                tested_labels.append(label)
+                if finding is not None:
+                    findings.append(finding)
+                    if finding.rule == "WEAK_CONTRACT":
+                        smuggled.append(finding.candidate or label)
 
         has_blocker = any(f.severity == "ERROR" or f.rule == "WEAK_CONTRACT" for f in findings)
 
@@ -522,12 +609,299 @@ class ContractAuditor:
                     model = s.model()
                     break
             if model is None:
-                break
+                witness = _small_witness(reg, [(env[p.name], p.type_ann) for p in fn.params],
+                                         [*base_constraints, *blocking], self.timeout_ms)
+                if witness is None:
+                    break
+                shape, found = witness
+                pinned = z3.Solver()
+                pinned.add(*[value == found.eval(filled, model_completion=True) for value, filled in shape])
+                pinned.check()
+                model = pinned.model()
             sample = {p.name: reg.extract_model_value(model, env[p.name], p.type_ann) for p in fn.params}
             samples.append(sample)
             blocking.append(self._blocking_clause(model, fn, env, reg))
 
         return samples
+
+
+def _blank(reg: Z3TypeRegistry, t: TypeNode, size: int) -> z3.ExprRef:
+    """A value of type `t` in which every array, at every depth, has `size` elements."""
+    if isinstance(t, ArrayType):
+        return reg.array_sort_info(t).ctor(z3.K(z3.IntSort(), _blank(reg, t.elem, size)), z3.IntVal(size))
+    if isinstance(t, StructType):
+        info = reg.struct_sort_info(t.name)
+        if info.decl.fields:
+            return info.ctor(*[_blank(reg, f.type_ann, size) for f in info.decl.fields])
+    return reg.default_value(t)
+
+
+def _symbolic(
+    reg: Z3TypeRegistry, constant: z3.ExprRef, t: TypeNode, leaves: list[tuple[z3.ExprRef, TypeNode]]
+) -> z3.ExprRef:
+    """Keep the array lengths of `constant` and replace every scalar in it by a fresh variable, listed in `leaves`."""
+    if isinstance(t, ArrayType):
+        info = reg.array_sort_info(t)
+        length = z3.simplify(info.len_acc(constant))
+        if not z3.is_int_value(length) or length.as_long() > MAX_CONCRETE_ARRAY:
+            return constant
+        data = z3.K(z3.IntSort(), reg.default_value(t.elem))
+        for i in range(length.as_long()):
+            data = z3.Store(data, i, _symbolic(reg, z3.Select(info.data_acc(constant), i), t.elem, leaves))
+        return info.ctor(data, length)
+    if isinstance(t, StructType):
+        info = reg.struct_sort_info(t.name)
+        if not info.decl.fields:
+            return constant
+        return info.ctor(*[_symbolic(reg, info.accessors[f.name](constant), f.type_ann, leaves) for f in info.decl.fields])
+    leaves.append((reg.fresh_const(reg.fresh_name("shape"), t), t))
+    return leaves[-1][0]
+
+
+def _small_witness(
+    reg: Z3TypeRegistry, values: list[tuple[z3.ExprRef, TypeNode]], constraints: Iterable[z3.BoolRef], timeout_ms: int
+) -> Optional[tuple[list[tuple[z3.ExprRef, z3.ExprRef]], z3.ModelRef]]:
+    """Look for a model in which every array is short, leaving all elements symbolic.
+
+    Without unbounded arrays Z3 no longer gives up on element ranges such as those of Array<i64>. Finding
+    nothing proves nothing: only SAT transfers to the original query.
+    """
+    if any(_has_array(reg, t) for _, t in values):
+        constraints = list(constraints)
+        for size in SHAPE_SIZES:
+            shape = [(value, _symbolic(reg, _blank(reg, t, size), t, [])) for value, t in values]
+            solver = z3.Solver()
+            solver.set("timeout", max(1, timeout_ms // 10))
+            solver.add(*[z3.simplify(z3.substitute(c, *shape)) for c in constraints])
+            if solver.check() == z3.sat:
+                return shape, solver.model()
+    return None
+
+
+def _has_array(reg: Z3TypeRegistry, t: TypeNode) -> bool:
+    if isinstance(t, StructType):
+        return any(_has_array(reg, f.type_ann) for f in reg.struct_sort_info(t.name).decl.fields)
+    return isinstance(t, ArrayType)
+
+
+class _ConstantSearch:
+    """Decide `exists c. forall valid inputs. ensures(outputs = c)` by counterexample-guided search.
+
+    Each round asks for a constant that satisfies ensures on every input seen so far, then for a valid
+    input that refutes it. The constraints collected on c are necessary conditions, so UNSAT proves that
+    no constant works. A constant with no refuting input is a complete implementation that ignores its
+    arguments.
+    """
+
+    def __init__(self, auditor: ContractAuditor, fn: FnDecl, env: dict[str, z3.ExprRef], types: dict[str, TypeNode],
+                 param_bounds: list[z3.BoolRef], requires: z3.BoolRef, reg: Z3TypeRegistry, spec_fns: dict[str, SpecFnDecl]) -> None:
+        self.auditor, self.fn, self.env, self.types = auditor, fn, env, types
+        self.requires, self.valid, self.reg, self.spec_fns = requires, [*param_bounds, requires], reg, spec_fns
+        self.has_result = not (isinstance(fn.return_type, PrimitiveType) and fn.return_type.name == "void")
+        self.mutable = [p for p in fn.params if p.mutable]
+
+    def run(self) -> list[tuple[str, Optional[AuditFinding]]]:
+        outcomes: list[tuple[str, Optional[AuditFinding]]] = []
+        is_bool = isinstance(self.fn.return_type, PrimitiveType) and self.fn.return_type.name == "bool"
+        if self.has_result and not is_bool:  # the catalog already tries both booleans
+            outcomes.append(self._search("return any constant", []))
+        if self.mutable and not any(f and f.rule == "WEAK_CONTRACT" for _, f in outcomes):
+            outcomes.append(self._search("set every output to a constant", self.mutable))
+        return outcomes
+
+    def _solver(self, *constraints: z3.BoolRef) -> z3.Solver:
+        solver = z3.Solver()
+        solver.set("timeout", self.auditor.timeout_ms)
+        solver.add(*constraints)
+        return solver
+
+    def _search(self, label: str, written: list[Param]) -> tuple[str, Optional[AuditFinding]]:
+        outputs: dict[str, tuple[z3.ExprRef, TypeNode]] = {
+            p.name: (self.reg.fresh_const(self.reg.fresh_name("const_out"), p.type_ann), p.type_ann) for p in written
+        }
+        if self.has_result:
+            outputs["result"] = (self.reg.fresh_const(self.reg.fresh_name("const_out"), self.fn.return_type), self.fn.return_type)
+        post = {**self.env, **{name: value for name, (value, _) in outputs.items()}}
+        types = {**self.types, **{name: t for name, (_, t) in outputs.items()}}
+        ensures = z3.And(*[eval_spec_expr(e, post, self.env, types, self.reg, self.spec_fns) for e in self.fn.ensures])
+        bounds = [b for value, t in outputs.values() for b in self.reg.type_bounds(value, t)]
+
+        constants = self._find_constants(outputs, ensures, bounds)
+        if isinstance(constants, str):
+            return label, AuditFinding(
+                severity="ERROR", rule="CONSTANT_SOLVER_UNKNOWN", function=self.fn.name, candidate=label,
+                message=f"Could not decide whether a constant implementation of '{self.fn.name}' exists: {constants}",
+                line=self.fn.span.line, col=self.fn.span.col)
+        if constants is None:
+            return label, None
+
+        shown = self._describe(outputs, constants)
+        if (written or not self.fn.params) and self._is_only_output(outputs, constants, ensures, bounds):
+            # e.g. `fn reset(mut x: int) ensures { x == 0; }`: the constant is the full specification.
+            return label, AuditFinding(
+                severity="INFO", rule="CONSTANT_CONTRACT", function=self.fn.name, candidate=shown,
+                message=f"'{self.fn.name}' is fully specified as a constant ({shown})")
+        return label, AuditFinding(
+            severity="WARNING", rule="WEAK_CONTRACT", function=self.fn.name, candidate=shown,
+            message=f"Weak contract on '{self.fn.name}': a constant implementation ({shown}) that ignores every input "
+                    "satisfies all ensures clauses for every valid input",
+            line=self.fn.span.line, col=self.fn.span.col)
+
+    def _find_constants(
+        self, outputs: dict[str, tuple[z3.ExprRef, TypeNode]], ensures: z3.BoolRef, bounds: list[z3.BoolRef]
+    ) -> dict[str, z3.ExprRef] | str | None:
+        """Return the constants, None when provably none exist, or a reason when undecided."""
+        deadline = time.monotonic() + 4 * self.auditor.timeout_ms / 1000
+        # Quantified element bounds make Z3 answer `unknown`. Leaving them out only weakens the query, so
+        # UNSAT still transfers; they are checked on the concrete candidate before it is accepted.
+        synth = self._solver(*[
+            b for value, t in outputs.values() for b in self.reg.type_bounds(value, t, include_array_quantifier=False)])
+        seen: list[list[tuple[z3.ExprRef, z3.ExprRef]]] = []
+        reason = f"no answer within {MAX_CONSTANT_ROUNDS} rounds"
+        for _ in range(MAX_CONSTANT_ROUNDS):
+            if time.monotonic() > deadline:
+                reason = "time budget exhausted"
+                break
+            res = synth.check()
+            if res == z3.unsat:
+                return None
+            if res == z3.sat:
+                model = synth.model()
+                constants = {name: self._concrete(model, value, t) for name, (value, t) in outputs.items()}
+                chosen = [(value, constants[name]) for name, (value, _) in outputs.items()]
+                refuter = self._refuting_input(z3.substitute(ensures, *chosen))
+                if refuter == z3.unsat:
+                    if self._solver(z3.Not(z3.substitute(z3.And(*bounds), *chosen))).check() == z3.unsat:
+                        return constants
+                    reason = "candidate constant outside its type"
+                    break
+            else:
+                # No candidate, but any further valid input still adds a necessary condition.
+                reason = synth.reason_unknown()
+                refuter = self._refuting_input(z3.Or(*[self._same_input(known) for known in seen]))
+            if not isinstance(refuter, list):
+                if res == z3.sat:
+                    reason = "refutation query undecided"
+                break
+            seen.append(refuter)
+            synth.add(z3.substitute(ensures, *refuter))
+
+        # Search did not converge, for example `result > x` over unbounded int: ask the quantified question.
+        inputs = [self.env[p.name] for p in self.fn.params]
+        body = z3.Implies(z3.And(*self.valid), ensures)
+        # Z3 rarely answers it for unbounded arrays, so first ask it for the array lengths seen above, with every
+        # element left symbolic. That covers fewer inputs, so again only UNSAT transfers.
+        shapes: dict[str, z3.BoolRef] = {}
+        for known in seen:
+            leaves: list[tuple[z3.ExprRef, TypeNode]] = []
+            shape = [(value, _symbolic(self.reg, constant, p.type_ann, leaves)) for (value, constant), p in zip(known, self.fn.params)]
+            in_range = [b for leaf, t in leaves for b in self.reg.type_bounds(leaf, t)]
+            claim = z3.simplify(z3.substitute(z3.Implies(z3.And(*in_range, self.requires), ensures), *shape))
+            shapes.setdefault(self._shape_key(known), z3.ForAll([leaf for leaf, _ in leaves], claim) if leaves else claim)
+        for direct in (self._solver(*synth.assertions(), *shapes.values()),
+                       self._solver(*bounds, z3.ForAll(inputs, body) if inputs else body)):
+            res = direct.check()
+            if res == z3.unsat:
+                return None
+            if res != z3.sat:
+                continue
+            model = direct.model()
+            constants = {name: self._concrete(model, value, t) for name, (value, t) in outputs.items()}
+            claim = z3.substitute(ensures, *[(value, constants[name]) for name, (value, _) in outputs.items()])
+            in_type = z3.substitute(z3.And(*bounds), *[(value, constants[name]) for name, (value, _) in outputs.items()])
+            if self._refuting_input(claim) == z3.unsat and self._solver(z3.Not(in_type)).check() == z3.unsat:
+                return constants
+        return reason
+
+    def _refuting_input(self, claim: z3.BoolRef) -> list[tuple[z3.ExprRef, z3.ExprRef]] | z3.CheckSatResult | None:
+        """A concrete valid input that violates `claim`, z3.unsat when none exists, or None when undecided."""
+        small = [h for p in self.fn.params for h in self._small_arrays(self.env[p.name], p.type_ann)]
+        params = [(self.env[p.name], p.type_ann) for p in self.fn.params]
+        if witness := _small_witness(self.reg, params, [*self.valid, z3.Not(claim)], self.auditor.timeout_ms):
+            shape, model = witness
+            return [(value, self._concrete(model, filled, p.type_ann)) for (value, filled), p in zip(shape, self.fn.params)]
+        for hints in ([small, []] if small else [[]]):
+            solver = self._solver(*self.valid, z3.Not(claim), *hints)
+            res = solver.check()
+            if res == z3.sat:
+                model = solver.model()
+                return [(self.env[p.name], self._concrete(model, self.env[p.name], p.type_ann)) for p in self.fn.params]
+            if res == z3.unsat and not hints:
+                return z3.unsat
+        return None
+
+    def _same_input(self, known: list[tuple[z3.ExprRef, z3.ExprRef]]) -> z3.BoolRef:
+        diffs = [d for (value, constant), p in zip(known, self.fn.params) for d in self._differences(value, constant, p.type_ann)]
+        return z3.Not(z3.Or(*diffs))
+
+    def _small_arrays(self, value: z3.ExprRef, t: TypeNode) -> list[z3.BoolRef]:
+        if isinstance(t, ArrayType):
+            return [self.reg.array_sort_info(t).len_acc(value) <= 4]
+        if isinstance(t, StructType):
+            info = self.reg.struct_sort_info(t.name)
+            return [h for f in info.decl.fields for h in self._small_arrays(info.accessors[f.name](value), f.type_ann)]
+        return []
+
+    def _shape_key(self, known: list[tuple[z3.ExprRef, z3.ExprRef]]) -> str:
+        def lengths(constant: z3.ExprRef, t: TypeNode) -> str:
+            if isinstance(t, ArrayType):
+                info = self.reg.array_sort_info(t)
+                n = z3.simplify(info.len_acc(constant))
+                if not z3.is_int_value(n) or n.as_long() > MAX_CONCRETE_ARRAY:
+                    return "?"
+                return f"[{','.join(lengths(z3.Select(info.data_acc(constant), i), t.elem) for i in range(n.as_long()))}]"
+            if isinstance(t, StructType):
+                info = self.reg.struct_sort_info(t.name)
+                return f"({','.join(lengths(info.accessors[f.name](constant), f.type_ann) for f in info.decl.fields)})"
+            return "."
+        return ";".join(lengths(constant, p.type_ann) for (_, constant), p in zip(known, self.fn.params))
+
+    def _concrete(self, model: z3.ModelRef, value: z3.ExprRef, t: TypeNode) -> z3.ExprRef:
+        """Rebuild a model value from literals, dropping whatever Z3 stored outside array bounds."""
+        if isinstance(t, ArrayType):
+            info = self.reg.array_sort_info(t)
+            length = model.eval(info.len_acc(value), model_completion=True)
+            if z3.is_int_value(length) and 0 <= length.as_long() <= MAX_CONCRETE_ARRAY:
+                data = z3.K(z3.IntSort(), self.reg.default_value(t.elem))
+                for i in range(length.as_long()):
+                    data = z3.Store(data, i, self._concrete(model, z3.Select(info.data_acc(value), i), t.elem))
+                return info.ctor(data, length)
+        if isinstance(t, StructType):
+            info = self.reg.struct_sort_info(t.name)
+            if info.decl.fields:
+                return info.ctor(*[self._concrete(model, info.accessors[f.name](value), f.type_ann) for f in info.decl.fields])
+        return model.eval(value, model_completion=True)
+
+    def _is_only_output(self, outputs: dict[str, tuple[z3.ExprRef, TypeNode]], constants: dict[str, z3.ExprRef],
+                        ensures: z3.BoolRef, bounds: list[z3.BoolRef]) -> bool:
+        other = z3.Or(*[d for name, (value, t) in outputs.items() for d in self._differences(value, constants[name], t)])
+        return self._solver(*self.valid, *bounds, ensures, other).check() == z3.unsat
+
+    def _differences(self, value: z3.ExprRef, constant: z3.ExprRef, t: TypeNode) -> list[z3.BoolRef]:
+        if isinstance(t, ArrayType):
+            info = self.reg.array_sort_info(t)
+            length = z3.simplify(info.len_acc(constant))
+            diffs = [info.len_acc(value) != length]
+            if z3.is_int_value(length) and length.as_long() <= MAX_CONCRETE_ARRAY:
+                for i in range(length.as_long()):
+                    diffs += self._differences(z3.Select(info.data_acc(value), i), z3.Select(info.data_acc(constant), i), t.elem)
+            return diffs
+        if isinstance(t, StructType):
+            info = self.reg.struct_sort_info(t.name)
+            return [d for f in info.decl.fields
+                    for d in self._differences(info.accessors[f.name](value), info.accessors[f.name](constant), f.type_ann)]
+        return [value != constant]
+
+    def _describe(self, outputs: dict[str, tuple[z3.ExprRef, TypeNode]], constants: dict[str, z3.ExprRef]) -> str:
+        solver = z3.Solver()
+        solver.check()
+        model = solver.model()
+
+        def text(name: str) -> str:
+            return json.dumps(self.reg.extract_model_value(model, constants[name], outputs[name][1]))
+
+        parts = [f"{name} = {text(name)}" for name in outputs if name != "result"]
+        return "; ".join(parts + ([f"return {text('result')}"] if "result" in outputs else []))
 
 
 def audit_program(program: Program, timeout_ms: int = 5000) -> AuditReport:
