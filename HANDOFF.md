@@ -190,3 +190,20 @@ Windows 防毒軟體可能把剛編譯的執行檔關進沙箱，使原生測試
 7. 黃金案例只能抓出案例涵蓋到的錯誤。
 8. `zeta run-agent` 沒有插件選項。代理完成後，再以 `zeta build` 加上插件把關。
 9. 第二輪列出的限制仍然有效。其中第 2 項可用 `boundary-guard` 處理，第 4 項的漏鎖欄位可用 `frame-check` 發現。
+
+## Audit Round 3 (GPT-6.3 Astra)
+
+從 `feat/v0.2-plugins` 的 `e15a413` 建立 `audit/astra-r3`。原有 540 項測試與五份範例合約皆未修改。
+
+### 修正與審查
+
+- `monitor_files` 比對完整的 `GoldenCases.lock_entry()`，案例數或 SHA-256 不符都回報 `CASES_LOCK_MISMATCH`。寫入擴充鎖檔前先執行讀取端的結構驗證。未提供案例檔時仍接受一般 v0.1 鎖檔，此時無法獨立核對案例數。
+- 外部插件執行前區分不存在的輸出和不可讀或非一般檔案，後者會阻擋執行。執行後若輸出被換成目錄，回報 `PLUGIN_WROTE_OUTPUT`。空目錄可移除並還原原始位元組，非空目錄保留內容並報告還原失敗。檔案快照無法防止並行寫入。
+- Python 與 Rust 守衛共用每次呼叫的量詞預算，布林量詞現在也會扣除兩步。Rust 可直接表示 `i128::MIN`。再次取負會溢位，Rust 拒絕呼叫，Python 使用任意精度整數。轉型仍依賴驗證器證明定義域。
+- 檢查巢狀結構、空結構與空結構陣列。固定狀態下三個合約插件均通過，強制 Z3 回覆 `unknown` 時三者均回報錯誤。未發現需要修改 `contract_checks.py` 的差異。
+- 以 CRLF 輸入重新計算四個檔案的 SHA-256，核對 JSON 與 Markdown，涵蓋檔名中的連續反引號。拒絕插件證據中溢位成無窮大的數字，JSON 收據會跳脫孤立的 Unicode 代理碼。
+
+### 驗證紀錄
+
+- Windows、Python 3.12.10、Z3 5.5.0、rustc 1.98.1。設定 `PYTHONPATH` 指向本工作區的 `src`。預設 pytest 暫存路徑遭拒，改用 `python -m pytest -v --basetemp=.venv/r3full`，結果為 `553 passed in 114.90s`。新增的 13 項測試都在 `tests/test_astra_audit_r3.py`，包含實際執行 Python 和 rustc 編譯的程式。
+- 另以臨時差分程式比對兩個後端與 Z3，各 213 筆結果一致。涵蓋長度 0 至 4、元素為 -1、0、1 的所有陣列，以及 -10 到 10 和 i64 兩端的純量，檢查鏈式量詞界限、巢狀 spec fn、固定寬度量詞、轉型、負數除法與餘數。抽樣結果不能證明所有輸入等價，超過步數或 Rust 算術範圍時守衛仍會保守拒絕。

@@ -503,6 +503,8 @@ def lock_spec_file(
         raise ValueError("Refusing to overwrite the spec with its own lockfile")
     if before_write is not None:
         lock_data = {**before_write(program, text), **lock_data}
+        if error := _validate_lock_structure(lock_data):
+            raise ValueError(error)
     target.write_text(json.dumps(lock_data, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
     return target, lock_data
 
@@ -581,9 +583,9 @@ def monitor_files(
     golden = lock_data.get("golden_cases")
     if cases is not None and golden is None:
         violations.append(AnticheatViolation(rule="CASES_NOT_LOCKED", message="The lockfile records no golden cases; run zeta lock --cases first"))
-    elif cases is not None and cases.sha256 != golden["sha256"]:
+    elif cases is not None and cases.lock_entry() != golden:
         violations.append(AnticheatViolation(
-            rule="CASES_LOCK_MISMATCH", message="Golden cases do not match the lockfile (case file or lockfile was modified)",
+            rule="CASES_LOCK_MISMATCH", message=f"Golden cases do not match the lockfile (expected {golden['count']} cases, got {len(cases.cases)})",
             expected_sha256=golden["sha256"], actual_sha256=cases.sha256))
 
     # 2. Parse spec

@@ -20,6 +20,7 @@ import importlib
 import json
 import os
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -289,6 +290,31 @@ def _read_or_none(path: Path) -> Optional[bytes]:
         return None
 
 
+def _output_snapshot(path: Path) -> bytes | None:
+    """Only absence counts as None. Never read a directory, link or special file."""
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(mode):
+        raise OSError(f"Not a regular output file: {path}")
+    return path.read_bytes()
+
+
+def _restore_output(path: Path, data: bytes | None) -> str:
+    try:
+        if path.is_dir() and not path.is_symlink():
+            path.rmdir()  # Never recursively delete contents supplied by another process.
+        else:
+            path.unlink(missing_ok=True)
+        if data is not None:
+            with path.open("xb") as stream:
+                stream.write(data)
+    except OSError as exc:
+        return f"could not restore output: {exc}"
+    return "the change was undone"
+
+
 class PluginSession:
     """Runs the enabled plugins of one zeta command and watches the files its verdict is about.
 
@@ -381,18 +407,24 @@ class PluginSession:
             **({"artifact": artifact} if artifact is not None else {}),
         }, ensure_ascii=True).encode("ascii")
         for name, command in zip(self._external_names(), self.config.external):
-            before = {path: _read_or_none(path) for path in self._outputs}
+            try:
+                before = {path: _output_snapshot(path) for path in self._outputs}
+            except OSError as exc:
+                self.results.append(PluginResult(name, False, [
+                    Finding("ERROR", "PLUGIN_OUTPUT_UNREADABLE", f"Cannot snapshot output: {exc}")]))
+                continue
             start = time.monotonic()
             passed, findings = run_external(command, payload, self.config.timeout_ms)
             for path, data in before.items():
-                if _read_or_none(path) != data:
-                    # Only a passing command may write here, so put back what was there before.
-                    passed = False
-                    findings.append(Finding("ERROR", "PLUGIN_WROTE_OUTPUT", f"External plugin changed the output file {path.name}; the change was undone"))
-                    if data is None:
-                        path.unlink(missing_ok=True)
-                    else:
-                        path.write_bytes(data)
+                try:
+                    if _output_snapshot(path) == data:
+                        continue
+                except OSError:
+                    pass  # An unreadable replacement also vetoes the build.
+                passed = False
+                restoration = _restore_output(path, data)
+                findings.append(Finding("ERROR", "PLUGIN_WROTE_OUTPUT",
+                                        f"External plugin changed the output file {path.name}; {restoration}"))
             self.results.append(PluginResult(name, passed, findings, {"command": command}, int((time.monotonic() - start) * 1000)))
             self.check_inputs(f"while {name} was running")
 

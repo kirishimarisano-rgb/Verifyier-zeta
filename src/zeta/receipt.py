@@ -117,7 +117,9 @@ def receipt(ctx: PluginContext) -> PluginOutput:
 
 
 def to_json(document: dict[str, Any]) -> str:
-    return json.dumps(document, indent=2, ensure_ascii=False) + "\n"
+    # External findings may contain escaped lone surrogates. Keep the receipt writable as UTF-8.
+    text = json.dumps(document, indent=2, ensure_ascii=False, allow_nan=False)
+    return text.encode("utf-8", "backslashreplace").decode("utf-8") + "\n"
 
 
 def _code(text: object) -> str:

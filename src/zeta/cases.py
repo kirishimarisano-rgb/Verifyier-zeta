@@ -15,6 +15,7 @@ Whether a case agrees with the contract is decided in contract_checks.py.
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -51,6 +52,7 @@ class GoldenCases:
     sha256: str
 
     def lock_entry(self) -> dict[str, Any]:
+        """The complete metadata compared by monitor_files and persisted by lock --cases."""
         return {"count": len(self.cases), "sha256": self.sha256}
 
 
@@ -70,9 +72,14 @@ def strict_json(text: str, *, allow_floats: bool = False) -> Any:
             raise ValueError(f"{kind} {literal[:40]} is not allowed")
         return reject
 
-    hooks = {} if allow_floats else {"parse_float": refuse("non-integer number")}
+    def finite_float(literal: str) -> float:
+        value = float(literal)
+        if not math.isfinite(value):
+            raise ValueError("number outside the finite float range")
+        return value
     try:
-        return json.loads(text, object_pairs_hook=unique, parse_constant=refuse("constant"), **hooks)
+        return json.loads(text, object_pairs_hook=unique, parse_constant=refuse("constant"),
+                          parse_float=finite_float if allow_floats else refuse("non-integer number"))
     except RecursionError as exc:
         raise ValueError("nested too deeply") from exc
 

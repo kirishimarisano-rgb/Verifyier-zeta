@@ -352,7 +352,7 @@ class _PythonGuard:
             outside, loops, body = plan_loops(e)
             clauses = []
             for loop in loops:
-                source = "(False, True)" if loop.is_bool else (
+                source = "_zeta_builtins.map(_zeta_builtins.bool, _zeta_guard_range(_zeta_steps, (0,), (2,)))" if loop.is_bool else (
                     f"_zeta_guard_range(_zeta_steps, ({', '.join(map(self.expr, loop.lowers))},), ({', '.join(map(self.expr, loop.uppers))},))")
                 clauses.append(f"for {self.var(loop.name)} in {source}" + "".join(f" if {self.expr(c)}" for c in loop.filters))
             each = f"_zeta_builtins.{'all' if e.kind == 'forall' else 'any'}({self.expr(body)} {' '.join(clauses)})"
@@ -500,6 +500,9 @@ class _RustGuard:
         if isinstance(e, CastExpr):
             return self.expr(e.expr)  # contracts are proved to cast only values that fit
         if isinstance(e, UnaryOp):
+            # The positive magnitude of i128::MIN cannot be emitted as an i128 literal.
+            if e.op == "-" and isinstance(e.operand, IntLit) and e.operand.value == _I128_MAX + 1:
+                return f"{_I128}::MIN"
             return f"(!{self.expr(e.operand)})" if e.op == "!" else f"({self.expr(e.operand)}).checked_neg()?"
         if isinstance(e, BinOp):
             if e.op in ("==", "!=") and self._is_aggregate(getattr(e.left, "inferred_type", None)):
@@ -528,7 +531,7 @@ class _RustGuard:
         failing, after = ("!", "false") if q.kind == "forall" else ("", "true")
         code = f"if {failing}{self.expr(body)} {{ {flag} = {after}; break {label}; }}"
         for i, loop in reversed(list(enumerate(loops))):
-            source = "[false, true]" if loop.is_bool else (
+            source = "self::_zeta_guard_range(_zeta_steps, &[0], &[2])?.map(|v| v != 0)" if loop.is_bool else (
                 f"self::_zeta_guard_range(_zeta_steps, &[{', '.join(map(self.expr, loop.lowers))}], &[{', '.join(map(self.expr, loop.uppers))}])?")
             skip = f"if !({' && '.join(map(self.expr, loop.filters))}) {{ continue; }} " if loop.filters else ""
             code = f"{label + ': ' if i == 0 else ''}for {self.var(loop.name)} in {source} {{ {skip}{code} }}"
