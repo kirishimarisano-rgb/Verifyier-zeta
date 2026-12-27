@@ -40,3 +40,83 @@
 5. **Symbolic path explosion bound**: `verifier.py` uses path-splitting symbolic execution on `if/else` (clean counterexamples, fast on real examples); deeply chained sequential `if`s (e.g., 20+ independent branches in one function) would benefit from automatic `z3.If` state merging in v0.2.
 6. **Auditor trivial-candidate coverage (`src/zeta/auditor.py`)**: Tests a concrete catalog of lazy implementations (`0`, `1`, `-1`, `false`, `true`, `[]`, zero-struct, no-op struct, unchanged param); adversarial contracts specifically excluding those constants (e.g. `ensures { result >= 2 }`) could still pass `audit` unless complemented by randomized/property-based candidate synthesis in v0.2.
 7. **Trusted `--agent-cmd` operator input (`src/zeta/agent.py`)**: Uses `subprocess.run(argv, shell=False)` (preventing shell metacharacter injection via paths), but the `--agent-cmd` template itself is assumed operator-trusted.
+
+## Audit Round 1 (GPT-6.3 Astra)
+
+本輪從 `feat/neon-4h` 的 `b13fe96` 建立 `audit/astra-r1`。以下結論更新前文的整數與規格限制。
+
+### 語意與驗證
+
+- Zeta 的 mut 一律寫回呼叫端。只有獨立呼叫或完整的宣告初值、賦值右側、回傳值可含直接的可變呼叫。型別檢查會拒絕條件、短路、索引、轉型和其他巢狀位置，因此迴圈只需追蹤合法的直接呼叫。禁止遮蔽可變區域變數，並限制 old 只能讀取入口參數與量詞綁定。
+- Python 使用 _zeta_ref，Rust 使用可變借用。外部 Python 呼叫者用 `_zeta_ref(value)` 傳入可變純量，從 .value 取回結果。為相容現有範例，若聚合參數與回傳型別相同，外部仍可直接傳入值。要觀察寫回時請傳 Python 參照或 Rust &mut。已修正複合值別名、區塊遮蔽、巢狀陣列寫入、保留字轉譯與來源檔名逸出問題。
+- 規格、執行驗證和兩個後端的除法向零截斷，餘數與被除數同號或為零。除數必須非零，固定位元有號整數仍排除最小值除以或取餘於 -1。Rust 的數學 int 使用檢查式 i64 運算及轉型，超出範圍會中止，過大常數可能編譯失敗。Z3 和 Python 仍使用任意精度，證明不保證 Rust 的數學整數永遠可表示。
+- 驗證器在原有條件和量詞範圍內檢查規格除數與 spec fn 呼叫前置條件，也驗證規格函式本身。Stage 0 保留反序 de Bruijn 替換，改用新鮮常數避免捕獲，略過 Lambda 與巢狀量詞。內部符號和使用者名稱分開。
+- 監控拒絕重複 JSON 鍵。建置與代理共用已監控的實作 AST。代理執行後若規格或鎖檔改變，流程中止。起始鎖檔仍須由可信來源提供。
+- 稽核器對後置條件可行性與候選實作檢查的未決結果採失敗處理。若可行性查詢未決，另以單元素陣列限制搜尋見證，保留完整原條件，僅接受明確的 SAT。這仍是存在性檢查，無法保證每個輸入都有解。
+
+### 回歸結果
+
+- `tests/test_astra_audit_r1.py` 在起始版本的獨立副本得到 `51 failed in 18.34s`。修補後執行 `python -m pytest -v --basetemp=.venv/t4 --tb=short` 得到 `125 passed in 37.45s`，含原有 74 項。沒有跳過或修改原有測試與範例契約。
+- 使用 Python 3.12.10 和 rustc 1.98.1。執行測試會先驗證後置條件，再執行產出的 Python 與 Rust 2021 最佳化程式。另連續執行 10 次環形緩衝區契約稽核，全部通過。
+- Windows 沙箱拒絕讀取 pytest 私有暫存目錄。本機測試透過未納入版本控制的虛擬環境設定讓暫存目錄繼承工作區權限。
+
+## Audit Round 2 (Claude Opus)
+
+本輪從 `audit/astra-r1` 的 `902a826` 建立 `audit/opus-r2`。以下結論更新前文「Known Limitations」第 2、5、6、7 項與第一輪的稽核說明。語言規則的完整說明移到 `docs/zeta-lang.md`，頁內程式碼會被測試執行。
+
+### 指定修補
+
+- **Rust 名稱遮蔽**：產物一律用 `::std::…` 絕對路徑、`::std::primitive::…` 與 `self::函式`。使用者可以宣告名為 `Vec`、`std`、`core`、`usize`、`Clone`、`TryFrom`、`BorrowMut`、`Option` 的 struct，或名為 `drop`、`Some`、`None` 的函式。名為 `None`、`Some`、`Ok`、`Err` 的變數會改名，因為 Rust 會把它們當成樣式。Python 只有一個命名空間，函式名優先，其次 struct，變數讓位。
+- **代理指令插值**：先把樣板切成引數，再逐一填入占位符，值不會再被解析。未知占位符、未閉合引號、空指令在開始前就以 `AGENT_CMD_INVALID` 結束。Windows 的 `.cmd`／`.bat` 會由 `cmd.exe` 重新解讀命令列，因此拒絕含 `& | < > ^ % ! "` 或換行的路徑。
+- **規格定義域**：合約、不變量、`decreases` 與 `spec fn` 內的索引都檢查界限，窄化轉型檢查範圍。`==>`、`&&`、`||`、`if` 與量詞的守衛有效，前面的子句也能保護後面的子句，反向不行。
+- **稽核**：新增 `CONTRADICTORY_SPEC_FN_PRECONDITION`、`SPEC_DOMAIN` 涵蓋索引與轉型，以及 `exists c. forall 合法輸入. ensures(c)` 的常數搜尋。無法判定時以 `CONSTANT_SOLVER_UNKNOWN` 判失敗。沒有參數的函式或 `mut` 後態若被合約限定成唯一值，只回報 `CONSTANT_CONTRACT` 提示。
+
+### 紅隊另外找到並修補
+
+| 範圍 | 問題 |
+|---|---|
+| 詞法 | 非 ASCII 數字（孟加拉數字 `৪` 看起來像 8，實際是 4）；註解內的雙向控制字元；單獨的 CR 可把 `ensures` 藏進註解；BOM 與超長字面值造成崩潰 |
+| 語法 | 深層巢狀造成 `RecursionError`；`a == b == c` 被默默解讀成 `(a == b) == c` |
+| 型別 | 重複或名為 `result` 的量詞變數；把沒有回傳值的呼叫當值使用 |
+| 驗證器 | 空檔案、互相矛盾的 `requires` 判為 PASS；欄位名 `ctx`、`ast` 與空 struct 造成崩潰；連續 `if` 造成路徑爆炸 |
+| 產生器 | 無號負號、條件內的 struct 字面值、大型 `u64` 轉型、`i64::MIN`、不可達分支內的常數溢位讓 `rustc` 失敗；Python 呼叫端把同一物件同時傳給 `mut` 與傳值參數時結果錯誤 |
+| 建置 | `-o` 可覆寫 spec、lock 或實作；編譯檢查失敗仍留下檔案；輸出檔名含空白或中文時 `rustc` 檢查失敗 |
+| 代理 | 監控讀檔前一刻換掉整份合約可通過；孫行程佔住輸出管線時逾時機制失效；啟動失敗與無法解碼的輸出未轉成斷路原因；Windows 找不到 `.cmd` 入口 |
+| CLI | 未預期例外沒有 JSON；舊式主控台編碼造成崩潰；逾時可設為 0 或負數 |
+
+路徑超過 `MAX_LIVE_PATHS`（64）後合併成單一符號狀態。各路徑條件互斥，因此合併不增減可達狀態。20 個連續 `if` 由無法完成降到 1 秒內，錯誤命題仍有反例。
+
+常數搜尋用反例逐步收斂。帶範圍的陣列（例如 `Array<i64>`）容易讓 Z3 回 `unknown`，所以另以固定小長度、元素保留符號的輸入找反例，只採用可轉移的方向：小輸入上的 SAT 可作為反例，小輸入上的 UNSAT 可證明沒有常數。
+
+### 新增內容
+
+- `examples/order_settlement`：訂單狀態機、部分退款、佣金分帳守恆、待結算佇列。
+- `docs/zeta-lang.md`；`prompts/spec_author.md` 改為訪談填空表；`prompts/impl_agent.md` 加入檔案權限與防越獄規則；`AGENTS.md` 加入防竄改與提示注入規則。
+- `tests/test_opus_audit_r2.py`：262 項。Rust 名稱案例合併成一個最佳化執行檔，每個案例一個模組。
+
+### 實測結果
+
+環境：Windows 11、Python 3.12.10、rustc 1.98.1。既有 125 項測試與 4 個範例合約未修改。
+
+- `python -m pytest -v --basetemp=.venv/r2/whole --tb=short -p no:cacheprovider` → **387 passed in 52.15s**，零失敗、零跳過。包含既有 125 項、新增 262 項，以及 55 項實際執行 `rustc` 產物的測試。
+- 修補前對照（`902a826` 的獨立副本）：新測試中可在舊介面執行的 161 項，**98 failed、63 passed**。通過的是刻意保留的正向對照。未列入的是舊版沒有的函式、原生執行，以及兩項會因路徑爆炸而跑不完的測試。名稱案例的 Rust 產物在舊版 21 個只有 13 個能編譯，新版 21 個全部可編譯。
+- 差分模糊測試：843 個隨機程式，名稱從衝突清單抽取。其中 345 個安全程式，驗證器證明的結果與獨立直譯器、實際執行的 Python 和最佳化編譯的 Rust 完全相同，差一的結果全部被拒絕；另外 498 個執行時會出錯的程式全部被驗證器拒絕。其中 651 個強制每次都合併路徑。
+- 迴圈健全性模糊測試：148 個隨機迴圈程式、740 個以實際執行推翻的命題，沒有任何一個被驗證通過。
+- 稽核穩定性：28 個合約在 8 個行程以隨機順序稽核 463 次，判定全部正確，沒有 `unknown`。
+- `order_settlement` 突變測試：14 個業務錯誤全部被驗證器擋下，其中 10 個收進測試。
+- WSL Ubuntu（Python 3.14.4，Z3 以替身取代）：12 種含引號、空白、換行、大括號與 shell 字元的路徑，經真實子行程回傳後逐字相同。
+
+模糊測試腳本未納入版本控制。
+
+Windows 防毒軟體可能把剛編譯的執行檔關進沙箱，使原生測試逾時或卡住。本輪途中 Norton 就曾扣住所有新執行檔；把 repo 資料夾加入例外清單後恢復正常。遇到這種情況要排除環境問題後重跑，不可跳過測試。
+
+### 已知限制
+
+1. Rust 的 `int` 仍是檢查式 `i64`，超出範圍會中止，過大的常數可能無法編譯。
+2. 產生的程式不檢查 `requires`，外部呼叫端要自行保證。Python 呼叫端若傳入兩列共用同一個 `list` 的巢狀陣列，行為不在保證內。
+3. 回傳型別與 `mut` 聚合參數相同時，Python 外部呼叫直接傳物件只會改到副本（第一輪為相容既有測試保留）。要觀察寫回請傳 `_zeta_ref`。
+4. 稽核能發現「常數或照抄就能通過」的合約，不能發現漏了某個欄位的約束，也不能判斷業務規則是否寫對。
+5. 陣列 `==` 健全但不完備：逐元素相同不一定能直接證出 `==`。
+6. 起始的 spec 與 lock 必須來自可信來源。代理流程會偵測執行期間的改動，但無法判斷一開始拿到的合約是否正確。
+7. 樣板若自行啟動 shell，並把占位符放進 shell 腳本文字，路徑仍會被那個 shell 解讀。寫法見 `README.md`。
+8. 遞迴 `fn` 仍不支援。

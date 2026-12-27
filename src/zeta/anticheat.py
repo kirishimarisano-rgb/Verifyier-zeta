@@ -49,7 +49,7 @@ from zeta.ast_nodes import (
     WhileStmt,
 )
 from zeta.lexer import LexError
-from zeta.parser import ParseError, parse_source
+from zeta.parser import ParseError, parse_source, read_source
 from zeta.typecheck import TypeCheckError, typecheck_program
 
 LOCK_SCHEMA_VERSION = "zeta-lock-v0.1"
@@ -91,6 +91,7 @@ class MonitorReport:
     impl_contract_sha256: Optional[str] = None
     violations: list[AnticheatViolation] = field(default_factory=list)
     checked_items: list[str] = field(default_factory=list)
+    implementation: Optional[Program] = field(default=None, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -471,16 +472,19 @@ def default_lock_path(spec_path: Path) -> Path:
 
 
 def lock_spec_file(spec_path: Path, out_path: Optional[Path] = None) -> tuple[Path, dict[str, Any]]:
-    source = spec_path.read_text(encoding="utf-8")
-    program = parse_source(source, source_path=str(spec_path))
+    program = parse_source(read_source(spec_path), source_path=str(spec_path))
     forbidden = check_forbidden(program)
     if forbidden:
         msgs = "; ".join(f"{v.line}:{v.col}: {v.message}" for v in forbidden)
         raise ValueError(f"Spec contains forbidden construct(s): {msgs}")
     typecheck_program(program)
+    if not any(isinstance(item, FnDecl) for item in program.items):
+        raise ValueError("Spec declares no fn, so there is no contract to lock")
     lock_data = build_lock_data(program, spec_path.name)
     target = out_path if out_path is not None else default_lock_path(spec_path)
-    target.write_text(json.dumps(lock_data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    if target.exists() and target.resolve() == spec_path.resolve():
+        raise ValueError("Refusing to overwrite the spec with its own lockfile")
+    target.write_text(json.dumps(lock_data, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
     return target, lock_data
 
 
@@ -517,6 +521,15 @@ def _validate_lock_structure(lock_data: Any) -> Optional[str]:
     return None
 
 
+def _unique_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Duplicate lockfile key {key!r}")
+        result[key] = value
+    return result
+
+
 def monitor_files(spec_path: Path, lock_path: Path, impl_path: Path) -> MonitorReport:
     violations: list[AnticheatViolation] = []
     checked_items: list[str] = []
@@ -526,7 +539,7 @@ def monitor_files(spec_path: Path, lock_path: Path, impl_path: Path) -> MonitorR
         violations.append(AnticheatViolation(rule="LOCK_MISSING", message=f"Lockfile not found: {lock_path}"))
         return MonitorReport(passed=False, violations=violations)
     try:
-        lock_data = json.loads(lock_path.read_text(encoding="utf-8"))
+        lock_data = json.loads(lock_path.read_text(encoding="utf-8"), object_pairs_hook=_unique_keys)
     except Exception as exc:
         violations.append(AnticheatViolation(rule="LOCK_INVALID", message=f"Failed to parse lockfile JSON: {exc}"))
         return MonitorReport(passed=False, violations=violations)
@@ -543,7 +556,7 @@ def monitor_files(spec_path: Path, lock_path: Path, impl_path: Path) -> MonitorR
         violations.append(AnticheatViolation(rule="SPEC_MISSING", message=f"Spec file not found: {spec_path}"))
         return MonitorReport(passed=False, lock_sha256=lock_sha, violations=violations)
     try:
-        spec_prog = parse_source(spec_path.read_text(encoding="utf-8"), source_path=str(spec_path))
+        spec_prog = parse_source(read_source(spec_path), source_path=str(spec_path))
     except (LexError, ParseError) as exc:
         violations.append(AnticheatViolation(rule="SPEC_PARSE_ERROR", message=str(exc), line=exc.line, col=exc.col))
         return MonitorReport(passed=False, lock_sha256=lock_sha, violations=violations)
@@ -553,6 +566,10 @@ def monitor_files(spec_path: Path, lock_path: Path, impl_path: Path) -> MonitorR
     spec_surface, spec_dups = extract_contract_surface(spec_prog)
     violations.extend(spec_dups)
     spec_sha = sha256_canonical(spec_surface)
+
+    if not spec_surface["fns"]:
+        # An empty contract matches every implementation.
+        violations.append(AnticheatViolation(rule="EMPTY_CONTRACT", message="Spec declares no fn, so it constrains nothing"))
 
     if spec_sha != lock_sha:
         violations.append(
@@ -569,7 +586,7 @@ def monitor_files(spec_path: Path, lock_path: Path, impl_path: Path) -> MonitorR
         violations.append(AnticheatViolation(rule="IMPL_MISSING", message=f"Implementation file not found: {impl_path}"))
         return MonitorReport(passed=False, spec_sha256=spec_sha, lock_sha256=lock_sha, violations=violations)
     try:
-        impl_prog = parse_source(impl_path.read_text(encoding="utf-8"), source_path=str(impl_path))
+        impl_prog = parse_source(read_source(impl_path), source_path=str(impl_path))
     except (LexError, ParseError) as exc:
         violations.append(AnticheatViolation(rule="IMPL_PARSE_ERROR", message=str(exc), line=exc.line, col=exc.col))
         return MonitorReport(passed=False, spec_sha256=spec_sha, lock_sha256=lock_sha, violations=violations)
@@ -686,4 +703,5 @@ def monitor_files(spec_path: Path, lock_path: Path, impl_path: Path) -> MonitorR
         impl_contract_sha256=impl_contract_sha,
         violations=violations,
         checked_items=checked_items,
+        implementation=impl_prog,
     )

@@ -84,6 +84,9 @@ class TypeChecker:
         self.fns: dict[str, FnDecl] = {}
         self._current_fn_return: Optional[TypeNode] = None
         self._current_fn_params: set[str] = set()
+        self._effect_root: Expr | None = None
+        self._void_root: Expr | None = None
+        self._bound_names: set[str] = set()
 
     def error(self, msg: str, span: Span) -> None:
         self.errors.append(TypeErrorInfo(msg, span.line, span.col))
@@ -327,6 +330,9 @@ class TypeChecker:
         return guaranteed_return
 
     def _check_stmt(self, stmt: Stmt, env: dict[str, VarBinding]) -> bool:
+        # Effects are sequenced only at statement boundaries.
+        self._effect_root = (stmt.value if isinstance(stmt, (LetStmt, AssignStmt, ReturnStmt))
+                             else stmt.expr if isinstance(stmt, ExprStmt) else None)
         if isinstance(stmt, ForbiddenStmt):
             self.error(f"Forbidden construct '{stmt.keyword}' is not allowed", stmt.span)
             return False
@@ -334,8 +340,8 @@ class TypeChecker:
         if isinstance(stmt, LetStmt):
             if stmt.name in RESERVED_BUILTINS:
                 self.error(f"Cannot declare variable with reserved name '{stmt.name}'", stmt.span)
-            if stmt.name in self._current_fn_params:
-                self.error(f"Cannot shadow function parameter '{stmt.name}' with a local let binding", stmt.span)
+            if stmt.name in self._current_fn_params or (stmt.name in env and env[stmt.name].mutable):
+                self.error(f"Cannot shadow parameter or local '{stmt.name}' with a local let binding", stmt.span)
             expected = stmt.type_ann
             if expected is not None:
                 self._validate_type(expected)
@@ -427,6 +433,7 @@ class TypeChecker:
             return True
 
         if isinstance(stmt, ExprStmt):
+            self._void_root = stmt.expr
             self._check_expr(stmt.expr, env, spec_ctx=False, allow_old=False)
             return False
 
@@ -490,7 +497,8 @@ class TypeChecker:
         if isinstance(expr, OldExpr):
             if not allow_old:
                 self.error("'old(...)' is only allowed in ensures, invariant, and assert clauses", expr.span)
-            t = self._check_expr(expr.expr, env, spec_ctx=True, allow_old=False, expected=expected)
+            entry = {k: v for k, v in env.items() if k in self._current_fn_params or k in self._bound_names}
+            t = self._check_expr(expr.expr, entry, spec_ctx=True, allow_old=False, expected=expected)
             expr.inferred_type = t
             return t
 
@@ -621,10 +629,19 @@ class TypeChecker:
             if not spec_ctx:
                 self.error(f"Quantifier '{expr.kind}' is only allowed in specification/contract expressions", expr.span)
             q_env = dict(env)
+            bound: set[str] = set()
             for bname, btype in expr.binders:
+                if bname in RESERVED_BUILTINS:
+                    self.error(f"Quantifier variable '{bname}' conflicts with reserved name", expr.span)
+                if bname in bound:
+                    self.error(f"Duplicate quantifier variable '{bname}'", expr.span)
+                bound.add(bname)
                 self._validate_type(btype)
                 q_env[bname] = VarBinding(btype, mutable=False)
+            previous = self._bound_names
+            self._bound_names = previous.union(name for name, _ in expr.binders)
             bt = self._check_expr(expr.body, q_env, spec_ctx=True, allow_old=allow_old, expected=PrimitiveType("bool", expr.body.span))
+            self._bound_names = previous
             if bt and not is_bool_type(bt):
                 self.error(f"Quantifier body must be bool, got {type_to_str(bt)}", expr.body.span)
             return PrimitiveType("bool", expr.span)
@@ -791,6 +808,8 @@ class TypeChecker:
 
         if expr.callee in self.fns:
             fn = self.fns[expr.callee]
+            if any(p.mutable for p in fn.params) and expr is not self._effect_root:
+                self.error("A mut call must be a standalone statement or the entire let, assignment or return value", expr.span)
             if spec_ctx:
                 self.error(
                     f"Cannot call non-spec function '{expr.callee}' inside specification/contract expression (side effects forbidden)",
@@ -823,6 +842,8 @@ class TypeChecker:
                             f"Argument '{param.name}' of '{expr.callee}' expects {type_to_str(param.type_ann)}, got {type_to_str(at)}",
                             arg.span,
                         )
+            if isinstance(fn.return_type, PrimitiveType) and fn.return_type.name == "void" and expr is not self._void_root:
+                self.error(f"Function '{expr.callee}' returns nothing; call it as a standalone statement", expr.span)
             expr.inferred_type = fn.return_type
             return fn.return_type
 

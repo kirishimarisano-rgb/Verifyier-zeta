@@ -1,0 +1,2054 @@
+{
+  "contract_sha256": "ed203f05cf08c716d5fd1344cdd793b8909b35e9170e4e2849f42a96ccfb7ac4",
+  "items": {
+    "fns": {
+      "capture": {
+        "canonical": {
+          "ensures": [
+            {
+              "args": [
+                {
+                  "name": "o",
+                  "node": "VarExpr"
+                }
+              ],
+              "callee": "valid_order",
+              "node": "CallExpr"
+            },
+            {
+              "left": {
+                "name": "result",
+                "node": "VarExpr"
+              },
+              "node": "BinOp",
+              "op": "==",
+              "right": {
+                "left": {
+                  "expr": {
+                    "field": "state",
+                    "node": "FieldExpr",
+                    "target": {
+                      "name": "o",
+                      "node": "VarExpr"
+                    }
+                  },
+                  "node": "OldExpr"
+                },
+                "node": "BinOp",
+                "op": "==",
+                "right": {
+                  "node": "IntLit",
+                  "value": 0
+                }
+              }
+            },
+            {
+              "left": {
+                "name": "result",
+                "node": "VarExpr"
+              },
+              "node": "BinOp",
+              "op": "==>",
+              "right": {
+                "left": {
+                  "left": {
+                    "args": [
+                      {
+                        "name": "o",
+                        "node": "VarExpr"
+                      },
+                      {
+                        "expr": {
+                          "name": "o",
+                          "node": "VarExpr"
+                        },
+                        "node": "OldExpr"
+                      }
+                    ],
+                    "callee": "same_identity",
+                    "node": "CallExpr"
+                  },
+                  "node": "BinOp",
+                  "op": "&&",
+                  "right": {
+                    "left": {
+                      "field": "state",
+                      "node": "FieldExpr",
+                      "target": {
+                        "name": "o",
+                        "node": "VarExpr"
+                      }
+                    },
+                    "node": "BinOp",
+                    "op": "==",
+                    "right": {
+                      "node": "IntLit",
+                      "value": 1
+                    }
+                  }
+                },
+                "node": "BinOp",
+                "op": "&&",
+                "right": {
+                  "left": {
+                    "field": "refunded",
+                    "node": "FieldExpr",
+                    "target": {
+                      "name": "o",
+                      "node": "VarExpr"
+                    }
+                  },
+                  "node": "BinOp",
+                  "op": "==",
+                  "right": {
+                    "node": "IntLit",
+                    "value": 0
+                  }
+                }
+              }
+            },
+            {
+              "left": {
+                "node": "UnaryOp",
+                "op": "!",
+                "operand": {
+                  "name": "result",
+                  "node": "VarExpr"
+                }
+              },
+              "node": "BinOp",
+              "op": "==>",
+              "right": {
+                "left": {
+                  "name": "o",
+                  "node": "VarExpr"
+                },
+                "node": "BinOp",
+                "op": "==",
+                "right": {
+                  "expr": {
+                    "name": "o",
+                    "node": "VarExpr"
+                  },
+                  "node": "OldExpr"
+                }
+              }
+            }
+          ],
+          "name": "capture",
+          "node": "FnContract",
+          "params": [
+            {
+              "mutable": true,
+              "name": "o",
+              "type": {
+                "name": "Order",
+                "node": "StructType"
+              }
+            }
+          ],
+          "requires": [
+            {
+              "args": [
+                {
+                  "name": "o",
+                  "node": "VarExpr"
+                }
+              ],
+              "callee": "valid_order",
+              "node": "CallExpr"
+            }
+          ],
+          "return_type": {
+            "name": "bool",
+            "node": "PrimitiveType"
+          }
+        },
+        "sha256": "7867c6255a28a08c997c0bb258907fddfb10ed0a271e909235cd9fb5f4f6cce0"
+      },
+      "next_to_settle": {
+        "canonical": {
+          "ensures": [
+            {
+              "left": {
+                "name": "result",
+                "node": "VarExpr"
+              },
+              "node": "BinOp",
+              "op": ">=",
+              "right": {
+                "node": "UnaryOp",
+                "op": "-",
+                "operand": {
+                  "node": "IntLit",
+                  "value": 1
+                }
+              }
+            },
+            {
+              "left": {
+                "name": "result",
+                "node": "VarExpr"
+              },
+              "node": "BinOp",
+              "op": "<",
+              "right": {
+                "args": [
+                  {
+                    "name": "orders",
+                    "node": "VarExpr"
+                  }
+                ],
+                "callee": "len",
+                "node": "CallExpr"
+              }
+            },
+            {
+              "left": {
+                "left": {
+                  "name": "result",
+                  "node": "VarExpr"
+                },
+                "node": "BinOp",
+                "op": ">=",
+                "right": {
+                  "node": "IntLit",
+                  "value": 0
+                }
+              },
+              "node": "BinOp",
+              "op": "==>",
+              "right": {
+                "left": {
+                  "field": "state",
+                  "node": "FieldExpr",
+                  "target": {
+                    "index": {
+                      "name": "result",
+                      "node": "VarExpr"
+                    },
+                    "node": "IndexExpr",
+                    "target": {
+                      "name": "orders",
+                      "node": "VarExpr"
+                    }
+                  }
+                },
+                "node": "BinOp",
+                "op": "==",
+                "right": {
+                  "node": "IntLit",
+                  "value": 2
+                }
+              }
+            },
+            {
+              "left": {
+                "left": {
+                  "name": "result",
+                  "node": "VarExpr"
+                },
+                "node": "BinOp",
+                "op": ">=",
+                "right": {
+                  "node": "IntLit",
+                  "value": 0
+                }
+              },
+              "node": "BinOp",
+              "op": "==>",
+              "right": {
+                "binders": [
+                  [
+                    "k",
+                    {
+                      "name": "int",
+                      "node": "PrimitiveType"
+                    }
+                  ]
+                ],
+                "body": {
+                  "left": {
+                    "left": {
+                      "left": {
+                        "node": "IntLit",
+                        "value": 0
+                      },
+                      "node": "BinOp",
+                      "op": "<=",
+                      "right": {
+                        "name": "k",
+                        "node": "VarExpr"
+                      }
+                    },
+                    "node": "BinOp",
+                    "op": "&&",
+                    "right": {
+                      "left": {
+                        "name": "k",
+                        "node": "VarExpr"
+                      },
+                      "node": "BinOp",
+                      "op": "<",
+                      "right": {
+                        "name": "result",
+                        "node": "VarExpr"
+                      }
+                    }
+                  },
+                  "node": "BinOp",
+                  "op": "==>",
+                  "right": {
+                    "left": {
+                      "field": "state",
+                      "node": "FieldExpr",
+                      "target": {
+                        "index": {
+                          "name": "k",
+                          "node": "VarExpr"
+                        },
+                        "node": "IndexExpr",
+                        "target": {
+                          "name": "orders",
+                          "node": "VarExpr"
+                        }
+                      }
+                    },
+                    "node": "BinOp",
+                    "op": "!=",
+                    "right": {
+                      "node": "IntLit",
+                      "value": 2
+                    }
+                  }
+                },
+                "kind": "forall",
+                "node": "QuantifierExpr"
+              }
+            },
+            {
+              "left": {
+                "left": {
+                  "name": "result",
+                  "node": "VarExpr"
+                },
+                "node": "BinOp",
+                "op": "==",
+                "right": {
+                  "node": "UnaryOp",
+                  "op": "-",
+                  "operand": {
+                    "node": "IntLit",
+                    "value": 1
+                  }
+                }
+              },
+              "node": "BinOp",
+              "op": "==>",
+              "right": {
+                "binders": [
+                  [
+                    "k",
+                    {
+                      "name": "int",
+                      "node": "PrimitiveType"
+                    }
+                  ]
+                ],
+                "body": {
+                  "left": {
+                    "left": {
+                      "left": {
+                        "node": "IntLit",
+                        "value": 0
+                      },
+                      "node": "BinOp",
+                      "op": "<=",
+                      "right": {
+                        "name": "k",
+                        "node": "VarExpr"
+                      }
+                    },
+                    "node": "BinOp",
+                    "op": "&&",
+                    "right": {
+                      "left": {
+                        "name": "k",
+                        "node": "VarExpr"
+                      },
+                      "node": "BinOp",
+                      "op": "<",
+                      "right": {
+                        "args": [
+                          {
+                            "name": "orders",
+                            "node": "VarExpr"
+                          }
+                        ],
+                        "callee": "len",
+                        "node": "CallExpr"
+                      }
+                    }
+                  },
+                  "node": "BinOp",
+                  "op": "==>",
+                  "right": {
+                    "left": {
+                      "field": "state",
+                      "node": "FieldExpr",
+                      "target": {
+                        "index": {
+                          "name": "k",
+                          "node": "VarExpr"
+                        },
+                        "node": "IndexExpr",
+                        "target": {
+                          "name": "orders",
+                          "node": "VarExpr"
+                        }
+                      }
+                    },
+                    "node": "BinOp",
+                    "op": "!=",
+                    "right": {
+                      "node": "IntLit",
+                      "value": 2
+                    }
+                  }
+                },
+                "kind": "forall",
+                "node": "QuantifierExpr"
+              }
+            }
+          ],
+          "name": "next_to_settle",
+          "node": "FnContract",
+          "params": [
+            {
+              "mutable": false,
+              "name": "orders",
+              "type": {
+                "elem": {
+                  "name": "Order",
+                  "node": "StructType"
+                },
+                "node": "ArrayType"
+              }
+            }
+          ],
+          "requires": [],
+          "return_type": {
+            "name": "int",
+            "node": "PrimitiveType"
+          }
+        },
+        "sha256": "0bbb8f7ce40796aca54630fdc1713860854de98019a3468f519ab5eca424b0a0"
+      },
+      "refund": {
+        "canonical": {
+          "ensures": [
+            {
+              "args": [
+                {
+                  "name": "o",
+                  "node": "VarExpr"
+                }
+              ],
+              "callee": "valid_order",
+              "node": "CallExpr"
+            },
+            {
+              "left": {
+                "name": "result",
+                "node": "VarExpr"
+              },
+              "node": "BinOp",
+              "op": "==",
+              "right": {
+                "left": {
+                  "left": {
+                    "left": {
+                      "expr": {
+                        "field": "state",
+                        "node": "FieldExpr",
+                        "target": {
+                          "name": "o",
+                          "node": "VarExpr"
+                        }
+                      },
+                      "node": "OldExpr"
+                    },
+                    "node": "BinOp",
+                    "op": "==",
+                    "right": {
+                      "node": "IntLit",
+                      "value": 1
+                    }
+                  },
+                  "node": "BinOp",
+                  "op": "||",
+                  "right": {
+                    "left": {
+                      "expr": {
+                        "field": "state",
+                        "node": "FieldExpr",
+                        "target": {
+                          "name": "o",
+                          "node": "VarExpr"
+                        }
+                      },
+                      "node": "OldExpr"
+                    },
+                    "node": "BinOp",
+                    "op": "==",
+                    "right": {
+                      "node": "IntLit",
+                      "value": 2
+                    }
+                  }
+                },
+                "node": "BinOp",
+                "op": "&&",
+                "right": {
+                  "left": {
+                    "name": "value",
+                    "node": "VarExpr"
+                  },
+                  "node": "BinOp",
+                  "op": "<=",
+                  "right": {
+                    "left": {
+                      "expr": {
+                        "field": "captured",
+                        "node": "FieldExpr",
+                        "target": {
+                          "name": "o",
+                          "node": "VarExpr"
+                        }
+                      },
+                      "node": "OldExpr"
+                    },
+                    "node": "BinOp",
+                    "op": "-",
+                    "right": {
+                      "expr": {
+                        "field": "refunded",
+                        "node": "FieldExpr",
+                        "target": {
+                          "name": "o",
+                          "node": "VarExpr"
+                        }
+                      },
+                      "node": "OldExpr"
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "left": {
+                "name": "result",
+                "node": "VarExpr"
+              },
+              "node": "BinOp",
+              "op": "==>",
+              "right": {
+                "left": {
+                  "args": [
+                    {
+                      "name": "o",
+                      "node": "VarExpr"
+                    },
+                    {
+                      "expr": {
+                        "name": "o",
+                        "node": "VarExpr"
+                      },
+                      "node": "OldExpr"
+                    }
+                  ],
+                  "callee": "same_identity",
+                  "node": "CallExpr"
+                },
+                "node": "BinOp",
+                "op": "&&",
+                "right": {
+                  "left": {
+                    "field": "refunded",
+                    "node": "FieldExpr",
+                    "target": {
+                      "name": "o",
+                      "node": "VarExpr"
+                    }
+                  },
+                  "node": "BinOp",
+                  "op": "==",
+                  "right": {
+                    "left": {
+                      "expr": {
+                        "field": "refunded",
+                        "node": "FieldExpr",
+                        "target": {
+                          "name": "o",
+                          "node": "VarExpr"
+                        }
+                      },
+                      "node": "OldExpr"
+                    },
+                    "node": "BinOp",
+                    "op": "+",
+                    "right": {
+                      "name": "value",
+                      "node": "VarExpr"
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "left": {
+                "left": {
+                  "name": "result",
+                  "node": "VarExpr"
+                },
+                "node": "BinOp",
+                "op": "&&",
+                "right": {
+                  "left": {
+                    "field": "refunded",
+                    "node": "FieldExpr",
+                    "target": {
+                      "name": "o",
+                      "node": "VarExpr"
+                    }
+                  },
+                  "node": "BinOp",
+                  "op": "<",
+                  "right": {
+                    "field": "captured",
+                    "node": "FieldExpr",
+                    "target": {
+                      "name": "o",
+                      "node": "VarExpr"
+                    }
+                  }
+                }
+              },
+              "node": "BinOp",
+              "op": "==>",
+              "right": {
+                "left": {
+                  "field": "state",
+                  "node": "FieldExpr",
+                  "target": {
+                    "name": "o",
+                    "node": "VarExpr"
+                  }
+                },
+                "node": "BinOp",
+                "op": "==",
+                "right": {
+                  "expr": {
+                    "field": "state",
+                    "node": "FieldExpr",
+                    "target": {
+                      "name": "o",
+                      "node": "VarExpr"
+                    }
+                  },
+                  "node": "OldExpr"
+                }
+              }
+            },
+            {
+              "left": {
+                "node": "UnaryOp",
+                "op": "!",
+                "operand": {
+                  "name": "result",
+                  "node": "VarExpr"
+                }
+              },
+              "node": "BinOp",
+              "op": "==>",
+              "right": {
+                "left": {
+                  "name": "o",
+                  "node": "VarExpr"
+                },
+                "node": "BinOp",
+                "op": "==",
+                "right": {
+                  "expr": {
+                    "name": "o",
+                    "node": "VarExpr"
+                  },
+                  "node": "OldExpr"
+                }
+              }
+            }
+          ],
+          "name": "refund",
+          "node": "FnContract",
+          "params": [
+            {
+              "mutable": true,
+              "name": "o",
+              "type": {
+                "name": "Order",
+                "node": "StructType"
+              }
+            },
+            {
+              "mutable": false,
+              "name": "value",
+              "type": {
+                "name": "i64",
+                "node": "PrimitiveType"
+              }
+            }
+          ],
+          "requires": [
+            {
+              "args": [
+                {
+                  "name": "o",
+                  "node": "VarExpr"
+                }
+              ],
+              "callee": "valid_order",
+              "node": "CallExpr"
+            },
+            {
+              "left": {
+                "name": "value",
+                "node": "VarExpr"
+              },
+              "node": "BinOp",
+              "op": ">",
+              "right": {
+                "node": "IntLit",
+                "value": 0
+              }
+            }
+          ],
+          "return_type": {
+            "name": "bool",
+            "node": "PrimitiveType"
+          }
+        },
+        "sha256": "ee73f41116ecf50eaf3690ccdcffc207c4a1dde651cda6cd24abc90a7004ecfb"
+      },
+      "settle": {
+        "canonical": {
+          "ensures": [
+            {
+              "args": [
+                {
+                  "name": "o",
+                  "node": "VarExpr"
+                }
+              ],
+              "callee": "valid_order",
+              "node": "CallExpr"
+            },
+            {
+              "args": [
+                {
+                  "name": "o",
+                  "node": "VarExpr"
+                },
+                {
+                  "expr": {
+                    "name": "o",
+                    "node": "VarExpr"
+                  },
+                  "node": "OldExpr"
+                }
+              ],
+              "callee": "same_identity",
+              "node": "CallExpr"
+            },
+            {
+              "left": {
+                "field": "state",
+                "node": "FieldExpr",
+                "target": {
+                  "name": "o",
+                  "node": "VarExpr"
+                }
+              },
+              "node": "BinOp",
+              "op": "==",
+              "right": {
+                "node": "IntLit",
+                "value": 3
+              }
+            },
+            {
+              "left": {
+                "field": "refunded",
+                "node": "FieldExpr",
+                "target": {
+                  "name": "o",
+                  "node": "VarExpr"
+                }
+              },
+              "node": "BinOp",
+              "op": "==",
+              "right": {
+                "expr": {
+                  "field": "refunded",
+                  "node": "FieldExpr",
+                  "target": {
+                    "name": "o",
+                    "node": "VarExpr"
+                  }
+                },
+                "node": "OldExpr"
+              }
+            },
+            {
+              "left": {
+                "left": {
+                  "left": {
+                    "left": {
+                      "field": "merchant",
+                      "node": "FieldExpr",
+                      "target": {
+                        "name": "result",
+                        "node": "VarExpr"
+                      }
+                    },
+                    "node": "BinOp",
+                    "op": "+",
+                    "right": {
+                      "field": "platform",
+                      "node": "FieldExpr",
+                      "target": {
+                        "name": "result",
+                        "node": "VarExpr"
+                      }
+                    }
+                  },
+                  "node": "BinOp",
+                  "op": "+",
+                  "right": {
+                    "field": "referrer",
+                    "node": "FieldExpr",
+                    "target": {
+                      "name": "result",
+                      "node": "VarExpr"
+                    }
+                  }
+                },
+                "node": "BinOp",
+                "op": "+",
+                "right": {
+                  "field": "refunded",
+                  "node": "FieldExpr",
+                  "target": {
+                    "name": "o",
+                    "node": "VarExpr"
+                  }
+                }
+              },
+              "node": "BinOp",
+              "op": "==",
+              "right": {
+                "field": "captured",
+                "node": "FieldExpr",
+                "target": {
+                  "name": "o",
+                  "node": "VarExpr"
+                }
+              }
+            },
+            {
+              "left": {
+                "field": "referrer",
+                "node": "FieldExpr",
+                "target": {
+                  "name": "result",
+                  "node": "VarExpr"
+                }
+              },
+              "node": "BinOp",
+              "op": "==",
+              "right": {
+                "args": [
+                  {
+                    "left": {
+                      "field": "captured",
+                      "node": "FieldExpr",
+                      "target": {
+                        "name": "o",
+                        "node": "VarExpr"
+                      }
+                    },
+                    "node": "BinOp",
+                    "op": "-",
+                    "right": {
+                      "field": "refunded",
+                      "node": "FieldExpr",
+                      "target": {
+                        "name": "o",
+                        "node": "VarExpr"
+                      }
+                    }
+                  },
+                  {
+                    "name": "referral_bps",
+                    "node": "VarExpr"
+                  }
+                ],
+                "callee": "share",
+                "node": "CallExpr"
+              }
+            },
+            {
+              "left": {
+                "left": {
+                  "field": "platform",
+                  "node": "FieldExpr",
+                  "target": {
+                    "name": "result",
+                    "node": "VarExpr"
+                  }
+                },
+                "node": "BinOp",
+                "op": "+",
+                "right": {
+                  "field": "referrer",
+                  "node": "FieldExpr",
+                  "target": {
+                    "name": "result",
+                    "node": "VarExpr"
+                  }
+                }
+              },
+              "node": "BinOp",
+              "op": "==",
+              "right": {
+                "args": [
+                  {
+                    "left": {
+                      "field": "captured",
+                      "node": "FieldExpr",
+                      "target": {
+                        "name": "o",
+                        "node": "VarExpr"
+                      }
+                    },
+                    "node": "BinOp",
+                    "op": "-",
+                    "right": {
+                      "field": "refunded",
+                      "node": "FieldExpr",
+                      "target": {
+                        "name": "o",
+                        "node": "VarExpr"
+                      }
+                    }
+                  },
+                  {
+                    "name": "fee_bps",
+                    "node": "VarExpr"
+                  }
+                ],
+                "callee": "share",
+                "node": "CallExpr"
+              }
+            },
+            {
+              "left": {
+                "field": "merchant",
+                "node": "FieldExpr",
+                "target": {
+                  "name": "result",
+                  "node": "VarExpr"
+                }
+              },
+              "node": "BinOp",
+              "op": ">=",
+              "right": {
+                "node": "IntLit",
+                "value": 0
+              }
+            },
+            {
+              "left": {
+                "field": "platform",
+                "node": "FieldExpr",
+                "target": {
+                  "name": "result",
+                  "node": "VarExpr"
+                }
+              },
+              "node": "BinOp",
+              "op": ">=",
+              "right": {
+                "node": "IntLit",
+                "value": 0
+              }
+            }
+          ],
+          "name": "settle",
+          "node": "FnContract",
+          "params": [
+            {
+              "mutable": true,
+              "name": "o",
+              "type": {
+                "name": "Order",
+                "node": "StructType"
+              }
+            },
+            {
+              "mutable": false,
+              "name": "fee_bps",
+              "type": {
+                "name": "i64",
+                "node": "PrimitiveType"
+              }
+            },
+            {
+              "mutable": false,
+              "name": "referral_bps",
+              "type": {
+                "name": "i64",
+                "node": "PrimitiveType"
+              }
+            }
+          ],
+          "requires": [
+            {
+              "args": [
+                {
+                  "name": "o",
+                  "node": "VarExpr"
+                }
+              ],
+              "callee": "valid_order",
+              "node": "CallExpr"
+            },
+            {
+              "left": {
+                "field": "state",
+                "node": "FieldExpr",
+                "target": {
+                  "name": "o",
+                  "node": "VarExpr"
+                }
+              },
+              "node": "BinOp",
+              "op": "==",
+              "right": {
+                "node": "IntLit",
+                "value": 2
+              }
+            },
+            {
+              "args": [
+                {
+                  "name": "fee_bps",
+                  "node": "VarExpr"
+                },
+                {
+                  "name": "referral_bps",
+                  "node": "VarExpr"
+                }
+              ],
+              "callee": "valid_rates",
+              "node": "CallExpr"
+            }
+          ],
+          "return_type": {
+            "name": "Payout",
+            "node": "StructType"
+          }
+        },
+        "sha256": "41367d38a648959fc2c0f89f2f8a3ca045c7a19322dd463d5ba36cb734e4a856"
+      },
+      "ship": {
+        "canonical": {
+          "ensures": [
+            {
+              "args": [
+                {
+                  "name": "o",
+                  "node": "VarExpr"
+                }
+              ],
+              "callee": "valid_order",
+              "node": "CallExpr"
+            },
+            {
+              "left": {
+                "name": "result",
+                "node": "VarExpr"
+              },
+              "node": "BinOp",
+              "op": "==",
+              "right": {
+                "left": {
+                  "expr": {
+                    "field": "state",
+                    "node": "FieldExpr",
+                    "target": {
+                      "name": "o",
+                      "node": "VarExpr"
+                    }
+                  },
+                  "node": "OldExpr"
+                },
+                "node": "BinOp",
+                "op": "==",
+                "right": {
+                  "node": "IntLit",
+                  "value": 1
+                }
+              }
+            },
+            {
+              "left": {
+                "name": "result",
+                "node": "VarExpr"
+              },
+              "node": "BinOp",
+              "op": "==>",
+              "right": {
+                "left": {
+                  "left": {
+                    "args": [
+                      {
+                        "name": "o",
+                        "node": "VarExpr"
+                      },
+                      {
+                        "expr": {
+                          "name": "o",
+                          "node": "VarExpr"
+                        },
+                        "node": "OldExpr"
+                      }
+                    ],
+                    "callee": "same_identity",
+                    "node": "CallExpr"
+                  },
+                  "node": "BinOp",
+                  "op": "&&",
+                  "right": {
+                    "left": {
+                      "field": "state",
+                      "node": "FieldExpr",
+                      "target": {
+                        "name": "o",
+                        "node": "VarExpr"
+                      }
+                    },
+                    "node": "BinOp",
+                    "op": "==",
+                    "right": {
+                      "node": "IntLit",
+                      "value": 2
+                    }
+                  }
+                },
+                "node": "BinOp",
+                "op": "&&",
+                "right": {
+                  "left": {
+                    "field": "refunded",
+                    "node": "FieldExpr",
+                    "target": {
+                      "name": "o",
+                      "node": "VarExpr"
+                    }
+                  },
+                  "node": "BinOp",
+                  "op": "==",
+                  "right": {
+                    "expr": {
+                      "field": "refunded",
+                      "node": "FieldExpr",
+                      "target": {
+                        "name": "o",
+                        "node": "VarExpr"
+                      }
+                    },
+                    "node": "OldExpr"
+                  }
+                }
+              }
+            },
+            {
+              "left": {
+                "node": "UnaryOp",
+                "op": "!",
+                "operand": {
+                  "name": "result",
+                  "node": "VarExpr"
+                }
+              },
+              "node": "BinOp",
+              "op": "==>",
+              "right": {
+                "left": {
+                  "name": "o",
+                  "node": "VarExpr"
+                },
+                "node": "BinOp",
+                "op": "==",
+                "right": {
+                  "expr": {
+                    "name": "o",
+                    "node": "VarExpr"
+                  },
+                  "node": "OldExpr"
+                }
+              }
+            }
+          ],
+          "name": "ship",
+          "node": "FnContract",
+          "params": [
+            {
+              "mutable": true,
+              "name": "o",
+              "type": {
+                "name": "Order",
+                "node": "StructType"
+              }
+            }
+          ],
+          "requires": [
+            {
+              "args": [
+                {
+                  "name": "o",
+                  "node": "VarExpr"
+                }
+              ],
+              "callee": "valid_order",
+              "node": "CallExpr"
+            }
+          ],
+          "return_type": {
+            "name": "bool",
+            "node": "PrimitiveType"
+          }
+        },
+        "sha256": "b233c4bee35822b67f03c9110101fcb26bbe6bf76e9f7520b262525e423148ac"
+      },
+      "split_net": {
+        "canonical": {
+          "ensures": [
+            {
+              "left": {
+                "left": {
+                  "left": {
+                    "field": "merchant",
+                    "node": "FieldExpr",
+                    "target": {
+                      "name": "result",
+                      "node": "VarExpr"
+                    }
+                  },
+                  "node": "BinOp",
+                  "op": "+",
+                  "right": {
+                    "field": "platform",
+                    "node": "FieldExpr",
+                    "target": {
+                      "name": "result",
+                      "node": "VarExpr"
+                    }
+                  }
+                },
+                "node": "BinOp",
+                "op": "+",
+                "right": {
+                  "field": "referrer",
+                  "node": "FieldExpr",
+                  "target": {
+                    "name": "result",
+                    "node": "VarExpr"
+                  }
+                }
+              },
+              "node": "BinOp",
+              "op": "==",
+              "right": {
+                "name": "net",
+                "node": "VarExpr"
+              }
+            },
+            {
+              "left": {
+                "field": "referrer",
+                "node": "FieldExpr",
+                "target": {
+                  "name": "result",
+                  "node": "VarExpr"
+                }
+              },
+              "node": "BinOp",
+              "op": "==",
+              "right": {
+                "args": [
+                  {
+                    "name": "net",
+                    "node": "VarExpr"
+                  },
+                  {
+                    "name": "referral_bps",
+                    "node": "VarExpr"
+                  }
+                ],
+                "callee": "share",
+                "node": "CallExpr"
+              }
+            },
+            {
+              "left": {
+                "left": {
+                  "field": "platform",
+                  "node": "FieldExpr",
+                  "target": {
+                    "name": "result",
+                    "node": "VarExpr"
+                  }
+                },
+                "node": "BinOp",
+                "op": "+",
+                "right": {
+                  "field": "referrer",
+                  "node": "FieldExpr",
+                  "target": {
+                    "name": "result",
+                    "node": "VarExpr"
+                  }
+                }
+              },
+              "node": "BinOp",
+              "op": "==",
+              "right": {
+                "args": [
+                  {
+                    "name": "net",
+                    "node": "VarExpr"
+                  },
+                  {
+                    "name": "fee_bps",
+                    "node": "VarExpr"
+                  }
+                ],
+                "callee": "share",
+                "node": "CallExpr"
+              }
+            },
+            {
+              "left": {
+                "field": "merchant",
+                "node": "FieldExpr",
+                "target": {
+                  "name": "result",
+                  "node": "VarExpr"
+                }
+              },
+              "node": "BinOp",
+              "op": ">=",
+              "right": {
+                "node": "IntLit",
+                "value": 0
+              }
+            },
+            {
+              "left": {
+                "field": "platform",
+                "node": "FieldExpr",
+                "target": {
+                  "name": "result",
+                  "node": "VarExpr"
+                }
+              },
+              "node": "BinOp",
+              "op": ">=",
+              "right": {
+                "node": "IntLit",
+                "value": 0
+              }
+            },
+            {
+              "left": {
+                "field": "referrer",
+                "node": "FieldExpr",
+                "target": {
+                  "name": "result",
+                  "node": "VarExpr"
+                }
+              },
+              "node": "BinOp",
+              "op": ">=",
+              "right": {
+                "node": "IntLit",
+                "value": 0
+              }
+            }
+          ],
+          "name": "split_net",
+          "node": "FnContract",
+          "params": [
+            {
+              "mutable": false,
+              "name": "net",
+              "type": {
+                "name": "i64",
+                "node": "PrimitiveType"
+              }
+            },
+            {
+              "mutable": false,
+              "name": "fee_bps",
+              "type": {
+                "name": "i64",
+                "node": "PrimitiveType"
+              }
+            },
+            {
+              "mutable": false,
+              "name": "referral_bps",
+              "type": {
+                "name": "i64",
+                "node": "PrimitiveType"
+              }
+            }
+          ],
+          "requires": [
+            {
+              "left": {
+                "node": "IntLit",
+                "value": 0
+              },
+              "node": "BinOp",
+              "op": "<=",
+              "right": {
+                "name": "net",
+                "node": "VarExpr"
+              }
+            },
+            {
+              "left": {
+                "name": "net",
+                "node": "VarExpr"
+              },
+              "node": "BinOp",
+              "op": "<=",
+              "right": {
+                "node": "IntLit",
+                "value": 1000000000000
+              }
+            },
+            {
+              "args": [
+                {
+                  "name": "fee_bps",
+                  "node": "VarExpr"
+                },
+                {
+                  "name": "referral_bps",
+                  "node": "VarExpr"
+                }
+              ],
+              "callee": "valid_rates",
+              "node": "CallExpr"
+            }
+          ],
+          "return_type": {
+            "name": "Payout",
+            "node": "StructType"
+          }
+        },
+        "sha256": "b2a231e2e0fd4b9723cef8de9f6d91aae40c004397e2480bbf2b5107b25a7f3a"
+      }
+    },
+    "spec_fns": {
+      "same_identity": {
+        "canonical": {
+          "body": {
+            "left": {
+              "left": {
+                "field": "id",
+                "node": "FieldExpr",
+                "target": {
+                  "name": "a",
+                  "node": "VarExpr"
+                }
+              },
+              "node": "BinOp",
+              "op": "==",
+              "right": {
+                "field": "id",
+                "node": "FieldExpr",
+                "target": {
+                  "name": "b",
+                  "node": "VarExpr"
+                }
+              }
+            },
+            "node": "BinOp",
+            "op": "&&",
+            "right": {
+              "left": {
+                "field": "amount",
+                "node": "FieldExpr",
+                "target": {
+                  "name": "a",
+                  "node": "VarExpr"
+                }
+              },
+              "node": "BinOp",
+              "op": "==",
+              "right": {
+                "field": "amount",
+                "node": "FieldExpr",
+                "target": {
+                  "name": "b",
+                  "node": "VarExpr"
+                }
+              }
+            }
+          },
+          "ensures": [],
+          "name": "same_identity",
+          "node": "SpecFnDecl",
+          "params": [
+            {
+              "mutable": false,
+              "name": "a",
+              "type": {
+                "name": "Order",
+                "node": "StructType"
+              }
+            },
+            {
+              "mutable": false,
+              "name": "b",
+              "type": {
+                "name": "Order",
+                "node": "StructType"
+              }
+            }
+          ],
+          "requires": [],
+          "return_type": {
+            "name": "bool",
+            "node": "PrimitiveType"
+          }
+        },
+        "sha256": "3aa81d3dd025791b7a32d450bd23cdb60f7004674026de36d1f38dfaed87d590"
+      },
+      "share": {
+        "canonical": {
+          "body": {
+            "left": {
+              "left": {
+                "name": "amount",
+                "node": "VarExpr"
+              },
+              "node": "BinOp",
+              "op": "*",
+              "right": {
+                "name": "bps",
+                "node": "VarExpr"
+              }
+            },
+            "node": "BinOp",
+            "op": "/",
+            "right": {
+              "node": "IntLit",
+              "value": 10000
+            }
+          },
+          "ensures": [],
+          "name": "share",
+          "node": "SpecFnDecl",
+          "params": [
+            {
+              "mutable": false,
+              "name": "amount",
+              "type": {
+                "name": "int",
+                "node": "PrimitiveType"
+              }
+            },
+            {
+              "mutable": false,
+              "name": "bps",
+              "type": {
+                "name": "int",
+                "node": "PrimitiveType"
+              }
+            }
+          ],
+          "requires": [
+            {
+              "left": {
+                "name": "amount",
+                "node": "VarExpr"
+              },
+              "node": "BinOp",
+              "op": ">=",
+              "right": {
+                "node": "IntLit",
+                "value": 0
+              }
+            },
+            {
+              "left": {
+                "name": "bps",
+                "node": "VarExpr"
+              },
+              "node": "BinOp",
+              "op": ">=",
+              "right": {
+                "node": "IntLit",
+                "value": 0
+              }
+            }
+          ],
+          "return_type": {
+            "name": "int",
+            "node": "PrimitiveType"
+          }
+        },
+        "sha256": "5ee0b5ffbc50f302ae274291d73cbc89b5bf1c41a628e10ccb55eab898019bc3"
+      },
+      "valid_order": {
+        "canonical": {
+          "body": {
+            "left": {
+              "left": {
+                "left": {
+                  "left": {
+                    "left": {
+                      "left": {
+                        "left": {
+                          "left": {
+                            "field": "state",
+                            "node": "FieldExpr",
+                            "target": {
+                              "name": "o",
+                              "node": "VarExpr"
+                            }
+                          },
+                          "node": "BinOp",
+                          "op": "<=",
+                          "right": {
+                            "node": "IntLit",
+                            "value": 4
+                          }
+                        },
+                        "node": "BinOp",
+                        "op": "&&",
+                        "right": {
+                          "left": {
+                            "node": "IntLit",
+                            "value": 0
+                          },
+                          "node": "BinOp",
+                          "op": "<",
+                          "right": {
+                            "field": "amount",
+                            "node": "FieldExpr",
+                            "target": {
+                              "name": "o",
+                              "node": "VarExpr"
+                            }
+                          }
+                        }
+                      },
+                      "node": "BinOp",
+                      "op": "&&",
+                      "right": {
+                        "left": {
+                          "field": "amount",
+                          "node": "FieldExpr",
+                          "target": {
+                            "name": "o",
+                            "node": "VarExpr"
+                          }
+                        },
+                        "node": "BinOp",
+                        "op": "<=",
+                        "right": {
+                          "node": "IntLit",
+                          "value": 1000000000000
+                        }
+                      }
+                    },
+                    "node": "BinOp",
+                    "op": "&&",
+                    "right": {
+                      "left": {
+                        "node": "IntLit",
+                        "value": 0
+                      },
+                      "node": "BinOp",
+                      "op": "<=",
+                      "right": {
+                        "field": "refunded",
+                        "node": "FieldExpr",
+                        "target": {
+                          "name": "o",
+                          "node": "VarExpr"
+                        }
+                      }
+                    }
+                  },
+                  "node": "BinOp",
+                  "op": "&&",
+                  "right": {
+                    "left": {
+                      "field": "refunded",
+                      "node": "FieldExpr",
+                      "target": {
+                        "name": "o",
+                        "node": "VarExpr"
+                      }
+                    },
+                    "node": "BinOp",
+                    "op": "<=",
+                    "right": {
+                      "field": "captured",
+                      "node": "FieldExpr",
+                      "target": {
+                        "name": "o",
+                        "node": "VarExpr"
+                      }
+                    }
+                  }
+                },
+                "node": "BinOp",
+                "op": "&&",
+                "right": {
+                  "left": {
+                    "left": {
+                      "field": "state",
+                      "node": "FieldExpr",
+                      "target": {
+                        "name": "o",
+                        "node": "VarExpr"
+                      }
+                    },
+                    "node": "BinOp",
+                    "op": "==",
+                    "right": {
+                      "node": "IntLit",
+                      "value": 0
+                    }
+                  },
+                  "node": "BinOp",
+                  "op": "==>",
+                  "right": {
+                    "left": {
+                      "field": "captured",
+                      "node": "FieldExpr",
+                      "target": {
+                        "name": "o",
+                        "node": "VarExpr"
+                      }
+                    },
+                    "node": "BinOp",
+                    "op": "==",
+                    "right": {
+                      "node": "IntLit",
+                      "value": 0
+                    }
+                  }
+                }
+              },
+              "node": "BinOp",
+              "op": "&&",
+              "right": {
+                "left": {
+                  "left": {
+                    "field": "state",
+                    "node": "FieldExpr",
+                    "target": {
+                      "name": "o",
+                      "node": "VarExpr"
+                    }
+                  },
+                  "node": "BinOp",
+                  "op": "!=",
+                  "right": {
+                    "node": "IntLit",
+                    "value": 0
+                  }
+                },
+                "node": "BinOp",
+                "op": "==>",
+                "right": {
+                  "left": {
+                    "field": "captured",
+                    "node": "FieldExpr",
+                    "target": {
+                      "name": "o",
+                      "node": "VarExpr"
+                    }
+                  },
+                  "node": "BinOp",
+                  "op": "==",
+                  "right": {
+                    "field": "amount",
+                    "node": "FieldExpr",
+                    "target": {
+                      "name": "o",
+                      "node": "VarExpr"
+                    }
+                  }
+                }
+              }
+            },
+            "node": "BinOp",
+            "op": "&&",
+            "right": {
+              "left": {
+                "left": {
+                  "field": "state",
+                  "node": "FieldExpr",
+                  "target": {
+                    "name": "o",
+                    "node": "VarExpr"
+                  }
+                },
+                "node": "BinOp",
+                "op": "!=",
+                "right": {
+                  "node": "IntLit",
+                  "value": 0
+                }
+              },
+              "node": "BinOp",
+              "op": "==>",
+              "right": {
+                "left": {
+                  "left": {
+                    "field": "state",
+                    "node": "FieldExpr",
+                    "target": {
+                      "name": "o",
+                      "node": "VarExpr"
+                    }
+                  },
+                  "node": "BinOp",
+                  "op": "==",
+                  "right": {
+                    "node": "IntLit",
+                    "value": 4
+                  }
+                },
+                "node": "BinOp",
+                "op": "==",
+                "right": {
+                  "left": {
+                    "field": "refunded",
+                    "node": "FieldExpr",
+                    "target": {
+                      "name": "o",
+                      "node": "VarExpr"
+                    }
+                  },
+                  "node": "BinOp",
+                  "op": "==",
+                  "right": {
+                    "field": "captured",
+                    "node": "FieldExpr",
+                    "target": {
+                      "name": "o",
+                      "node": "VarExpr"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "ensures": [],
+          "name": "valid_order",
+          "node": "SpecFnDecl",
+          "params": [
+            {
+              "mutable": false,
+              "name": "o",
+              "type": {
+                "name": "Order",
+                "node": "StructType"
+              }
+            }
+          ],
+          "requires": [],
+          "return_type": {
+            "name": "bool",
+            "node": "PrimitiveType"
+          }
+        },
+        "sha256": "6910fa3c938bee558adcc4a546ffd7384d62c7b81cb3a4179a1a4324d25e4b8b"
+      },
+      "valid_rates": {
+        "canonical": {
+          "body": {
+            "left": {
+              "left": {
+                "left": {
+                  "node": "IntLit",
+                  "value": 0
+                },
+                "node": "BinOp",
+                "op": "<=",
+                "right": {
+                  "name": "referral_bps",
+                  "node": "VarExpr"
+                }
+              },
+              "node": "BinOp",
+              "op": "&&",
+              "right": {
+                "left": {
+                  "name": "referral_bps",
+                  "node": "VarExpr"
+                },
+                "node": "BinOp",
+                "op": "<=",
+                "right": {
+                  "name": "fee_bps",
+                  "node": "VarExpr"
+                }
+              }
+            },
+            "node": "BinOp",
+            "op": "&&",
+            "right": {
+              "left": {
+                "name": "fee_bps",
+                "node": "VarExpr"
+              },
+              "node": "BinOp",
+              "op": "<=",
+              "right": {
+                "node": "IntLit",
+                "value": 10000
+              }
+            }
+          },
+          "ensures": [],
+          "name": "valid_rates",
+          "node": "SpecFnDecl",
+          "params": [
+            {
+              "mutable": false,
+              "name": "fee_bps",
+              "type": {
+                "name": "int",
+                "node": "PrimitiveType"
+              }
+            },
+            {
+              "mutable": false,
+              "name": "referral_bps",
+              "type": {
+                "name": "int",
+                "node": "PrimitiveType"
+              }
+            }
+          ],
+          "requires": [],
+          "return_type": {
+            "name": "bool",
+            "node": "PrimitiveType"
+          }
+        },
+        "sha256": "25597e7af12215f2afb39bb0a20cd0b40523eb8cdf286dd65c1a84a4cf1d8fb0"
+      }
+    },
+    "structs": {
+      "Order": {
+        "canonical": {
+          "fields": [
+            {
+              "name": "id",
+              "type": {
+                "name": "u64",
+                "node": "PrimitiveType"
+              }
+            },
+            {
+              "name": "state",
+              "type": {
+                "name": "u32",
+                "node": "PrimitiveType"
+              }
+            },
+            {
+              "name": "amount",
+              "type": {
+                "name": "i64",
+                "node": "PrimitiveType"
+              }
+            },
+            {
+              "name": "captured",
+              "type": {
+                "name": "i64",
+                "node": "PrimitiveType"
+              }
+            },
+            {
+              "name": "refunded",
+              "type": {
+                "name": "i64",
+                "node": "PrimitiveType"
+              }
+            }
+          ],
+          "name": "Order",
+          "node": "StructDecl"
+        },
+        "sha256": "bb705fc36d7517dea81ec1b215988e07606cbd6a5b4eed0c41f8a102b940d771"
+      },
+      "Payout": {
+        "canonical": {
+          "fields": [
+            {
+              "name": "merchant",
+              "type": {
+                "name": "i64",
+                "node": "PrimitiveType"
+              }
+            },
+            {
+              "name": "platform",
+              "type": {
+                "name": "i64",
+                "node": "PrimitiveType"
+              }
+            },
+            {
+              "name": "referrer",
+              "type": {
+                "name": "i64",
+                "node": "PrimitiveType"
+              }
+            }
+          ],
+          "name": "Payout",
+          "node": "StructDecl"
+        },
+        "sha256": "b019327625263a20ef1aa5ad971b66a815ca6ea6b58e508df8405a9f98e1d504"
+      }
+    }
+  },
+  "schema_version": "zeta-lock-v0.1",
+  "spec_file": "order_settlement.zeta.spec"
+}

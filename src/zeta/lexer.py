@@ -92,7 +92,34 @@ SINGLE_CHAR_TOKENS: dict[str, str] = {
 }
 
 
+MAX_INT_DIGITS = 1000
+
+# Characters that make an editor or terminal show something other than what the lexer reads.
+# They are refused even inside comments: reviewers approve contracts by eye.
+_DECEPTIVE_CHARS: frozenset[str] = frozenset(
+    "\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"  # bidi controls
+    "\u2028\u2029"  # Unicode line breaks the lexer does not treat as line breaks
+)
+
+
+def _is_digit(ch: str) -> bool:
+    # str.isdigit() also accepts non-ASCII digits such as U+09EA, which reads like an 8 but means 4.
+    return "0" <= ch <= "9"
+
+
+def _normalize(source: str) -> str:
+    """Drop one leading BOM, unify line endings, and refuse deceptive characters."""
+    source = source.removeprefix("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    for line_no, text in enumerate(source.split("\n"), start=1):
+        for col, ch in enumerate(text, start=1):
+            control = (ch < " " and ch != "\t") or "\x7f" <= ch <= "\x9f"
+            if control or ch in _DECEPTIVE_CHARS:
+                raise LexError(f"Disallowed control or bidirectional character U+{ord(ch):04X}", line_no, col)
+    return source
+
+
 def tokenize(source: str) -> list[Token]:
+    source = _normalize(source)
     tokens: list[Token] = []
     n = len(source)
     i = 0
@@ -103,7 +130,7 @@ def tokenize(source: str) -> list[Token]:
         ch = source[i]
 
         # Whitespace
-        if ch in " \t\r":
+        if ch in " \t":
             i += 1
             col += 1
             continue
@@ -155,11 +182,11 @@ def tokenize(source: str) -> list[Token]:
             col += 1
             buf: list[str] = []
             while i < n and source[i] != '"':
-                if source[i] == "\\" and i + 1 < n:
+                if source[i] == "\\" and i + 1 < n and source[i + 1] != "\n":
                     buf.append(source[i : i + 2])
                     i += 2
                     col += 2
-                elif source[i] == "\n":
+                elif source[i] == "\n" or source[i : i + 2] == "\\\n":
                     raise LexError("Unterminated string literal", start_line, start_col)
                 else:
                     buf.append(source[i])
@@ -173,16 +200,17 @@ def tokenize(source: str) -> list[Token]:
             continue
 
         # Integer literal (allows underscores like 1_000_000)
-        if ch.isdigit():
+        if _is_digit(ch):
             start_line, start_col = line, col
             start = i
-            while i < n and (source[i].isdigit() or source[i] == "_"):
+            while i < n and (_is_digit(source[i]) or source[i] == "_"):
                 i += 1
                 col += 1
-            raw = source[start:i]
-            clean = raw.replace("_", "")
-            if not clean:
-                raise LexError(f"Invalid integer literal {raw!r}", start_line, start_col)
+            if i < n and source[i].isascii() and source[i].isalpha():
+                raise LexError("Integer literals are decimal and take no suffix", start_line, start_col)
+            clean = source[start:i].replace("_", "")
+            if len(clean) > MAX_INT_DIGITS:
+                raise LexError(f"Integer literal exceeds {MAX_INT_DIGITS} digits", start_line, start_col)
             tokens.append(Token("INT", clean, start_line, start_col))
             continue
 
