@@ -138,7 +138,7 @@ class Z3TypeRegistry:
 
     def fresh_name(self, prefix: str) -> str:
         self._fresh_counter += 1
-        return f"{prefix}_{self._fresh_counter}"
+        return f"{prefix}!{self._fresh_counter}"
 
     def z3_sort(self, t: TypeNode) -> z3.SortRef:
         if isinstance(t, PrimitiveType):
@@ -303,13 +303,13 @@ def _abstract_mod_expr(expr: z3.ExprRef, fn_mod: z3.FuncDeclRef, cache: dict[int
         return cache[eid]
     if z3.is_quantifier(expr):
         # Skip nested quantifiers to avoid de Bruijn shifting complexity (still 100% sound)
-        if _contains_quantifier(expr.body()):
+        if expr.is_lambda() or _contains_quantifier(expr.body()):
             return expr
         body = _abstract_mod_expr(expr.body(), fn_mod, {})
         if body.eq(expr.body()):
             res = expr
         else:
-            vs = [z3.Const(f"_ab_{i}_{expr.var_name(i)}", expr.var_sort(i)) for i in range(expr.num_vars())]
+            vs = [z3.FreshConst(expr.var_sort(i)) for i in range(expr.num_vars())]
             inst = z3.substitute_vars(body, *reversed(vs))
             res = z3.ForAll(vs, inst) if expr.is_forall() else z3.Exists(vs, inst)
         cache[eid] = res
@@ -340,8 +340,7 @@ def z3_trunc_div(a: z3.ArithRef, b: z3.ArithRef, signed: bool) -> z3.ArithRef:
 def z3_trunc_rem(a: z3.ArithRef, b: z3.ArithRef, signed: bool) -> z3.ArithRef:
     if not signed:
         return a % b
-    q = z3_trunc_div(a, b, signed=True)
-    return a - b * q
+    return z3.If(a >= 0, a % b, -((-a) % b))
 
 
 # ---------------------------------------------------------------------------
@@ -392,8 +391,19 @@ def eval_spec_expr(
     types: dict[str, TypeNode],
     reg: Z3TypeRegistry,
     spec_fns: dict[str, SpecFnDecl],
+    checks: list[z3.BoolRef] | None = None,
 ) -> z3.ExprRef:
-    """Evaluate a pure specification expression into a Z3 expression."""
+    """Collect domain conditions with the same guards and binders as the expression."""
+    if checks is None:
+        checks = []
+
+    def evaluate(node, scope, old, ts, registry, functions, guard=None):
+        local = [] if guard is not None else checks
+        value = eval_spec_expr(node, scope, old, ts, registry, functions, local)
+        if guard is not None and local:
+            checks.append(z3.Implies(guard, z3.And(*local)))
+        return value
+
     if isinstance(expr, IntLit):
         return z3.IntVal(expr.value)
     if isinstance(expr, BoolLit):
@@ -401,19 +411,20 @@ def eval_spec_expr(
     if isinstance(expr, VarExpr):
         return env[expr.name]
     if isinstance(expr, OldExpr):
-        return eval_spec_expr(expr.expr, old_env, old_env, types, reg, spec_fns)
+        return evaluate(expr.expr, old_env, old_env, types, reg, spec_fns)
     if isinstance(expr, CastExpr):
-        return eval_spec_expr(expr.expr, env, old_env, types, reg, spec_fns)
+        return evaluate(expr.expr, env, old_env, types, reg, spec_fns)
     if isinstance(expr, UnaryOp):
-        v = eval_spec_expr(expr.operand, env, old_env, types, reg, spec_fns)
+        v = evaluate(expr.operand, env, old_env, types, reg, spec_fns)
         if expr.op == "-":
             return -v
         if expr.op == "!":
             return z3.Not(v)
         raise ValueError(f"Unknown unary op: {expr.op}")
     if isinstance(expr, BinOp):
-        l = eval_spec_expr(expr.left, env, old_env, types, reg, spec_fns)
-        r = eval_spec_expr(expr.right, env, old_env, types, reg, spec_fns)
+        l = evaluate(expr.left, env, old_env, types, reg, spec_fns)
+        guard = l if expr.op in ("&&", "==>") else z3.Not(l) if expr.op == "||" else None
+        r = evaluate(expr.right, env, old_env, types, reg, spec_fns, guard)
         op = expr.op
         if op == "+":
             return l + r
@@ -422,9 +433,11 @@ def eval_spec_expr(
         if op == "*":
             return l * r
         if op == "/":
-            return l / r
+            checks.append(r != 0)
+            return z3_trunc_div(l, r, True)
         if op == "%":
-            return l % r
+            checks.append(r != 0)
+            return z3_trunc_rem(l, r, True)
         if op == "==":
             return l == r
         if op == "!=":
@@ -448,18 +461,18 @@ def eval_spec_expr(
         arr_t = _expr_type(expr.target, types, reg.structs, spec_fns)
         assert isinstance(arr_t, ArrayType)
         info = reg.array_sort_info(arr_t)
-        arr_val = eval_spec_expr(expr.target, env, old_env, types, reg, spec_fns)
-        idx_val = eval_spec_expr(expr.index, env, old_env, types, reg, spec_fns)
+        arr_val = evaluate(expr.target, env, old_env, types, reg, spec_fns)
+        idx_val = evaluate(expr.index, env, old_env, types, reg, spec_fns)
         return z3.Select(info.data_acc(arr_val), idx_val)
     if isinstance(expr, FieldExpr):
         obj_t = _expr_type(expr.target, types, reg.structs, spec_fns)
         assert isinstance(obj_t, StructType)
         sinfo = reg.struct_sort_info(obj_t.name)
-        obj_val = eval_spec_expr(expr.target, env, old_env, types, reg, spec_fns)
+        obj_val = evaluate(expr.target, env, old_env, types, reg, spec_fns)
         return sinfo.accessors[expr.field](obj_val)
     if isinstance(expr, StructLit):
         sinfo = reg.struct_sort_info(expr.struct_name)
-        fmap = {fname: eval_spec_expr(fval, env, old_env, types, reg, spec_fns) for fname, fval in expr.fields}
+        fmap = {fname: evaluate(fval, env, old_env, types, reg, spec_fns) for fname, fval in expr.fields}
         return sinfo.ctor(*[fmap[f.name] for f in sinfo.decl.fields])
     if isinstance(expr, ArrayLit):
         at = expr.inferred_type
@@ -467,21 +480,23 @@ def eval_spec_expr(
         info = reg.array_sort_info(at)
         data = z3.K(z3.IntSort(), reg.default_value(at.elem))
         for i, el in enumerate(expr.elements):
-            data = z3.Store(data, z3.IntVal(i), eval_spec_expr(el, env, old_env, types, reg, spec_fns))
+            data = z3.Store(data, z3.IntVal(i), evaluate(el, env, old_env, types, reg, spec_fns))
         return info.ctor(data, z3.IntVal(len(expr.elements)))
     if isinstance(expr, CallExpr):
         if expr.callee == "len":
             arr_t = _expr_type(expr.args[0], types, reg.structs, spec_fns)
             assert isinstance(arr_t, ArrayType)
             info = reg.array_sort_info(arr_t)
-            arr_val = eval_spec_expr(expr.args[0], env, old_env, types, reg, spec_fns)
+            arr_val = evaluate(expr.args[0], env, old_env, types, reg, spec_fns)
             return info.len_acc(arr_val)
         if expr.callee in spec_fns:
             sfn = spec_fns[expr.callee]
-            arg_vals = [eval_spec_expr(a, env, old_env, types, reg, spec_fns) for a in expr.args]
+            arg_vals = [evaluate(a, env, old_env, types, reg, spec_fns) for a in expr.args]
             s_env = {p.name: v for p, v in zip(sfn.params, arg_vals)}
             s_types = {p.name: p.type_ann for p in sfn.params}
-            return eval_spec_expr(sfn.body, s_env, s_env, s_types, reg, spec_fns)
+            for req in sfn.requires:
+                checks.append(evaluate(req, s_env, s_env, s_types, reg, spec_fns))
+            return evaluate(sfn.body, s_env, s_env, s_types, reg, spec_fns)
         raise ValueError(f"Unsupported spec call: {expr.callee}")
     if isinstance(expr, QuantifierExpr):
         q_vars: list[z3.ExprRef] = []
@@ -496,7 +511,10 @@ def eval_spec_expr(
             q_env[bname] = qv
             q_old[bname] = qv
             q_types[bname] = btype
-        body_z3 = eval_spec_expr(expr.body, q_env, q_old, q_types, reg, spec_fns)
+        domains = []
+        body_z3 = eval_spec_expr(expr.body, q_env, q_old, q_types, reg, spec_fns, domains)
+        if domains:
+            checks.append(z3.ForAll(q_vars, z3.Implies(z3.And(*q_bounds), z3.And(*domains))))
         if expr.kind == "forall":
             if q_bounds:
                 body_z3 = z3.Implies(z3.And(*q_bounds), body_z3)
@@ -506,9 +524,9 @@ def eval_spec_expr(
                 body_z3 = z3.And(*q_bounds, body_z3)
             return z3.Exists(q_vars, body_z3)
     if isinstance(expr, IfExpr):
-        c = eval_spec_expr(expr.cond, env, old_env, types, reg, spec_fns)
-        t = eval_spec_expr(expr.then_expr, env, old_env, types, reg, spec_fns)
-        e = eval_spec_expr(expr.else_expr, env, old_env, types, reg, spec_fns)
+        c = evaluate(expr.cond, env, old_env, types, reg, spec_fns)
+        t = evaluate(expr.then_expr, env, old_env, types, reg, spec_fns, c)
+        e = evaluate(expr.else_expr, env, old_env, types, reg, spec_fns, z3.Not(c))
         return z3.If(c, t, e)
     raise TypeError(f"Unsupported spec expression: {expr!r}")
 
@@ -557,7 +575,7 @@ class Verifier:
         self.spec_fns: dict[str, SpecFnDecl] = {}
         self.fns: dict[str, FnDecl] = {}
         self.reg: Optional[Z3TypeRegistry] = None
-        self._current_fn: Optional[FnDecl] = None
+        self._current_fn: Optional[FnDecl | SpecFnDecl] = None
         self._old_env: dict[str, z3.ExprRef] = {}
         self._array_elem_axioms: list[z3.BoolRef] = []
         self._obligations: list[ProofObligation] = []
@@ -627,6 +645,11 @@ class Verifier:
             if not res.passed:
                 all_passed = False
 
+        for spec in self.spec_fns.values():
+            res = self._verify_function(spec)
+            if not res.passed:
+                fn_results.append(res)
+                all_passed = False
         return VerificationReport(passed=all_passed, functions=fn_results)
 
     def _find_fn_recursion_cycles(self) -> list[str]:
@@ -711,7 +734,7 @@ class Verifier:
     # Single-Function Verification
     # ------------------------------------------------------------------
 
-    def _verify_function(self, fn: FnDecl) -> FunctionVerificationResult:
+    def _verify_function(self, fn: FnDecl | SpecFnDecl) -> FunctionVerificationResult:
         assert self.reg is not None
         assert fn.body is not None
 
@@ -738,13 +761,18 @@ class Verifier:
 
         self._old_env = dict(env)
 
+        init_state = SymState(env=env, types=types, path_conds=path_conds, tracked=tracked)
         # Assume requires clauses
         for req in fn.requires:
-            req_z3 = eval_spec_expr(req, env, self._old_env, types, self.reg, self.spec_fns)
+            req_z3 = self._spec(init_state, req, env, self._old_env, types)
             path_conds.append(req_z3)
 
-        init_state = SymState(env=env, types=types, path_conds=path_conds, tracked=tracked)
-        end_states = self._exec_block(fn.body, [init_state])
+        if isinstance(fn, SpecFnDecl):
+            result = self._spec(init_state, fn.body, env, env, types)
+            self._check_ensures(init_state, result, fn.span)
+            end_states = []
+        else:
+            end_states = self._exec_block(fn.body, [init_state])
 
         # Void fallthrough postcondition check
         is_void = isinstance(fn.return_type, PrimitiveType) and fn.return_type.name == "void"
@@ -766,6 +794,14 @@ class Verifier:
             obligations_checked=len(self._obligations),
             failures=failures,
         )
+
+    def _spec(self, state, expr, env, old, types):
+        checks = []
+        value = eval_spec_expr(expr, env, old, types, self.reg, self.spec_fns, checks)
+        if checks:
+            self._add_obligation("spec_domain", "Undefined division, remainder or unmet spec precondition",
+                                 expr.span, z3.And(*checks), state)
+        return value
 
     def _add_obligation(
         self,
@@ -879,7 +915,7 @@ class Verifier:
             ens_state.tracked["result"] = (ret_val, self._current_fn.return_type)
 
         for idx, ens in enumerate(self._current_fn.ensures, start=1):
-            ens_z3 = eval_spec_expr(ens, ens_env, self._old_env, ens_types, self.reg, self.spec_fns)
+            ens_z3 = self._spec(ens_state, ens, ens_env, self._old_env, ens_types)
             self._add_obligation(
                 rule="postcondition",
                 message=f"Postcondition #{idx} of '{self._current_fn.name}' may not hold",
@@ -959,7 +995,7 @@ class Verifier:
             return self._exec_while(stmt, state)
 
         if isinstance(stmt, AssertStmt):
-            cond_z3 = eval_spec_expr(stmt.expr, state.env, self._old_env, state.types, self.reg, self.spec_fns)
+            cond_z3 = self._spec(state, stmt.expr, state.env, self._old_env, state.types)
             self._add_obligation(
                 rule="assert",
                 message="Assertion may fail",
@@ -1050,18 +1086,12 @@ class Verifier:
                 self._collect_mut_call_args(s.value, out)
 
     def _collect_mut_call_args(self, expr: Expr, out: set[str]) -> None:
+        # Only direct calls at statement boundaries can have effects.
+        # TypeChecker rejects all nested effects before symbolic execution.
         if isinstance(expr, CallExpr) and expr.callee in self.fns:
-            fn = self.fns[expr.callee]
-            for arg, param in zip(expr.args, fn.params):
+            for arg, param in zip(expr.args, self.fns[expr.callee].params):
                 if param.mutable and isinstance(arg, VarExpr):
                     out.add(arg.name)
-            for a in expr.args:
-                self._collect_mut_call_args(a, out)
-        elif isinstance(expr, BinOp):
-            self._collect_mut_call_args(expr.left, out)
-            self._collect_mut_call_args(expr.right, out)
-        elif isinstance(expr, UnaryOp):
-            self._collect_mut_call_args(expr.operand, out)
 
     def _root_var(self, target: Expr) -> Optional[str]:
         if isinstance(target, VarExpr):
@@ -1100,7 +1130,7 @@ class Verifier:
 
         # 1. Check loop invariants on entry
         for idx, inv in enumerate(stmt.invariants, start=1):
-            inv_entry = eval_spec_expr(inv, state.env, self._old_env, state.types, self.reg, self.spec_fns)
+            inv_entry = self._spec(state, inv, state.env, self._old_env, state.types)
             self._add_obligation(
                 rule="loop_invariant_entry",
                 message=f"Loop invariant #{idx} may not hold on loop entry",
@@ -1127,7 +1157,7 @@ class Verifier:
         # 3. Check decreases >= 0 at start of arbitrary iteration
         d_before: Optional[z3.ExprRef] = None
         if stmt.decreases is not None:
-            d_before = eval_spec_expr(stmt.decreases, iter_state.env, self._old_env, iter_state.types, self.reg, self.spec_fns)
+            d_before = self._spec(iter_state, stmt.decreases, iter_state.env, self._old_env, iter_state.types)
             self._add_obligation(
                 rule="loop_decreases_nonneg",
                 message="Loop termination measure 'decreases' may be negative while loop condition holds",
@@ -1144,7 +1174,7 @@ class Verifier:
             if end_st.returned:
                 continue
             for idx, inv in enumerate(stmt.invariants, start=1):
-                inv_after = eval_spec_expr(inv, end_st.env, self._old_env, end_st.types, self.reg, self.spec_fns)
+                inv_after = self._spec(end_st, inv, end_st.env, self._old_env, end_st.types)
                 self._add_obligation(
                     rule="loop_invariant_preserve",
                     message=f"Loop invariant #{idx} may not be preserved by loop body",
@@ -1153,7 +1183,7 @@ class Verifier:
                     state=end_st,
                 )
             if stmt.decreases is not None and d_before is not None:
-                d_after = eval_spec_expr(stmt.decreases, end_st.env, self._old_env, end_st.types, self.reg, self.spec_fns)
+                d_after = self._spec(end_st, stmt.decreases, end_st.env, self._old_env, end_st.types)
                 self._add_obligation(
                     rule="loop_decreases_strict",
                     message="Loop termination measure 'decreases' does not strictly decrease on every iteration",
@@ -1285,7 +1315,7 @@ class Verifier:
                         state=state,
                         extra_conds=ec + [r != 0],
                     )
-                return z3_trunc_div(l, r, signed=signed) if op == "/" else z3_trunc_rem(l, r, signed=signed)
+                return z3_trunc_div(l, r, True) if op == "/" else z3_trunc_rem(l, r, True)
 
             if op == "==":
                 return l == r

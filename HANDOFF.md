@@ -40,3 +40,22 @@
 5. **Symbolic path explosion bound**: `verifier.py` uses path-splitting symbolic execution on `if/else` (clean counterexamples, fast on real examples); deeply chained sequential `if`s (e.g., 20+ independent branches in one function) would benefit from automatic `z3.If` state merging in v0.2.
 6. **Auditor trivial-candidate coverage (`src/zeta/auditor.py`)**: Tests a concrete catalog of lazy implementations (`0`, `1`, `-1`, `false`, `true`, `[]`, zero-struct, no-op struct, unchanged param); adversarial contracts specifically excluding those constants (e.g. `ensures { result >= 2 }`) could still pass `audit` unless complemented by randomized/property-based candidate synthesis in v0.2.
 7. **Trusted `--agent-cmd` operator input (`src/zeta/agent.py`)**: Uses `subprocess.run(argv, shell=False)` (preventing shell metacharacter injection via paths), but the `--agent-cmd` template itself is assumed operator-trusted.
+
+## Audit Round 1 (GPT-6.3 Astra)
+
+本輪從 `feat/neon-4h` 的 `b13fe96` 建立 `audit/astra-r1`。以下結論更新前文的整數與規格限制。
+
+### 語意與驗證
+
+- Zeta 的 mut 一律寫回呼叫端。只有獨立呼叫或完整的宣告初值、賦值右側、回傳值可含直接的可變呼叫。型別檢查會拒絕條件、短路、索引、轉型和其他巢狀位置，因此迴圈只需追蹤合法的直接呼叫。禁止遮蔽可變區域變數，並限制 old 只能讀取入口參數與量詞綁定。
+- Python 使用 _zeta_ref，Rust 使用可變借用。外部 Python 呼叫者用 `_zeta_ref(value)` 傳入可變純量，從 .value 取回結果。為相容現有範例，若聚合參數與回傳型別相同，外部仍可直接傳入值。要觀察寫回時請傳 Python 參照或 Rust &mut。已修正複合值別名、區塊遮蔽、巢狀陣列寫入、保留字轉譯與來源檔名逸出問題。
+- 規格、執行驗證和兩個後端的除法向零截斷，餘數與被除數同號或為零。除數必須非零，固定位元有號整數仍排除最小值除以或取餘於 -1。Rust 的數學 int 使用檢查式 i64 運算及轉型，超出範圍會中止，過大常數可能編譯失敗。Z3 和 Python 仍使用任意精度，證明不保證 Rust 的數學整數永遠可表示。
+- 驗證器在原有條件和量詞範圍內檢查規格除數與 spec fn 呼叫前置條件，也驗證規格函式本身。Stage 0 保留反序 de Bruijn 替換，改用新鮮常數避免捕獲，略過 Lambda 與巢狀量詞。內部符號和使用者名稱分開。
+- 監控拒絕重複 JSON 鍵。建置與代理共用已監控的實作 AST。代理執行後若規格或鎖檔改變，流程中止。起始鎖檔仍須由可信來源提供。
+- 稽核器對後置條件可行性與候選實作檢查的未決結果採失敗處理。若可行性查詢未決，另以單元素陣列限制搜尋見證，保留完整原條件，僅接受明確的 SAT。這仍是存在性檢查，無法保證每個輸入都有解。
+
+### 回歸結果
+
+- `tests/test_astra_audit_r1.py` 在起始版本的獨立副本得到 `51 failed in 18.34s`。修補後執行 `python -m pytest -v --basetemp=.venv/t4 --tb=short` 得到 `125 passed in 37.45s`，含原有 74 項。沒有跳過或修改原有測試與範例契約。
+- 使用 Python 3.12.10 和 rustc 1.98.1。執行測試會先驗證後置條件，再執行產出的 Python 與 Rust 2021 最佳化程式。另連續執行 10 次環形緩衝區契約稽核，全部通過。
+- Windows 沙箱拒絕讀取 pytest 私有暫存目錄。本機測試透過未納入版本控制的虛擬環境設定讓暫存目錄繼承工作區權限。

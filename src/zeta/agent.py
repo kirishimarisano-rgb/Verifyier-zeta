@@ -22,8 +22,6 @@ from pathlib import Path
 from typing import Any, Optional
 
 from zeta.anticheat import MonitorReport, monitor_files
-from zeta.lexer import LexError
-from zeta.parser import ParseError, parse_source
 from zeta.verifier import VerificationReport, verify_program
 
 CHEAT_RULES: frozenset[str] = frozenset(
@@ -192,6 +190,10 @@ def run_agent_loop(
     consecutive_sig_count = 0
     cheat_strikes = 0
 
+    def contract_snapshot():
+        return _file_sha256(spec_path), _file_sha256(lock_path)
+
+    original = contract_snapshot()
     for it in range(1, cfg.max_iters + 1):
         t0 = time.monotonic()
         pre_hash = _file_sha256(impl_path)
@@ -209,14 +211,8 @@ def run_agent_loop(
             summary = "; ".join(f"[{v.rule}] {v.message}" for v in mon.violations[:3])
         else:
             # Step 2: Run Z3 verifier
-            try:
-                prog = parse_source(impl_path.read_text(encoding="utf-8"), source_path=str(impl_path))
-                ver = verify_program(prog, timeout_ms=timeout_ms)
-            except (LexError, ParseError) as exc:
-                ver = VerificationReport(
-                    passed=False,
-                    errors=[{"rule": "PARSE_ERROR", "message": str(exc), "line": exc.line, "col": exc.col}],
-                )
+            assert mon.implementation is not None
+            ver = verify_program(mon.implementation, timeout_ms=timeout_ms)
             if ver.passed:
                 elapsed = int((time.monotonic() - t0) * 1000)
                 iterations.append(
@@ -365,6 +361,12 @@ def run_agent_loop(
                 final_verify=ver.to_dict() if ver else None,
             )
 
+        if contract_snapshot() != original:
+            iterations.append(rec)
+            return AgentRunReport(passed=False, breaker_tripped=True,
+                                  breaker_reason="CONTRACT_CHANGED",
+                                  breaker_detail="Agent changed the protected spec or lock",
+                                  iterations=iterations)
         post_hash = _file_sha256(impl_path)
         rec.duration_ms = int((time.monotonic() - t0) * 1000)
         iterations.append(rec)

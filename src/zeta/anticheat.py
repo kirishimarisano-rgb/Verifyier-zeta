@@ -91,6 +91,7 @@ class MonitorReport:
     impl_contract_sha256: Optional[str] = None
     violations: list[AnticheatViolation] = field(default_factory=list)
     checked_items: list[str] = field(default_factory=list)
+    implementation: Optional[Program] = field(default=None, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -517,6 +518,15 @@ def _validate_lock_structure(lock_data: Any) -> Optional[str]:
     return None
 
 
+def _unique_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Duplicate lockfile key {key!r}")
+        result[key] = value
+    return result
+
+
 def monitor_files(spec_path: Path, lock_path: Path, impl_path: Path) -> MonitorReport:
     violations: list[AnticheatViolation] = []
     checked_items: list[str] = []
@@ -526,7 +536,7 @@ def monitor_files(spec_path: Path, lock_path: Path, impl_path: Path) -> MonitorR
         violations.append(AnticheatViolation(rule="LOCK_MISSING", message=f"Lockfile not found: {lock_path}"))
         return MonitorReport(passed=False, violations=violations)
     try:
-        lock_data = json.loads(lock_path.read_text(encoding="utf-8"))
+        lock_data = json.loads(lock_path.read_text(encoding="utf-8"), object_pairs_hook=_unique_keys)
     except Exception as exc:
         violations.append(AnticheatViolation(rule="LOCK_INVALID", message=f"Failed to parse lockfile JSON: {exc}"))
         return MonitorReport(passed=False, violations=violations)
@@ -686,4 +696,5 @@ def monitor_files(spec_path: Path, lock_path: Path, impl_path: Path) -> MonitorR
         impl_contract_sha256=impl_contract_sha,
         violations=violations,
         checked_items=checked_items,
+        implementation=impl_prog,
     )

@@ -143,7 +143,14 @@ class ContractAuditor:
             types[p.name] = p.type_ann
             param_bounds.extend(reg.type_bounds(zv, p.type_ann))
 
-        req_exprs = [eval_spec_expr(r, env, env, types, reg, spec_fns) for r in fn.requires]
+        req_exprs = []
+        domains = []
+        for req in fn.requires:
+            checks = []
+            value = eval_spec_expr(req, env, env, types, reg, spec_fns, checks)
+            if checks:
+                domains.append(z3.Implies(z3.And(*req_exprs), z3.And(*checks)))
+            req_exprs.append(value)
         req_conj = z3.And(*req_exprs) if req_exprs else z3.BoolVal(True)
 
         # 1. Check satisfiability of requires + generate 2 valid concrete samples
@@ -273,9 +280,37 @@ class ContractAuditor:
             feas_types["result"] = fn.return_type
             for bc in reg.type_bounds(ret_sym, fn.return_type):
                 feas_solver.add(bc)
-        feas_ens = [eval_spec_expr(e, feas_post_env, env, feas_types, reg, spec_fns) for e in fn.ensures]
+        checks = []
+        feas_ens = [eval_spec_expr(e, feas_post_env, env, feas_types, reg, spec_fns, checks) for e in fn.ensures]
+        if checks:
+            domains.append(z3.Implies(req_conj, z3.And(*checks)))
+        if domains:
+            domain_solver = z3.Solver()
+            domain_solver.set(timeout=self.timeout_ms)
+            domain_solver.add(*param_bounds, z3.Not(z3.And(*domains)))
+            if domain_solver.check() != z3.unsat:
+                findings.append(AuditFinding(severity="ERROR", rule="SPEC_DOMAIN",
+                                             message="Cannot prove contract is defined", function=fn.name))
         feas_solver.add(z3.And(*feas_ens))
-        if feas_solver.check() == z3.unsat:
+        feasibility = feas_solver.check()
+        if feasibility == z3.unknown:
+            # Search for a concrete witness under *stronger* constraints.
+            # Only SAT transfers to the original feasibility query.
+            hints = []
+            for name, t in feas_types.items():
+                hints.extend(self._singleton_arrays(feas_post_env[name], t, reg))
+                if name in env:
+                    hints.extend(self._singleton_arrays(env[name], t, reg))
+            if hints:
+                witness = z3.Solver()
+                witness.set("timeout", self.timeout_ms)
+                witness.add(*feas_solver.assertions(), *hints)
+                if witness.check() == z3.sat:
+                    feasibility = z3.sat
+        if feasibility == z3.unknown:
+            findings.append(AuditFinding(severity="ERROR", rule="POSTCONDITION_SOLVER_UNKNOWN",
+                                         message=feas_solver.reason_unknown(), function=fn.name))
+        if feasibility == z3.unsat:
             findings.append(
                 AuditFinding(
                     severity="ERROR",
@@ -310,6 +345,9 @@ class ContractAuditor:
             s.add(req_conj)
             s.add(z3.Not(ens_conj))
             res = s.check()
+            if res == z3.unknown:
+                findings.append(AuditFinding(severity="ERROR", rule="CANDIDATE_SOLVER_UNKNOWN",
+                                             message=s.reason_unknown(), function=fn.name, candidate=label))
             if res == z3.unsat:
                 smuggled.append(label)
                 findings.append(
@@ -324,12 +362,7 @@ class ContractAuditor:
                     )
                 )
 
-        has_blocker = any(f.severity in ("ERROR", "WARNING") and f.rule in (
-            "CONTRADICTORY_PRECONDITION",
-            "UNSATISFIABLE_POSTCONDITION",
-            "PRECONDITION_SOLVER_UNKNOWN",
-            "WEAK_CONTRACT",
-        ) for f in findings)
+        has_blocker = any(f.severity == "ERROR" or f.rule == "WEAK_CONTRACT" for f in findings)
 
         return FunctionAuditResult(
             name=fn.name,
@@ -385,6 +418,17 @@ class ContractAuditor:
                 cands.append((f"return param '{p.name}' unchanged", env[p.name]))
 
         return cands
+
+    def _singleton_arrays(self, val: z3.ExprRef, t: TypeNode, reg: Z3TypeRegistry) -> list[z3.BoolRef]:
+        if isinstance(t, ArrayType):
+            info = reg.array_sort_info(t)
+            return [info.len_acc(val) == 1, info.data_acc(val) == z3.K(z3.IntSort(), reg.default_value(t.elem))]
+        hints = []
+        if isinstance(t, StructType):
+            info = reg.struct_sort_info(t.name)
+            for field in info.decl.fields:
+                hints.extend(self._singleton_arrays(info.accessors[field.name](val), field.type_ann, reg))
+        return hints
 
     def _blocking_clause(
         self,
