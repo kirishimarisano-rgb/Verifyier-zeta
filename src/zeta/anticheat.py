@@ -584,8 +584,10 @@ def monitor_files(
     if cases is not None and golden is None:
         violations.append(AnticheatViolation(rule="CASES_NOT_LOCKED", message="The lockfile records no golden cases; run zeta lock --cases first"))
     elif cases is not None and cases.lock_entry() != golden:
+        difference = (f"expected {golden['count']} case(s), got {len(cases.cases)}" if len(cases.cases) != golden["count"]
+                      else "same number of cases, different content")
         violations.append(AnticheatViolation(
-            rule="CASES_LOCK_MISMATCH", message=f"Golden cases do not match the lockfile (expected {golden['count']} cases, got {len(cases.cases)})",
+            rule="CASES_LOCK_MISMATCH", message=f"Golden cases do not match the lockfile: {difference} (case file or lockfile was modified)",
             expected_sha256=golden["sha256"], actual_sha256=cases.sha256))
 
     # 2. Parse spec

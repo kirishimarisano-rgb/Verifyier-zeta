@@ -125,5 +125,5 @@ src/zeta/
 docs/            # zeta-lang.md: language cheat sheet, executed by the tests
 examples/        # 5 verified specs, lockfiles, and implementations; golden cases for order_settlement
 prompts/         # Role prompts: spec interviewer, implementer, security auditor
-tests/           # 540 pytest tests (functional, bug-injection, rustc execution, red-team, plugins)
+tests/           # 558 pytest tests (functional, bug-injection, rustc execution, red-team, plugins)
 ```

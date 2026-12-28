@@ -388,7 +388,7 @@ assert x.value == 6
 - `forbid_result`：一個錯誤答案。不論 `mut` 後態是什麼，合約都必須拒絕它。只想記錄錯誤答案時，可以省略另外兩項。
 - `reject`：輸入違反 `requires`；或是函式一定回傳 `false`，而且所有 `mut` 參數維持不變。寫了 `"expected_result": false` 就只接受後者。
 - 整數、布林、struct、陣列分別對應 JSON 的整數、`true`／`false`、物件、陣列。不接受小數、多餘的欄位、缺少的欄位與超出型別範圍的數字。
-- `zeta lock --cases` 會把案例的雜湊寫進鎖檔。之後 `monitor` 或 `build` 帶 `--cases` 時，內容不同就得到 `CASES_LOCK_MISMATCH`，鎖檔沒有案例則是 `CASES_NOT_LOCKED`。調整排版或順序不影響雜湊。
+- `zeta lock --cases` 會把案例的數量與雜湊寫進鎖檔。之後 `monitor` 或 `build` 帶 `--cases` 時，任一項不同就得到 `CASES_LOCK_MISMATCH`，鎖檔沒有案例則是 `CASES_NOT_LOCKED`。調整排版或順序不影響雜湊。
 
 ### 建置插件
 
@@ -419,9 +419,15 @@ assert x.value == 6
 
 | 失敗原因 | 規則 |
 |---|---|
+| 選項組合或插件名稱不合法，整個指令不會執行 | `PLUGIN_CONFIG_INVALID` |
 | 指令寫錯、無法啟動 | `PLUGIN_CMD_INVALID`、`PLUGIN_LAUNCH_FAILED` |
 | 逾時、非零結束、輸出不合格式 | `PLUGIN_TIMEOUT`、`PLUGIN_NONZERO_EXIT`、`PLUGIN_BAD_OUTPUT` |
 | 改動輸入檔或輸出檔 | `INPUT_CHANGED`、`PLUGIN_WROTE_OUTPUT` |
+| 輸出路徑已存在，但無法讀取或不是一般檔案（例如資料夾、符號連結），插件不會執行 | `PLUGIN_OUTPUT_UNREADABLE` |
+| 回報 `FAIL`，但沒有列出任何 `ERROR` | `PLUGIN_REPORTED_FAIL` |
+| 內建插件當機，或回傳的不是發現清單 | `PLUGIN_CRASHED`、`PLUGIN_BAD_RESULT` |
+
+前面的關卡已經失敗時，還沒執行的插件會記為 `SKIPPED`，並附上 `PLUGIN_SKIPPED` 說明原因。
 
 啟用任何插件後，`--json` 會多出 `plugins`：每個插件的 `name`、`status`（`PASS`、`FAIL`、`SKIPPED`）、`findings` 與 `details`。`audit` 和 `verify` 另有 `core_status`，表示核心自己的判定。
 

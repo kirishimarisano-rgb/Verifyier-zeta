@@ -207,3 +207,18 @@ Windows 防毒軟體可能把剛編譯的執行檔關進沙箱，使原生測試
 
 - Windows、Python 3.12.10、Z3 5.5.0、rustc 1.98.1。設定 `PYTHONPATH` 指向本工作區的 `src`。預設 pytest 暫存路徑遭拒，改用 `python -m pytest -v --basetemp=.venv/r3full`，結果為 `553 passed in 114.90s`。新增的 13 項測試都在 `tests/test_astra_audit_r3.py`，包含實際執行 Python 和 rustc 編譯的程式。
 - 另以臨時差分程式比對兩個後端與 Z3，各 213 筆結果一致。涵蓋長度 0 至 4、元素為 -1、0、1 的所有陣列，以及 -10 到 10 和 i64 兩端的純量，檢查鏈式量詞界限、巢狀 spec fn、固定寬度量詞、轉型、負數除法與餘數。抽樣結果不能證明所有輸入等價，超過步數或 Rust 算術範圍時守衛仍會保守拒絕。
+
+### Round 3 複驗與後續修正 (Claude Opus)
+
+`feat/v0.2-plugins` 已快轉納入 `b3bb2a6`。逐一還原該 commit 的程式修改，`tests/test_astra_audit_r3.py` 每次都會失敗（只改註解的一處除外）。之後修正三個小問題：
+
+- `CASES_LOCK_MISMATCH` 在案例數相同時改為說明「數量相同、內容不同」。原本會顯示 `expected 14 cases, got 14`。
+- 還原輸出檔時一併還原檔案權限。原本在 Linux 上 `0755` 會變成 `0644`。寫回期間檔案只有擁有者能讀寫。
+- `docs/zeta-lang.md` 補上 `PLUGIN_OUTPUT_UNREADABLE` 與另外 5 條漏寫的插件規則。新增測試會比對原始碼中的 `PLUGIN_*` 規則是否都寫在說明書裡。
+
+驗證：
+
+- 完整測試分成四份平行執行，共 **558 passed**，零跳過（Windows 11、Python 3.12.10、rustc 1.98.1）。新增 5 項，都在 `tests/test_astra_audit_r3.py`；既有測試的內容沒有修改。
+- WSL Ubuntu（Z3 以替身取代）：改寫、換成符號連結、換成 FIFO、權限設為 `000` 之後，內容與權限都還原。完整 pytest 仍未在 Linux 上執行過。
+
+已知限制：外部插件只改輸出檔的權限、不改內容時，不會被判為失敗，權限也不會還原。

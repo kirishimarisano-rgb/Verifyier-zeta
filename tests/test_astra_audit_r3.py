@@ -1,7 +1,9 @@
 """Audit round 3. Reuse the v0.2 integration fixtures without changing their tests."""
 import hashlib
 import json
+import re
 import subprocess
+from pathlib import Path
 
 import pytest
 import z3
@@ -167,3 +169,46 @@ def test_receipt_rejects_nonfinite_plugin_evidence():
 def test_receipt_escapes_surrogates():
     doc = {"message": "a\ud800b\u4e2d"}
     assert json.loads(to_json(doc).encode("utf-8")) == doc
+
+
+# Follow-up to round 3 (Claude Opus)
+
+def test_case_mismatch_message_names_the_real_difference(tmp_path):
+    spec, lock, impl = project(tmp_path)
+    one = dict(name="one", function="step", inputs={"x": 1}, expect="accept", expected_result=2)
+    two = dict(name="two", function="step", inputs={"x": 2}, expect="accept", expected_result=3)
+    entry = load_cases(write_cases(tmp_path, [one])).lock_entry()
+    lock_spec_file(spec, before_write=lambda *_: {"golden_cases": entry})
+
+    def message(*cases):
+        violation, = monitor_files(spec, lock, impl, load_cases(write_cases(tmp_path, list(cases)))).violations
+        assert violation.rule == "CASES_LOCK_MISMATCH"
+        return violation.message
+
+    edited = message(two)
+    assert "same number of cases, different content" in edited and "expected" not in edited
+    assert "expected 1 case(s), got 2" in message(one, two)
+
+
+@pytest.mark.parametrize("mode", [0o755, 0o600, 0o444])
+def test_plugin_rollback_keeps_permissions(tmp_path, mode):
+    # Windows only stores the read-only bit, so 0o444 is the case that matters there.
+    path = tmp_path / "out.py"
+    path.write_bytes(b"old")
+    path.chmod(mode)
+    before = path.stat().st_mode
+    command = external(tmp_path, f"p = Path({str(path)!r})\np.chmod(0o666)\np.write_bytes(b'evil')\n" + PASS_PLUGIN)
+    session = PluginSession(PluginConfig(external=(command,)), "build", {}, outputs=[path])
+    session.run_external_plugins(parse_source("fn f() ensures { true; };"), {})
+    finding, = findings(session)
+    assert not session.passed and finding.rule == "PLUGIN_WROTE_OUTPUT" and "undone" in finding.message
+    assert path.read_bytes() == b"old" and path.stat().st_mode == before
+
+
+def test_documented_plugin_rules_are_complete():
+    root = Path(__file__).resolve().parents[1]
+    manual = (root / "docs" / "zeta-lang.md").read_text(encoding="utf-8")
+    rules = {rule for path in (root / "src" / "zeta").glob("*.py")
+             for rule in re.findall(r'"(PLUGIN_[A-Z_]+)"', path.read_text(encoding="utf-8"))}
+    assert "PLUGIN_OUTPUT_UNREADABLE" in rules
+    assert not {rule for rule in rules if f"`{rule}`" not in manual}
