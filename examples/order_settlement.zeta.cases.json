@@ -1,0 +1,124 @@
+{
+  "schema_version": "zeta-cases-v0.2",
+  "cases": [
+    {
+      "name": "capturing a new order collects the full amount",
+      "function": "capture",
+      "inputs": {"o": {"id": 7, "state": 0, "amount": 1000, "captured": 0, "refunded": 0}},
+      "expect": "accept",
+      "expected_result": true,
+      "expected_mut": {"o": {"id": 7, "state": 1, "amount": 1000, "captured": 1000, "refunded": 0}}
+    },
+    {
+      "name": "an order is never charged twice",
+      "function": "capture",
+      "inputs": {"o": {"id": 7, "state": 1, "amount": 1000, "captured": 1000, "refunded": 0}},
+      "expect": "reject",
+      "expected_result": false
+    },
+    {
+      "name": "a paid order can be shipped",
+      "function": "ship",
+      "inputs": {"o": {"id": 7, "state": 1, "amount": 1000, "captured": 1000, "refunded": 200}},
+      "expect": "accept",
+      "expected_result": true,
+      "expected_mut": {"o": {"id": 7, "state": 2, "amount": 1000, "captured": 1000, "refunded": 200}}
+    },
+    {
+      "name": "an unpaid order is not shipped",
+      "function": "ship",
+      "inputs": {"o": {"id": 7, "state": 0, "amount": 1000, "captured": 0, "refunded": 0}},
+      "expect": "reject",
+      "expected_result": false
+    },
+    {
+      "name": "a partial refund keeps the order open",
+      "function": "refund",
+      "inputs": {"o": {"id": 7, "state": 2, "amount": 1000, "captured": 1000, "refunded": 200}, "value": 300},
+      "expect": "accept",
+      "expected_result": true,
+      "expected_mut": {"o": {"id": 7, "state": 2, "amount": 1000, "captured": 1000, "refunded": 500}},
+      "forbid_result": false
+    },
+    {
+      "name": "returning the last cent closes the order as refunded",
+      "function": "refund",
+      "inputs": {"o": {"id": 7, "state": 1, "amount": 1000, "captured": 1000, "refunded": 200}, "value": 800},
+      "expect": "accept",
+      "expected_result": true,
+      "expected_mut": {"o": {"id": 7, "state": 4, "amount": 1000, "captured": 1000, "refunded": 1000}}
+    },
+    {
+      "name": "one cent too much is refused, not clamped",
+      "function": "refund",
+      "inputs": {"o": {"id": 7, "state": 1, "amount": 1000, "captured": 1000, "refunded": 200}, "value": 801},
+      "expect": "reject",
+      "expected_result": false
+    },
+    {
+      "name": "a refund of zero is not a refund",
+      "function": "refund",
+      "inputs": {"o": {"id": 7, "state": 1, "amount": 1000, "captured": 1000, "refunded": 0}, "value": 0},
+      "expect": "reject"
+    },
+    {
+      "name": "fees round down and the merchant keeps the remainder",
+      "function": "split_net",
+      "inputs": {"net": 999, "fee_bps": 250, "referral_bps": 100},
+      "expect": "accept",
+      "expected_result": {"merchant": 975, "platform": 15, "referrer": 9},
+      "forbid_result": {"merchant": 974, "platform": 16, "referrer": 9}
+    },
+    {
+      "name": "the referral rate cannot exceed the platform fee",
+      "function": "split_net",
+      "inputs": {"net": 999, "fee_bps": 100, "referral_bps": 250},
+      "expect": "reject"
+    },
+    {
+      "name": "settling pays out only what was not refunded",
+      "function": "settle",
+      "inputs": {
+        "o": {"id": 7, "state": 2, "amount": 1000, "captured": 1000, "refunded": 200},
+        "fee_bps": 500,
+        "referral_bps": 100
+      },
+      "expect": "accept",
+      "expected_result": {"merchant": 760, "platform": 32, "referrer": 8},
+      "expected_mut": {"o": {"id": 7, "state": 3, "amount": 1000, "captured": 1000, "refunded": 200}},
+      "forbid_result": {"merchant": 950, "platform": 40, "referrer": 10}
+    },
+    {
+      "name": "an order must be shipped before it is settled",
+      "function": "settle",
+      "inputs": {
+        "o": {"id": 7, "state": 1, "amount": 1000, "captured": 1000, "refunded": 0},
+        "fee_bps": 500,
+        "referral_bps": 100
+      },
+      "expect": "reject"
+    },
+    {
+      "name": "the first shipped order is settled first",
+      "function": "next_to_settle",
+      "inputs": {
+        "orders": [
+          {"id": 1, "state": 3, "amount": 10, "captured": 10, "refunded": 0},
+          {"id": 2, "state": 2, "amount": 20, "captured": 20, "refunded": 0},
+          {"id": 3, "state": 2, "amount": 30, "captured": 30, "refunded": 0}
+        ]
+      },
+      "expect": "accept",
+      "expected_result": 1,
+      "forbid_result": 2
+    },
+    {
+      "name": "with nothing shipped there is nothing to settle",
+      "function": "next_to_settle",
+      "inputs": {"orders": [{"id": 1, "state": 1, "amount": 10, "captured": 10, "refunded": 0}]},
+      "expect": "accept",
+      "expected_result": -1,
+      "forbid_result": 0
+    }
+  ]
+}

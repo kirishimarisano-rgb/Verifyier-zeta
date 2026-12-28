@@ -1,4 +1,4 @@
-# Verifyier-zeta (v0.1)
+# Verifyier-zeta (v0.2)
 
 A mini Rust-like formal verification language (**Zeta**, `.zeta` / `.zeta.spec`) built on **Python 3.12 + Z3**, featuring:
 
@@ -8,6 +8,7 @@ A mini Rust-like formal verification language (**Zeta**, `.zeta` / `.zeta.spec`)
 - **Z3 Mathematical Verifier** (`verifier.py`): Automatically proves absence of div/mod by zero, signed `MIN / -1` overflow, fixed-width integer overflow (`+`, `-`, `*`, unary `-`, narrowing `as` casts), array read/write out-of-bounds, loop invariant entry/preservation, mandatory `decreases` termination, callee preconditions, `assert`, and `ensures`, emitting concrete Z3 counterexamples on failure. Contracts must be well defined too: an out-of-range index, zero divisor, narrowing cast or unmet `spec fn` precondition inside a specification is an error unless an earlier clause or guard rules it out.
 - **Contract Auditor** (`auditor.py`): Detects contradictory `requires` (including those of a `spec fn`), infeasible `ensures` and undefined contract expressions, generates 2 valid + 2 invalid concrete inputs, and rejects overly loose specs by trying lazy implementations (`false`, `true`, `[]`, zero-struct, no-op, unchanged param) and searching for **any** constant that satisfies `ensures` on every valid input.
 - **Verified-Only Code Generator** (`codegen.py`): `zeta build --target python|rust` emits executable Python 3.12 or Rust ONLY after both `monitor` and `verify` pass (no bypass flag), with optional `--compile-check` via `rustc`. If the target compiler rejects the code, no file is written. User names may collide with anything in the target language (`struct Vec`, `struct std`, `fn drop`, a parameter named like a function).
+- **Plugin Bus** (`registry.py`, `plugins.py`): opt-in checks that can only make a verdict stricter. Contract plugins find unlocked fields, ambiguous outcomes and disagreement with hand-written golden cases. Build plugins add runtime entry guards and a verification receipt. External plugins run as subprocesses. Without plugin options nothing changes, including the speed.
 - **Model-Agnostic Agent Dispatch & Circuit Breaker** (`agent.py`): `zeta run-agent` orchestrates any external agent CLI with automatic trip conditions (`CHEAT_ATTEMPT_TRIP`, `REPEATED_FAILURE_SIGNATURE`, `NO_PROGRESS_DIFF`, `OSCILLATION_DETECTED`, `MAX_ITERS_EXCEEDED`, `CONTRACT_CHANGED`, `AGENT_TIMEOUT`, `AGENT_NONZERO_EXIT`, `AGENT_LAUNCH_FAILED`, `AGENT_CMD_INVALID`).
 
 ## Quickstart
@@ -48,6 +49,38 @@ zeta run-agent --spec examples/bank_transfer.zeta.spec \
                --agent-cmd 'python my_agent.py --feedback "{feedback_json}" --impl "{impl_file}"'
 ```
 
+### Plugins
+
+```bash
+# Before locking: unlocked fields, ambiguous outcomes and golden cases
+zeta audit examples/order_settlement.zeta.spec --profile deep --cases examples/order_settlement.zeta.cases.json
+
+# Lock the contract together with the fingerprint of its golden cases
+zeta lock my.zeta.spec --profile deep --cases my.zeta.cases.json
+
+# Build with runtime entry guards (checked_<fn>) and a receipt
+zeta build --spec examples/order_settlement.zeta.spec \
+           --lock examples/order_settlement.zeta.lock.json \
+           --impl examples/order_settlement.zeta \
+           --target python -o build/order.py \
+           --plugin boundary-guard --receipt build/order.receipt.json --receipt-md build/order.receipt.md
+
+# Ask your own checker as well: JSON snapshot on stdin, JSON verdict on stdout, no shell
+zeta audit my.zeta.spec --external-plugin 'python my_check.py'
+```
+
+| Plugin | Commands | Blocks when |
+|---|---|---|
+| `frame-check` | audit, lock, verify, build | A field of a `mut` parameter may end with two different values for the same input. Shows both |
+| `ambiguity-check` | audit, lock, verify, build | One input has two legal outcomes. Shows both |
+| `golden-cases` (`--cases`) | audit, lock, build | The contract disagrees with an example a person wrote down, for example because `<` and `>` were swapped |
+| `boundary-guard` | build | A `requires` clause cannot be checked at run time. Otherwise adds `checked_<fn>`: `ValueError` in Python, `Err` in Rust |
+| `receipt` (`--receipt`) | build | Never by itself. Records hashes, proof counts, plugin results and everything that was assumed rather than proved |
+
+`--profile deep` enables `frame-check` and `ambiguity-check`. Each plugin has its own time limit (`--plugin-timeout-ms`, default `--timeout-ms`). A crash, timeout, malformed answer, Z3 `unknown` or changed input file fails the command, and a passing plugin never rescues a failed core check. The case-file format and the external plugin protocol are in section 13 of the [language cheat sheet](docs/zeta-lang.md).
+
+Only `bank_transfer` and `order_settlement` pass `--profile deep`. The other three v0.1 examples leave real freedom in their contracts (for example, `binary_search` may return any of several equal elements), and the plugins report exactly where.
+
 ### The `--agent-cmd` template
 
 The template is split into arguments first; each placeholder is then filled in inside its own argument. A path with spaces, quotes or braces therefore always stays one argument, with or without quotes around the placeholder.
@@ -80,10 +113,17 @@ src/zeta/
   verifier.py    # Symbolic executor & 3-stage Z3 solver with concrete counterexamples
   auditor.py     # Contract satisfiability, sample generator, lazy-impl smuggling detector
   codegen.py     # Verified-only Python & Rust code generator
+  registry.py    # Names of the built-in plugins (the only plugin code a plain run loads)
+  plugins.py     # Plugin bus: isolation, time limits, external subprocess plugins
+  contract_checks.py  # frame-check, ambiguity-check, golden-cases
+  cases.py       # Golden case file loader and fingerprint
+  boundary.py    # boundary-guard: runtime requires checks for Python & Rust
+  receipt.py     # receipt: JSON and Markdown verification record
+  pretty.py      # Prints contract clauses back as Zeta source
   agent.py       # Model-agnostic repair orchestrator & loop circuit breaker
   cli.py         # `zeta` CLI entry point
 docs/            # zeta-lang.md: language cheat sheet, executed by the tests
-examples/        # 5 verified specs, lockfiles, and implementations
+examples/        # 5 verified specs, lockfiles, and implementations; golden cases for order_settlement
 prompts/         # Role prompts: spec interviewer, implementer, security auditor
-tests/           # 387 pytest tests (functional, bug-injection, rustc execution, red-team)
+tests/           # 558 pytest tests (functional, bug-injection, rustc execution, red-team, plugins)
 ```

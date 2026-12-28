@@ -2,12 +2,13 @@
 
 對應目前 `src/zeta/` 的實作。`tests/test_opus_audit_r2.py` 會執行本頁的程式碼：標為 `zeta` 的區塊必須驗證通過，標為 `zeta-reject` 的區塊必須被拒絕。改了語言規則，就要同步改這一頁。
 
-## 1. 三種檔案
+## 1. 檔案
 
 | 檔案 | 內容 | 誰可以改 |
 |---|---|---|
 | `x.zeta.spec` | 合約：`struct`、`spec fn`、以 `;` 結尾的 `fn` 宣告 | 只有規格作者，鎖定後不動 |
-| `x.zeta.lock.json` | 合約 AST 的 SHA-256 | 只由 `zeta lock` 產生 |
+| `x.zeta.cases.json`（可選） | 黃金案例：由人確認過的輸入與正確答案，見第 13 節 | 只有規格作者，鎖定後不動 |
+| `x.zeta.lock.json` | 合約 AST 的 SHA-256，可另含黃金案例的雜湊 | 只由 `zeta lock` 產生 |
 | `x.zeta` | 逐字複製合約，再把 `;` 換成 `{ 函式本體 }` | 實作者 |
 
 實作檔可以多加自己的輔助 `fn`，但每個都要有本體。流程固定是 `audit → lock → 實作 → monitor → verify → build`。
@@ -279,7 +280,7 @@ fn clear(mut a: Array<i64>)
 
 `WEAK_CONTRACT` 會搜尋所有常數，不只 0 與 1：`ensures { result >= 2; }` 會因為「永遠回傳 2」而被擋。沒有參數的函式，或把 `mut` 參數設成固定值的函式，如果合約已把輸出限定成唯一值，只會得到 `CONSTANT_CONTRACT` 提示，不會被擋。
 
-稽核擋不住「有寫但寫錯」的業務規則，也不會逐一檢查 struct 的每個欄位是否都有約束。這兩件事要靠人確認。
+只跑 `zeta audit` 時，擋不住「有寫但寫錯」的業務規則，也不會逐一檢查 struct 的每個欄位是否都有約束。第 13 節的三個合約插件會補上這兩塊：漏鎖的欄位、不唯一的答案，以及和人工案例不符的條件。業務規則本身對不對，仍然要靠人確認。
 
 ## 10. `zeta verify` 的失敗規則
 
@@ -319,6 +320,115 @@ bump(x, 1)
 assert x.value == 6
 ```
 
-- 只有 Zeta 內部的呼叫證明過 `requires`。**外部呼叫端必須自己保證 `requires` 成立**，產生的程式不會再檢查。
+- 只有 Zeta 內部的呼叫證明過 `requires`。**外部呼叫端必須自己保證 `requires` 成立**，原函式不會再檢查。想在執行期檢查，就在建置時加 `--plugin boundary-guard`，再改為呼叫 `checked_<函式名>`（見第 13 節）。
 - 名稱與目標語言衝突時會自動處理：Python 關鍵字加底線（`class` → `class_`），變數讓位給同名函式。Rust 產物一律用絕對路徑，因此可以宣告名為 `Vec`、`std`、`Option` 的 struct。
 - 傳入的巢狀陣列不要讓兩列指向同一個 Python `list`；Zeta 的值沒有共用的概念。
+
+## 13. 插件：可選的加強檢查
+
+插件只會讓結果更嚴格。最後的判定是「核心通過，**而且**每個啟用的插件都通過」。當機、逾時、無法判定、輸入檔被改動，都算失敗。不加任何插件選項時，行為與速度和以前相同。
+
+| 選項 | 用在 | 作用 |
+|---|---|---|
+| `--plugin 名稱` | `audit`、`lock`、`verify`、`build` | 啟用一個內建插件，可重複 |
+| `--profile deep` | 同上 | 一次啟用 `frame-check` 與 `ambiguity-check` |
+| `--cases 檔案` | `audit`、`lock`、`build` | 啟用 `golden-cases`；`monitor` 也接受這個選項，但只比對雜湊 |
+| `--receipt 檔案`、`--receipt-md 檔案` | `build` | 啟用 `receipt` |
+| `--external-plugin 指令` | `audit`、`lock`、`verify`、`build` | 執行外部檢查程式，可重複 |
+| `--plugin-timeout-ms 毫秒` | 同上 | 每個插件各自的總時間，預設等於 `--timeout-ms` |
+
+### 合約插件
+
+三者只看合約，不看實作。`lock` 啟用 `frame-check`、`ambiguity-check` 或外部插件時，會先要求核心稽核通過。
+
+| 插件 | 問題 | 會擋下的結果 |
+|---|---|---|
+| `frame-check` | 輸入、回傳值與其他欄位都不變時，`mut` 參數的某個欄位能不能有兩種結果？ | `UNLOCKED_FIELD`、`FRAME_SOLVER_UNKNOWN` |
+| `ambiguity-check` | 同一組輸入能不能有兩種合法結果（回傳值加 `mut` 後態）？ | `AMBIGUOUS_CONTRACT`、`AMBIGUITY_SOLVER_UNKNOWN` |
+| `golden-cases` | 合約是否同意人工寫下的案例？ | `CASE_INPUT_REFUSED`、`CASE_OUTPUT_REFUSED`、`CASE_FORBIDDEN_ALLOWED`、`CASE_NOT_REJECTED`、`CASE_REJECTION_CHANGES_STATE`、`CASE_INVALID`、`CASE_UNDEFINED`、`CASE_SOLVER_UNKNOWN` |
+
+- 每個反例都附具體的輸入與兩組結果，並且用原本的合約重新核對過。
+- 幾個欄位互相綁定、但能一起變動時（例如只寫了 `p.x == p.y`），`frame-check` 只給 `COUPLED_FIELDS_UNLOCKED` 警告，不會擋；`ambiguity-check` 會擋。
+- 有些合約是**故意**不唯一的，例如「找到任何一個符合的位置都可以」。這種合約過不了 `ambiguity-check`，要由提出需求的人確認後，不啟用這個插件。
+- `zeta verify` 啟用時，檢查的是實作檔裡的全部函式，包含輔助函式。
+
+### 黃金案例
+
+```json
+{
+  "schema_version": "zeta-cases-v0.2",
+  "cases": [
+    {
+      "name": "提款成功",
+      "function": "withdraw",
+      "inputs": {"a": {"balance": 100, "frozen": false}, "amount": 30},
+      "expect": "accept",
+      "expected_result": true,
+      "expected_mut": {"a": {"balance": 70, "frozen": false}},
+      "forbid_result": false
+    },
+    {
+      "name": "餘額不足時拒絕，而且什麼都不改",
+      "function": "withdraw",
+      "inputs": {"a": {"balance": 100, "frozen": false}, "amount": 101},
+      "expect": "reject",
+      "expected_result": false
+    },
+    {
+      "name": "金額是零，根本不該呼叫",
+      "function": "withdraw",
+      "inputs": {"a": {"balance": 100, "frozen": false}, "amount": 0},
+      "expect": "reject"
+    }
+  ]
+}
+```
+
+- `accept`：輸入必須滿足 `requires`，預期結果必須滿足 `ensures`。`inputs` 要列出全部參數；有回傳值就要寫 `expected_result`，有 `mut` 參數就要在 `expected_mut` 寫出全部後態。
+- `forbid_result`：一個錯誤答案。不論 `mut` 後態是什麼，合約都必須拒絕它。只想記錄錯誤答案時，可以省略另外兩項。
+- `reject`：輸入違反 `requires`；或是函式一定回傳 `false`，而且所有 `mut` 參數維持不變。寫了 `"expected_result": false` 就只接受後者。
+- 整數、布林、struct、陣列分別對應 JSON 的整數、`true`／`false`、物件、陣列。不接受小數、多餘的欄位、缺少的欄位與超出型別範圍的數字。
+- `zeta lock --cases` 會把案例的數量與雜湊寫進鎖檔。之後 `monitor` 或 `build` 帶 `--cases` 時，任一項不同就得到 `CASES_LOCK_MISMATCH`，鎖檔沒有案例則是 `CASES_NOT_LOCKED`。調整排版或順序不影響雜湊。
+
+### 建置插件
+
+**`boundary-guard`** 替合約裡的每個 `fn` 多產生一個 `checked_<函式名>`。它先檢查全部 `requires`，成立才呼叫原函式。
+
+| | Python | Rust |
+|---|---|---|
+| 不成立 | `raise ValueError("Precondition violated: …")` | 回傳 `Err("Precondition violated: …")` |
+| 成立 | 與原函式的回傳值相同 | `Ok(原函式的回傳值)` |
+| 額外檢查 | 型別、固定位元範圍、`mut` 參數內是否共用同一個物件 | 由 Rust 型別系統保證 |
+
+- 量詞必須看得出有限範圍，例如 `forall |k: int| lo <= k && k < hi ==> …`、`exists |k: int| lo <= k && k < hi && …`，或 `0 <= i && i <= j && j < len(a)`。看不出範圍時是 `GUARD_NOT_EXECUTABLE`，整個建置失敗，不會略過那一條。
+- 每次呼叫最多檢查 50,000,000 個量詞值，超過就拒絕這次呼叫。Rust 端用檢查式 `i128` 計算，溢位也算拒絕。
+- 名稱已被使用時是 `GUARD_NAME_COLLISION`。
+- 守衛碼經過測試，但**不在證明範圍內**。它也不檢查 Rust 的 `int` 會不會超出 `i64`。
+
+**`receipt`** 在所有關卡都通過後寫出 JSON（預設 `<輸出檔>.receipt.json`）與可選的 Markdown，內容包含 spec、lock、實作與產物的 SHA-256、每個函式證明了幾項義務、啟用了哪些插件，以及**沒有證明的事**：呼叫端必須保證的 `requires`、目標語言的限制、必須信任的元件。收據沒有簽章，核對方式是重新計算雜湊，或重新建置。
+
+### 外部插件
+
+指令不經過 shell，切分方式與 `--agent-cmd` 相同，但沒有占位符；字面的大括號要寫成 `{{` 與 `}}`。插件從標準輸入讀到一份 JSON，欄位是 `schema_version`、`command`、`timeout_ms`、`files`、`contract`、`report`，`build` 時另有 `artifact`。它必須以代碼 0 結束，並在標準輸出只印出：
+
+```json
+{"status": "FAIL", "findings": [{"rule": "NO_TRANSFER_LIMIT", "message": "轉帳沒有單筆上限", "function": "transfer"}]}
+```
+
+`findings` 的每一項要有 `rule` 與 `message`，可以另有 `severity`（`ERROR`、`WARNING`、`INFO`，沒寫就是 `ERROR`）、`function`、`line`、`col`、`evidence`。只要有一項 `ERROR`，寫 `PASS` 也算失敗。
+
+| 失敗原因 | 規則 |
+|---|---|
+| 選項組合或插件名稱不合法，整個指令不會執行 | `PLUGIN_CONFIG_INVALID` |
+| 指令寫錯、無法啟動 | `PLUGIN_CMD_INVALID`、`PLUGIN_LAUNCH_FAILED` |
+| 逾時、非零結束、輸出不合格式 | `PLUGIN_TIMEOUT`、`PLUGIN_NONZERO_EXIT`、`PLUGIN_BAD_OUTPUT` |
+| 改動輸入檔或輸出檔 | `INPUT_CHANGED`、`PLUGIN_WROTE_OUTPUT` |
+| 輸出路徑已存在，但無法讀取或不是一般檔案（例如資料夾、符號連結），插件不會執行 | `PLUGIN_OUTPUT_UNREADABLE` |
+| 回報 `FAIL`，但沒有列出任何 `ERROR` | `PLUGIN_REPORTED_FAIL` |
+| 內建插件當機，或回傳的不是發現清單 | `PLUGIN_CRASHED`、`PLUGIN_BAD_RESULT` |
+
+前面的關卡已經失敗時，還沒執行的插件會記為 `SKIPPED`，並附上 `PLUGIN_SKIPPED` 說明原因。
+
+啟用任何插件後，`--json` 會多出 `plugins`：每個插件的 `name`、`status`（`PASS`、`FAIL`、`SKIPPED`）、`findings` 與 `details`。`audit` 和 `verify` 另有 `core_status`，表示核心自己的判定。
+
+外部插件以你的帳號權限執行，不是沙箱。只使用你信任的程式。

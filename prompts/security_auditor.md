@@ -27,3 +27,26 @@ Report only what you reproduced, with the input, the command and the observed ou
 5. **Agent Circuit Breaker (`src/zeta/agent.py`)**:
    - Can a malicious agent bypass `CHEAT_ATTEMPT_TRIP`, `REPEATED_FAILURE_SIGNATURE`, `OSCILLATION_DETECTED`, `NO_PROGRESS_DIFF`, or swap the contract between the byte comparison and the monitor's read?
    - Can a path with spaces, quotes, braces or shell metacharacters add, split or merge arguments, including through a Windows `.cmd` shim?
+6. **Plugin Bus (`src/zeta/plugins.py`, `registry.py`, `cli.py`, `codegen.py`)** — the constitution is in `AGENTS.md`:
+   - Is there ANY input for which a command with plugins exits `0` while the same command without them exits non-zero? Try every command, a crash at every stage, and `--json` as well as the human output.
+   - Can a requested plugin be skipped without a failure (unknown name, wrong command, empty string, missing case file, `--profile` combined with `--plugin`)?
+   - Can a built-in plugin reach core state through `PluginContext`: shared syntax-tree nodes, shared dictionaries, `inferred_type` side effects, Z3 global parameters?
+   - Does a failed build ever leave, truncate or replace the artifact, the receipt or the lockfile, including when the second file cannot be written?
+   - Do plain commands still behave, print and start exactly as in v0.1?
+7. **External Plugins (`--external-plugin`)**:
+   - Can the verdict parser be talked into `PASS`: duplicate keys, trailing documents, a byte order mark, `NaN`, booleans as integers, deep nesting, huge numbers, output written by a grandchild, output after the time limit?
+   - Can a plugin change the spec, lock, implementation or case file and restore it, race the final comparison, or replace a path with a link, a directory or another case spelling, so that the receipt describes files the core never judged?
+   - Can plugin text forge a `[PASS]` line, terminal escape sequences or JSON fields?
+   - Do quoting rules or a Windows `.cmd` shim split or merge arguments?
+   - Known and accepted: an external plugin runs with the rights of the user. It is not sandboxed, and on Windows a detached grandchild may outlive the command.
+8. **Contract Plugins (`src/zeta/contract_checks.py`, `cases.py`)**:
+   - Find a contract with a free field or two legal outcomes that `frame-check` or `ambiguity-check` calls locked or deterministic. Consider nested structs and arrays, data outside array bounds, `result` and `mut` state together, empty structs, and values far beyond the small sizes that are tried first.
+   - Is a reported counterexample ever wrong? Paste both outputs into a case file: `golden-cases` must accept both.
+   - Can a case that contradicts the contract be reported as agreeing? Look at `forbid_result` over all `mut` states, rejection by return value, undefined clauses, and integer range or boolean confusion.
+   - Can two case files with different meaning share a fingerprint? Can a lock entry be dropped, forged or ignored?
+9. **Entry Guards and Receipts (`src/zeta/boundary.py`, `receipt.py`)**:
+   - Find an input that violates `requires` and still gets through `checked_<fn>`: quantifier bounds taken from the wrong side, off-by-one ends, `exists` with an empty range, values changed between check and use, shared or cyclic Python objects, subclasses with overridden methods, `bool` as `int`.
+   - Can a guard panic, overflow or run without limit in Rust, or raise anything but `ValueError` in Python?
+   - Is a clause ever dropped or weakened instead of failing the build with `GUARD_NOT_EXECUTABLE`?
+   - Can a user-chosen name capture a guard helper, or change the verified code in front of it?
+   - Does a receipt ever claim more than was checked: hashes of other bytes, a missing assumption, a skipped plugin, `compile_checked` without a compiler run?

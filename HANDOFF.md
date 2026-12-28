@@ -120,3 +120,105 @@ Windows 防毒軟體可能把剛編譯的執行檔關進沙箱，使原生測試
 6. 起始的 spec 與 lock 必須來自可信來源。代理流程會偵測執行期間的改動，但無法判斷一開始拿到的合約是否正確。
 7. 樣板若自行啟動 shell，並把占位符放進 shell 腳本文字，路徑仍會被那個 shell 解讀。寫法見 `README.md`。
 8. 遞迴 `fn` 仍不支援。
+
+## v0.2 Plugins & Contract Hardening (Claude Opus)
+
+本輪從 `feat/neon-4h` 的 `e7c7e04`（第二輪合併後）建立 `feat/v0.2-plugins`。既有 387 項測試與 5 個範例的 `.zeta.spec`／`.zeta.lock.json`／`.zeta` 都沒有修改。使用方式見 `docs/zeta-lang.md` 第 13 節，規則見 `AGENTS.md` 的「Plugin Constitution」。
+
+### 結構
+
+| 檔案 | 內容 |
+|---|---|
+| `registry.py` | 內建插件清單與兩個例外類別。沒有啟用插件時只載入這一個檔 |
+| `plugins.py` | 插件總線：設定、時間預算、判定彙整、輸入檔監看、外部子行程 |
+| `contract_checks.py`、`cases.py` | `frame-check`、`ambiguity-check`、`golden-cases` 與案例檔讀取 |
+| `boundary.py` | `boundary-guard`：Python 與 Rust 的 `checked_<fn>` |
+| `receipt.py` | `receipt`：JSON 與 Markdown 收據 |
+| `pretty.py` | 把合約子句印回 Zeta 原始碼 |
+
+### 設計決定
+
+- **單調性靠結構保證。** 插件回傳的物件沒有「判定」欄位，只有發現、細節與要附加的程式碼。最後的判定由 `cli.py` 與 `codegen.py` 以 AND 計算。插件拿到的語法樹是私有副本。
+- **反例要重新核對。** 模型的值會先還原成一般數字，重建成常數，再代回未經改寫的合約，成立才回報。只有完整查詢的 `UNSAT` 能判定「已鎖定」或「唯一」，其餘一律是 `…_SOLVER_UNKNOWN`。小長度陣列只用來找反例。
+- **`frame-check` 的定義**：輸入、回傳值與其他欄位都固定時，某個欄位還能有兩個合法值，就是漏鎖。只能一起變動的欄位給 `COUPLED_FIELDS_UNLOCKED` 警告，由 `ambiguity-check` 擋下。
+- **`reject` 案例有兩種**：輸入違反 `requires`；或函式一定回傳 `false` 且狀態不變。後者會證明「回傳 `true`」和「回傳 `false` 但改了狀態」都不可能。
+- **守衛碼只附加在後面。** 已驗證的程式碼是產物的前綴，逐位元組不變。量詞的範圍只從守衛條件推導，而且每個條件仍會當作過濾條件再檢查一次。
+- **建置順序**：monitor → verify → 合約插件 → 守衛碼 → 目標編譯器 → 外部插件 → 收據 → 再次比對輸入檔 → 一次寫出全部檔案。任何一步失敗都不寫檔；之前成功的產物保持原樣。
+- **鎖檔**：`lock --cases` 多寫一個 `golden_cases`（`count` 與 `sha256`），`schema_version` 不變。不帶 `--cases` 時，輸出與 v0.1 完全相同。`contract_sha256` 不涵蓋 `golden_cases`。
+
+### 對現有範例的發現
+
+`--profile deep` 在 `bank_transfer` 與 `order_settlement` 通過。另外三個 v0.1 範例的合約確實留有空間，這裡只記錄，沒有修改：
+
+| 範例 | 發現 |
+|---|---|
+| `binary_search` | 有重複元素時，任何一個符合的索引都合法 |
+| `ring_buffer` | `rb_push` 沒有約束 `mut rb` 的後態，新值以外的元素也沒有鎖定；`rb_find_marker` 有多個符合時不唯一 |
+| `rbac_state_machine` | `record_auth_failure` 與 `escalate_role` 只約束回傳值，沒有約束 `mut` 參數的後態 |
+
+### 實測結果
+
+環境：Windows 11、Python 3.12.10、rustc 1.98.1。
+
+- `python -m pytest -v --tb=short -p no:cacheprovider --basetemp=.venv/whole` → **540 passed in 98.67s**，零失敗、零跳過。既有 387 項，新增 `tests/test_v02_plugins.py` 153 項。
+- 預設速度（不啟用插件，含啟動，7 次中位數，與 `e7c7e04` 交錯量測）：
+
+  | 指令 | 舊版 | 新版 |
+  |---|---|---|
+  | audit bank_transfer | 598 ms | 607 ms |
+  | audit order_settlement | 1010 ms | 1013 ms |
+  | verify order_settlement | 1120 ms | 1124 ms |
+  | verify ring_buffer | 1093 ms | 1112 ms |
+  | build order_settlement（python） | 1142 ms | 1138 ms |
+
+- 插件本身的時間：5 個範例的 `frame-check` 與 `ambiguity-check` 各在 0.3 秒內，`order_settlement` 的 14 個案例約 0.2 秒。
+- 守衛碼差分測試：1,460 個隨機合約、20,440 組輸入，以 Z3 的語意為準。Python 完全一致。Rust 沒有放行任何違規輸入，只有 13 組合法輸入因 `i128` 溢位被保守拒絕。
+- 合約插件對照暴力列舉：1,867 個小值域合約與 22,404 個案例，漏鎖、歧義、`accept`、`forbid_result`、`reject` 的判定全部正確。
+- 突變測試：逐一拿掉 24 道防線，測試全部變紅。其中「含端點的量詞上界」原本沒有被抓到，已補上測試。
+- WSL Ubuntu（Z3 以替身取代）：只執行外部插件的子行程部分。逾時、非零結束、訊號、輸出過量、引數切分都正確，孫行程會一併結束。
+
+差分與突變腳本未納入版本控制。
+
+### 已知限制
+
+1. 外部插件以使用者的權限執行，不是沙箱。總線會發現它改了輸入檔或輸出檔，但管不到其他檔案。Linux 會結束同一行程群組的孫行程；Windows 上，插件正常結束後留下的孫行程可能繼續執行，並在建置結束後改動檔案。這時收據的 `artifact_sha256` 會對不上。
+2. 內建插件在同一個行程內執行，只能在 Z3 查詢之間檢查時間。超時一定判失敗，但實際結束時間可能略晚於上限。
+3. 收據沒有簽章，只能靠重算雜湊或重新建置來核對。
+4. 守衛碼經過測試，但沒有經過證明。它不檢查 Rust 的 `int` 是否超出 `i64`，也無法防止其他執行緒在檢查後改動 Python 物件。
+5. 量詞範圍只看守衛條件中的比較式。範圍寫在 `spec fn` 裡、藏在 `||` 之中，或需要乘法才推得出來時，會以 `GUARD_NOT_EXECUTABLE` 拒絕，要改寫合約才能產生守衛碼。
+6. `ambiguity-check` 會擋下故意不唯一的合約，目前沒有逐函式的例外設定。
+7. 黃金案例只能抓出案例涵蓋到的錯誤。
+8. `zeta run-agent` 沒有插件選項。代理完成後，再以 `zeta build` 加上插件把關。
+9. 第二輪列出的限制仍然有效。其中第 2 項可用 `boundary-guard` 處理，第 4 項的漏鎖欄位可用 `frame-check` 發現。
+
+## Audit Round 3 (GPT-6.3 Astra)
+
+從 `feat/v0.2-plugins` 的 `e15a413` 建立 `audit/astra-r3`。原有 540 項測試與五份範例合約皆未修改。
+
+### 修正與審查
+
+- `monitor_files` 比對完整的 `GoldenCases.lock_entry()`，案例數或 SHA-256 不符都回報 `CASES_LOCK_MISMATCH`。寫入擴充鎖檔前先執行讀取端的結構驗證。未提供案例檔時仍接受一般 v0.1 鎖檔，此時無法獨立核對案例數。
+- 外部插件執行前區分不存在的輸出和不可讀或非一般檔案，後者會阻擋執行。執行後若輸出被換成目錄，回報 `PLUGIN_WROTE_OUTPUT`。空目錄可移除並還原原始位元組，非空目錄保留內容並報告還原失敗。檔案快照無法防止並行寫入。
+- Python 與 Rust 守衛共用每次呼叫的量詞預算，布林量詞現在也會扣除兩步。Rust 可直接表示 `i128::MIN`。再次取負會溢位，Rust 拒絕呼叫，Python 使用任意精度整數。轉型仍依賴驗證器證明定義域。
+- 檢查巢狀結構、空結構與空結構陣列。固定狀態下三個合約插件均通過，強制 Z3 回覆 `unknown` 時三者均回報錯誤。未發現需要修改 `contract_checks.py` 的差異。
+- 以 CRLF 輸入重新計算四個檔案的 SHA-256，核對 JSON 與 Markdown，涵蓋檔名中的連續反引號。拒絕插件證據中溢位成無窮大的數字，JSON 收據會跳脫孤立的 Unicode 代理碼。
+
+### 驗證紀錄
+
+- Windows、Python 3.12.10、Z3 5.5.0、rustc 1.98.1。設定 `PYTHONPATH` 指向本工作區的 `src`。預設 pytest 暫存路徑遭拒，改用 `python -m pytest -v --basetemp=.venv/r3full`，結果為 `553 passed in 114.90s`。新增的 13 項測試都在 `tests/test_astra_audit_r3.py`，包含實際執行 Python 和 rustc 編譯的程式。
+- 另以臨時差分程式比對兩個後端與 Z3，各 213 筆結果一致。涵蓋長度 0 至 4、元素為 -1、0、1 的所有陣列，以及 -10 到 10 和 i64 兩端的純量，檢查鏈式量詞界限、巢狀 spec fn、固定寬度量詞、轉型、負數除法與餘數。抽樣結果不能證明所有輸入等價，超過步數或 Rust 算術範圍時守衛仍會保守拒絕。
+
+### Round 3 複驗與後續修正 (Claude Opus)
+
+`feat/v0.2-plugins` 已快轉納入 `b3bb2a6`。逐一還原該 commit 的程式修改，`tests/test_astra_audit_r3.py` 每次都會失敗（只改註解的一處除外）。之後修正三個小問題：
+
+- `CASES_LOCK_MISMATCH` 在案例數相同時改為說明「數量相同、內容不同」。原本會顯示 `expected 14 cases, got 14`。
+- 還原輸出檔時一併還原檔案權限。原本在 Linux 上 `0755` 會變成 `0644`。寫回期間檔案只有擁有者能讀寫。
+- `docs/zeta-lang.md` 補上 `PLUGIN_OUTPUT_UNREADABLE` 與另外 5 條漏寫的插件規則。新增測試會比對原始碼中的 `PLUGIN_*` 規則是否都寫在說明書裡。
+
+驗證：
+
+- 完整測試分成四份平行執行，共 **558 passed**，零跳過（Windows 11、Python 3.12.10、rustc 1.98.1）。新增 5 項，都在 `tests/test_astra_audit_r3.py`；既有測試的內容沒有修改。
+- WSL Ubuntu（Z3 以替身取代）：改寫、換成符號連結、換成 FIFO、權限設為 `000` 之後，內容與權限都還原。完整 pytest 仍未在 Linux 上執行過。
+
+已知限制：外部插件只改輸出檔的權限、不改內容時，不會被判為失敗，權限也不會還原。

@@ -1,0 +1,635 @@
+"""Built-in build plugin `boundary-guard`: runtime `requires` checks at the entry of the generated module.
+
+For every fn of the locked contract it appends `checked_<fn>`, which evaluates all requires clauses and only
+then calls the verified function. Python raises ValueError; Rust returns Err(&'static str).
+
+A guard may refuse too much but must never let a violation through:
+  - a clause that has no finite executable form fails the build, it is never dropped;
+  - arithmetic is exact in Python and checked i128 in Rust, where overflow refuses the call;
+  - the total number of quantifier steps per call is capped, so a hostile length cannot hang the caller.
+
+The verified code is not touched. The guard itself is generated, not proved.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass, field
+
+from zeta.ast_nodes import (
+    INT_BOUNDS,
+    ArrayLit,
+    ArrayType,
+    BinOp,
+    BoolLit,
+    CallExpr,
+    CastExpr,
+    Expr,
+    FieldExpr,
+    FnDecl,
+    IfExpr,
+    IndexExpr,
+    IntLit,
+    PrimitiveType,
+    Program,
+    QuantifierExpr,
+    Span,
+    SpecFnDecl,
+    StructDecl,
+    StructLit,
+    StructType,
+    TypeNode,
+    UnaryOp,
+    VarExpr,
+    is_bool_type,
+    type_to_str,
+)
+from zeta.codegen import _RS_BORROW_MUT, _RS_CLONE, _RS_PRIM, _RS_USIZE, PythonCodegen, RustCodegen, _accept_owned_argument, _is_void
+from zeta.plugins import Finding, PluginContext, PluginOutput
+from zeta.pretty import format_expr
+
+MAX_GUARD_STEPS = 50_000_000
+_I128_MAX = 2**127 - 1
+
+
+class NotExecutable(Exception):
+    def __init__(self, message: str, span: Span) -> None:
+        super().__init__(message)
+        self.span = span
+
+
+def guard_name(fn_name: str) -> str:
+    return f"checked_{fn_name}"
+
+
+# ---------------------------------------------------------------------------
+# Finite ranges for quantifiers
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class Loop:
+    """`for name in max(lowers) .. min(uppers)` (upper ends exclusive), keeping values that pass `filters`."""
+
+    name: str
+    is_bool: bool
+    lowers: list[Expr] = field(default_factory=list)
+    uppers: list[Expr] = field(default_factory=list)
+    filters: list[Expr] = field(default_factory=list)
+
+
+def _conjuncts(e: Expr) -> list[Expr]:
+    return _conjuncts(e.left) + _conjuncts(e.right) if isinstance(e, BinOp) and e.op == "&&" else [e]
+
+
+def _names(e: Expr) -> set[str]:
+    found: set[str] = set()
+    stack: list[object] = [e]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, VarExpr):
+            found.add(node.name)
+        elif isinstance(node, (list, tuple)):
+            stack.extend(node)
+        elif isinstance(node, Expr):
+            stack.extend(vars(node).values())
+    return found
+
+
+def _shift(e: Expr, op: str, offset: Expr) -> Expr:
+    return e if isinstance(offset, IntLit) and offset.value == 0 else BinOp(op, e, offset, e.span)
+
+
+def plan_loops(q: QuantifierExpr) -> tuple[list[Expr], list[Loop], Expr]:
+    """Split a quantifier into (conditions without binders, nested loops, remaining body).
+
+    Ranges come only from the conditions that guard the body: values outside them make `forall` instances
+    true and `exists` instances false, so they need no visit. Every condition is still evaluated as a filter.
+    """
+    conditions: list[Expr] = []
+    body: Expr = q.body
+    if q.kind == "forall":
+        while isinstance(body, BinOp) and body.op == "==>":
+            conditions += _conjuncts(body.left)
+            body = body.right
+    else:
+        conditions, body = _conjuncts(body), BoolLit(True, q.span)
+
+    types = dict(q.binders)
+    unbound = set(types)
+
+    def offset_of(e: Expr, name: str) -> Expr | None:
+        """The E in `name + E`, when `e` has that shape and E uses no unbound variable."""
+        if isinstance(e, VarExpr) and e.name == name:
+            return IntLit(0, e.span)
+        if isinstance(e, CastExpr):
+            return offset_of(e.expr, name)
+        if isinstance(e, BinOp) and e.op in ("+", "-"):
+            if not _names(e.right) & unbound and (left := offset_of(e.left, name)) is not None:
+                return BinOp(e.op, left, e.right, e.span)
+            if e.op == "+" and not _names(e.left) & unbound and (right := offset_of(e.right, name)) is not None:
+                return BinOp("+", right, e.left, e.span)
+        return None
+
+    def ends(name: str, upper: bool, visiting: frozenset[str] = frozenset()) -> list[Expr]:
+        """Inclusive lower or exclusive upper ends for `name` that follow from the conditions."""
+        found: list[Expr] = []
+        for c in conditions:
+            if not isinstance(c, BinOp) or c.op not in ("<", "<=", ">", ">=", "=="):
+                continue
+            strict = c.op in ("<", ">")
+            pairs = [(c.right, c.left)] if c.op in (">", ">=") else [(c.left, c.right)]
+            if c.op == "==":
+                pairs.append((c.right, c.left))
+            for small, big in pairs:
+                mine, other = (small, big) if upper else (big, small)
+                offset = offset_of(mine, name)
+                if offset is None or isinstance(other, BoolLit):
+                    continue
+                if not _names(other) & unbound:
+                    # name + E < T  =>  name < T - E;   T <= name + E  =>  name >= T - E
+                    end = _shift(other, "-", offset)
+                    found.append(end if strict == upper else BinOp("+", end, IntLit(1, c.span), c.span))
+                elif isinstance(other, VarExpr) and other.name != name and other.name not in visiting:
+                    # Chain through another variable of the same quantifier: i <= j && j < n gives i < n.
+                    found += [_shift(end, "-", offset) for end in ends(other.name, upper, visiting | {name})]
+        t = types[name]
+        if isinstance(t, PrimitiveType) and t.name in INT_BOUNDS:
+            lo, hi = INT_BOUNDS[t.name]
+            # The type's own end only counts where it is short: "every u32 from 0" is a range, "every i64" is not.
+            if found or (not upper and lo == 0):
+                found.append(IntLit(hi + 1 if upper else lo, q.span))
+        return found
+
+    def take(conditions_left: list[Expr]) -> list[Expr]:
+        ready = [c for c in conditions_left if not _names(c) & unbound]
+        conditions_left[:] = [c for c in conditions_left if _names(c) & unbound]
+        return ready
+
+    waiting = list(conditions)
+    outside = take(waiting)
+    loops: list[Loop] = []
+    while unbound:
+        for name in (n for n, _ in q.binders if n in unbound):
+            t = types[name]
+            if is_bool_type(t):
+                loop = Loop(name, True)
+                break
+            if not isinstance(t, PrimitiveType):
+                raise NotExecutable(f"quantifier over '{name}: {type_to_str(t)}' has no finite range", q.span)
+            loop = Loop(name, False, ends(name, False), ends(name, True))
+            if loop.lowers and loop.uppers:
+                break
+        else:
+            raise NotExecutable(
+                f"no finite range for {', '.join(sorted(unbound))}; write forall |k: int| lo <= k && k < hi ==> ...", q.span)
+        unbound.remove(loop.name)
+        loop.filters = take(waiting)
+        loops.append(loop)
+    return outside, loops, body
+
+
+# ---------------------------------------------------------------------------
+# Python
+# ---------------------------------------------------------------------------
+
+_PY_RUNTIME = '''
+# ---------------------------------------------------------------------------
+# Runtime entry guards: checked_<fn> tests every requires clause, then calls the verified fn.
+# This section is generated, not proved.
+# ---------------------------------------------------------------------------
+import builtins as _zeta_builtins
+
+
+def _zeta_guard_undefined(what):
+    raise _zeta_builtins.ValueError("Precondition violated: " + what)
+
+
+def _zeta_guard_at(array, index):
+    if not 0 <= index < _zeta_builtins.len(array):
+        _zeta_guard_undefined("array index out of range")
+    return array[index]
+
+
+def _zeta_guard_nonzero(divisor):
+    if divisor == 0:
+        _zeta_guard_undefined("division by zero")
+    return divisor
+
+
+def _zeta_guard_range(steps, lowers, uppers):
+    low, high = _zeta_builtins.max(lowers), _zeta_builtins.min(uppers)
+    steps[0] -= _zeta_builtins.max(0, high - low)
+    if steps[0] < 0:
+        _zeta_guard_undefined("too many cases to check at run time")
+    return _zeta_builtins.range(low, high)
+
+
+def _zeta_guard_mismatch(name):
+    _zeta_guard_undefined("parameter '" + name + "' does not have its declared type")
+
+
+def _zeta_guard_scalar(name, value, shape):
+    kind = shape[0]
+    if (_zeta_builtins.type(value) is not (_zeta_builtins.bool if kind == "bool" else _zeta_builtins.int)
+            or kind == "fixed" and not shape[1] <= value <= shape[2]):
+        _zeta_guard_mismatch(name)
+    return value
+
+
+def _zeta_guard_copy(name, value, shape):
+    """Validate a by-value argument and return a private copy, so nobody can change it after the check."""
+    kind = shape[0]
+    if kind == "array":
+        if _zeta_builtins.type(value) is not _zeta_builtins.list:
+            _zeta_guard_mismatch(name)
+        return [_zeta_guard_copy(name, item, shape[1]) for item in value]
+    if kind == "struct":
+        cls, fields = _zeta_guard_structs[shape[1]]
+        if _zeta_builtins.type(value) is not cls:
+            _zeta_guard_mismatch(name)
+        return cls(*[_zeta_guard_copy(name, _zeta_builtins.getattr(value, key, None), item) for key, item in fields])
+    return _zeta_guard_scalar(name, value, shape)
+
+
+def _zeta_guard_mut(name, value, shape, seen):
+    """Validate an argument that is written through. No list or struct in it may be reachable twice."""
+    kind = shape[0]
+    if _zeta_builtins.type(value) is _zeta_ref:
+        if _zeta_builtins.id(value) in seen:
+            _zeta_guard_undefined("mut parameter '" + name + "' shares its _zeta_ref with another one")
+        seen[_zeta_builtins.id(value)] = value
+        value = value.value
+    elif kind not in ("array", "struct"):
+        _zeta_guard_undefined("mut parameter '" + name + "' must be a _zeta_ref")
+    pending = [(value, shape)]
+    while pending:
+        item, shape = pending.pop()
+        kind = shape[0]
+        if kind not in ("array", "struct"):
+            _zeta_guard_scalar(name, item, shape)
+            continue
+        if _zeta_builtins.id(item) in seen:
+            _zeta_guard_undefined("mut parameter '" + name + "' uses one object in two places")
+        seen[_zeta_builtins.id(item)] = item
+        if kind == "array":
+            if _zeta_builtins.type(item) is not _zeta_builtins.list:
+                _zeta_guard_mismatch(name)
+            pending.extend((element, shape[1]) for element in item)
+        else:
+            cls, fields = _zeta_guard_structs[shape[1]]
+            if _zeta_builtins.type(item) is not cls:
+                _zeta_guard_mismatch(name)
+            pending.extend((_zeta_builtins.getattr(item, key, None), field) for key, field in fields)
+    return value
+'''
+
+
+class _PythonGuard:
+    def __init__(self, program: Program, spec_fns: dict[str, SpecFnDecl]) -> None:
+        self.gen = PythonCodegen(program, "", "")
+        self.spec_fns = spec_fns
+        self.needed: dict[str, None] = {}
+
+    def shape(self, t: TypeNode) -> str:
+        if isinstance(t, ArrayType):
+            return f"('array', {self.shape(t.elem)})"
+        if isinstance(t, StructType):
+            return f"('struct', {t.name!r})"
+        assert isinstance(t, PrimitiveType)
+        if t.name in INT_BOUNDS:
+            return f"('fixed', {INT_BOUNDS[t.name][0]}, {INT_BOUNDS[t.name][1]})"
+        return f"('{t.name}',)"
+
+    def struct_table(self) -> str:
+        rows = [
+            f"    {s.name!r}: ({self.gen._py_struct(s.name)}, ({''.join(f'({self.gen._py_ident(f.name)!r}, {self.shape(f.type_ann)}), ' for f in s.fields)})),"
+            for s in self.gen.structs.values()]
+        return "\n".join(["_zeta_guard_structs = {", *rows, "}"])
+
+    @staticmethod
+    def var(name: str) -> str:
+        return f"_zeta_v_{name}"
+
+    def expr(self, e: Expr) -> str:
+        if isinstance(e, IntLit):
+            return str(e.value)
+        if isinstance(e, BoolLit):
+            return "True" if e.value else "False"
+        if isinstance(e, VarExpr):
+            return self.var(e.name)
+        if isinstance(e, CastExpr):
+            return self.expr(e.expr)  # contracts are proved to cast only values that fit
+        if isinstance(e, UnaryOp):
+            return f"(not {self.expr(e.operand)})" if e.op == "!" else f"(-{self.expr(e.operand)})"
+        if isinstance(e, BinOp):
+            left, right = self.expr(e.left), self.expr(e.right)
+            if e.op == "==>":
+                return f"((not {left}) or {right})"
+            if e.op in ("&&", "||"):
+                return f"({left} {'and' if e.op == '&&' else 'or'} {right})"
+            if e.op in ("/", "%"):
+                return f"_zeta_t{'div' if e.op == '/' else 'rem'}({left}, _zeta_guard_nonzero({right}))"
+            return f"({left} {e.op} {right})"
+        if isinstance(e, IndexExpr):
+            return f"_zeta_guard_at({self.expr(e.target)}, {self.expr(e.index)})"
+        if isinstance(e, FieldExpr):
+            return f"{self.expr(e.target)}.{self.gen._py_ident(e.field)}"
+        if isinstance(e, StructLit):
+            fields = ", ".join(f"{self.gen._py_ident(name)}={self.expr(value)}" for name, value in e.fields)
+            return f"{self.gen._py_struct(e.struct_name)}({fields})"
+        if isinstance(e, ArrayLit):
+            return f"[{', '.join(map(self.expr, e.elements))}]"
+        if isinstance(e, IfExpr):
+            return f"({self.expr(e.then_expr)} if {self.expr(e.cond)} else {self.expr(e.else_expr)})"
+        if isinstance(e, CallExpr):
+            args = ", ".join(map(self.expr, e.args))
+            if e.callee == "len":
+                return f"_zeta_builtins.len({args})"
+            self.needed[e.callee] = None
+            return f"_zeta_spec_{e.callee}({', '.join(['_zeta_steps', *([args] if args else [])])})"
+        if isinstance(e, QuantifierExpr):
+            outside, loops, body = plan_loops(e)
+            clauses = []
+            for loop in loops:
+                source = "_zeta_builtins.map(_zeta_builtins.bool, _zeta_guard_range(_zeta_steps, (0,), (2,)))" if loop.is_bool else (
+                    f"_zeta_guard_range(_zeta_steps, ({', '.join(map(self.expr, loop.lowers))},), ({', '.join(map(self.expr, loop.uppers))},))")
+                clauses.append(f"for {self.var(loop.name)} in {source}" + "".join(f" if {self.expr(c)}" for c in loop.filters))
+            each = f"_zeta_builtins.{'all' if e.kind == 'forall' else 'any'}({self.expr(body)} {' '.join(clauses)})"
+            if not outside:
+                return each
+            condition = " and ".join(map(self.expr, outside))
+            return f"((not ({condition})) or {each})" if e.kind == "forall" else f"({condition} and {each})"
+        raise NotExecutable(f"cannot evaluate `{format_expr(e)}` at run time", e.span)
+
+    def spec_fn(self, spec: SpecFnDecl) -> str:
+        params = ", ".join(["_zeta_steps", *[self.var(p.name) for p in spec.params]])
+        return f"def _zeta_spec_{spec.name}({params}):\n    return {self.expr(spec.body)}\n"
+
+    def wrapper(self, fn: FnDecl, clauses: list[tuple[str, str]]) -> str:
+        gen = self.gen
+        lines = []
+        params = ", ".join(["_zeta_steps", *[self.var(p.name) for p in fn.params]])
+        for i, (code, _) in enumerate(clauses):
+            lines += [f"def _zeta_guard_{fn.name}_{i}({params}):", f"    return {code}", ""]
+        signature = ", ".join(f"{gen._py_param(p.name)}: {gen._py_type(p.type_ann)}" for p in fn.params)
+        lines += [f"def {guard_name(fn.name)}({signature}) -> {gen._py_type(fn.return_type)}:"]
+        if any(p.mutable for p in fn.params):
+            lines.append("    _zeta_shared = {}")
+        for i, p in enumerate(fn.params):
+            name = gen._py_param(p.name)
+            check, shared = ("_zeta_guard_mut", ", _zeta_shared") if p.mutable else ("_zeta_guard_copy", "")
+            lines.append(f"    _zeta_arg_{i} = {check}({name!r}, {name}, {self.shape(p.type_ann)}{shared})")
+        args = ", ".join(["_zeta_steps", *[f"_zeta_arg_{i}" for i in range(len(fn.params))]])
+        if clauses:
+            lines.append(f"    _zeta_steps = [{MAX_GUARD_STEPS}]")
+        for i, (_, text) in enumerate(clauses):
+            lines += [f"    if not _zeta_guard_{fn.name}_{i}({args}):",
+                      f"        _zeta_guard_undefined({text!r})"]
+        passed = [gen._py_param(p.name) if p.mutable else f"_zeta_arg_{i}" for i, p in enumerate(fn.params)]
+        lines += [f"    return {gen._py_ident(fn.name)}({', '.join(passed)})", ""]
+        return "\n".join(lines)
+
+    def assemble(self, spec_fns: list[str], wrappers: list[str]) -> str:
+        return "\n".join([_PY_RUNTIME, "", self.struct_table(), "", *["\n" + part for part in [*spec_fns, *wrappers]]]).rstrip() + "\n"
+
+
+# ---------------------------------------------------------------------------
+# Rust
+# ---------------------------------------------------------------------------
+
+_SOME, _NONE = "::std::option::Option::Some", "::std::option::Option::None"
+_ERR, _OK = "::std::result::Result::Err", "::std::result::Result::Ok"
+_I128, _BOOL = _RS_PRIM + "i128", _RS_PRIM + "bool"
+_STEPS = f"&::std::cell::Cell<{_I128}>"
+
+_RS_RUNTIME = f'''
+// ---------------------------------------------------------------------------
+// Runtime entry guards: checked_<fn> tests every requires clause, then calls the verified fn.
+// This section is generated, not proved. Contract arithmetic runs in checked i128; None means "cannot tell".
+// ---------------------------------------------------------------------------
+fn _zeta_guard_at<T>(array: &[T], index: {_I128}) -> ::std::option::Option<&T> {{
+    array.get(<{_RS_USIZE} as ::std::convert::TryFrom<{_I128}>>::try_from(index).ok()?)
+}}
+
+fn _zeta_guard_range(steps: {_STEPS}, lowers: &[{_I128}], uppers: &[{_I128}]) -> ::std::option::Option<::std::ops::Range<{_I128}>> {{
+    let low = *lowers.iter().max()?;
+    let high = *uppers.iter().min()?;
+    if low < high {{
+        steps.set(steps.get().checked_sub(high.checked_sub(low)?)?);
+        if steps.get() < 0 {{
+            return {_NONE};
+        }}
+    }}
+    {_SOME}(low..high)
+}}
+'''
+
+
+class _RustGuard:
+    """Scalars become i128 or bool values, arrays and structs become references (`ref`)."""
+
+    def __init__(self, program: Program, spec_fns: dict[str, SpecFnDecl]) -> None:
+        self.gen = RustCodegen(program, "", "")
+        self.spec_fns = spec_fns
+        self.needed: dict[str, None] = {}
+        self._labels = 0
+
+    @staticmethod
+    def var(name: str) -> str:
+        return f"_zeta_v_{name}"
+
+    @staticmethod
+    def _is_aggregate(t: object) -> bool:
+        return isinstance(t, (ArrayType, StructType))
+
+    def _value(self, place: str, t: TypeNode | None) -> str:
+        """Read a scalar place (already dereferenced) in the guard's own domain."""
+        return place if t is not None and is_bool_type(t) else f"({place} as {_I128})"
+
+    def owned(self, e: Expr, t: TypeNode) -> str:
+        if self._is_aggregate(t):
+            return f"{_RS_CLONE}({self.ref(e)})"
+        if is_bool_type(t):
+            return self.expr(e)
+        return f"<{self.gen._rs_type(t)} as ::std::convert::TryFrom<{_I128}>>::try_from({self.expr(e)}).ok()?"
+
+    def ref(self, e: Expr) -> str:
+        """An expression of type &T for an array or struct."""
+        if isinstance(e, VarExpr):
+            return self.var(e.name)
+        if isinstance(e, FieldExpr):
+            return f"(&({self.ref(e.target)}).{self.gen._rs_ident(e.field)})"
+        if isinstance(e, IndexExpr):
+            return f"self::_zeta_guard_at({self.ref(e.target)}, {self.expr(e.index)})?"
+        t = getattr(e, "inferred_type", None)
+        if isinstance(e, StructLit):
+            types = {f.name: f.type_ann for f in self.gen.structs[e.struct_name].fields}
+            fields = ", ".join(f"{self.gen._rs_ident(name)}: {self.owned(value, types[name])}" for name, value in e.fields)
+            return f"(&{self.gen._rs_ident(e.struct_name)} {{ {fields} }})"
+        if isinstance(e, ArrayLit) and isinstance(t, ArrayType):
+            items = ", ".join(self.owned(item, t.elem) for item in e.elements)
+            return f"(&{{ let _zeta_items: {self.gen._rs_type(t)} = ::std::vec![{items}]; _zeta_items }})"
+        if isinstance(e, IfExpr):
+            return (f"(&(if {self.expr(e.cond)} {{ {_RS_CLONE}({self.ref(e.then_expr)}) }} "
+                    f"else {{ {_RS_CLONE}({self.ref(e.else_expr)}) }}))")
+        if isinstance(e, CallExpr):
+            return f"(&{self._call(e)})"
+        raise NotExecutable(f"cannot evaluate `{format_expr(e)}` at run time", e.span)
+
+    def _call(self, e: CallExpr) -> str:
+        self.needed[e.callee] = None
+        spec = self.spec_fns[e.callee]
+        args = [self.ref(a) if self._is_aggregate(p.type_ann) else self.expr(a) for a, p in zip(e.args, spec.params)]
+        return f"self::_zeta_spec_{e.callee}({', '.join(['_zeta_steps', *args])})?"
+
+    def expr(self, e: Expr) -> str:
+        t = getattr(e, "inferred_type", None)
+        if isinstance(e, IntLit):
+            if e.value > _I128_MAX:
+                raise NotExecutable(f"the constant {e.value} does not fit the i128 arithmetic of the Rust guard", e.span)
+            return f"{e.value}i128"
+        if isinstance(e, BoolLit):
+            return "true" if e.value else "false"
+        if isinstance(e, VarExpr):
+            return self.var(e.name)
+        if isinstance(e, FieldExpr):
+            return self._value(f"({self.ref(e.target)}).{self.gen._rs_ident(e.field)}", t)
+        if isinstance(e, IndexExpr):
+            return self._value(f"(*self::_zeta_guard_at({self.ref(e.target)}, {self.expr(e.index)})?)", t)
+        if isinstance(e, CastExpr):
+            return self.expr(e.expr)  # contracts are proved to cast only values that fit
+        if isinstance(e, UnaryOp):
+            # The positive magnitude of i128::MIN cannot be emitted as an i128 literal.
+            if e.op == "-" and isinstance(e.operand, IntLit) and e.operand.value == _I128_MAX + 1:
+                return f"{_I128}::MIN"
+            return f"(!{self.expr(e.operand)})" if e.op == "!" else f"({self.expr(e.operand)}).checked_neg()?"
+        if isinstance(e, BinOp):
+            if e.op in ("==", "!=") and self._is_aggregate(getattr(e.left, "inferred_type", None)):
+                return f"(*{self.ref(e.left)} {e.op} *{self.ref(e.right)})"
+            left, right = self.expr(e.left), self.expr(e.right)
+            if e.op == "==>":
+                return f"(!{left} || {right})"
+            if method := {"+": "add", "-": "sub", "*": "mul", "/": "div", "%": "rem"}.get(e.op):
+                return f"({left}).checked_{method}({right})?"
+            return f"({left} {e.op} {right})"
+        if isinstance(e, IfExpr):
+            return f"(if {self.expr(e.cond)} {{ {self.expr(e.then_expr)} }} else {{ {self.expr(e.else_expr)} }})"
+        if isinstance(e, CallExpr):
+            if e.callee == "len":
+                return f"(({self.ref(e.args[0])}).len() as {_I128})"
+            return self._call(e)
+        if isinstance(e, QuantifierExpr):
+            return self._quantifier(e)
+        raise NotExecutable(f"cannot evaluate `{format_expr(e)}` at run time", e.span)
+
+    def _quantifier(self, q: QuantifierExpr) -> str:
+        outside, loops, body = plan_loops(q)
+        self._labels += 1
+        flag, label = f"_zeta_holds_{self._labels}", f"'_zeta_loop_{self._labels}"
+        # `forall` starts true and stops at the first failure, `exists` the other way round.
+        failing, after = ("!", "false") if q.kind == "forall" else ("", "true")
+        code = f"if {failing}{self.expr(body)} {{ {flag} = {after}; break {label}; }}"
+        for i, loop in reversed(list(enumerate(loops))):
+            source = "self::_zeta_guard_range(_zeta_steps, &[0], &[2])?.map(|v| v != 0)" if loop.is_bool else (
+                f"self::_zeta_guard_range(_zeta_steps, &[{', '.join(map(self.expr, loop.lowers))}], &[{', '.join(map(self.expr, loop.uppers))}])?")
+            skip = f"if !({' && '.join(map(self.expr, loop.filters))}) {{ continue; }} " if loop.filters else ""
+            code = f"{label + ': ' if i == 0 else ''}for {self.var(loop.name)} in {source} {{ {skip}{code} }}"
+        if outside:
+            code = f"if {' && '.join(map(self.expr, outside))} {{ {code} }}"
+        return f"{{ let mut {flag} = {'true' if q.kind == 'forall' else 'false'}; {code} {flag} }}"
+
+    def _param(self, name: str, t: TypeNode) -> str:
+        return f"{self.var(name)}: " + (f"&{self.gen._rs_type(t)}" if self._is_aggregate(t) else _BOOL if is_bool_type(t) else _I128)
+
+    def _function(self, name: str, params: list[str], returns: str, body: str) -> str:
+        # The value is bound before returning, so references to temporaries inside it stay alive long enough.
+        return (f"fn {name}({', '.join([f'_zeta_steps: {_STEPS}', *params])}) -> ::std::option::Option<{returns}> {{\n"
+                f"    let _zeta_value: {returns} = {body};\n    {_SOME}(_zeta_value)\n}}\n")
+
+    def spec_fn(self, spec: SpecFnDecl) -> str:
+        t = spec.return_type
+        body = self.owned(spec.body, t) if self._is_aggregate(t) else self.expr(spec.body)
+        returns = self.gen._rs_type(t) if self._is_aggregate(t) else _BOOL if is_bool_type(t) else _I128
+        return self._function(f"_zeta_spec_{spec.name}", [self._param(p.name, p.type_ann) for p in spec.params], returns, body)
+
+    def wrapper(self, fn: FnDecl, clauses: list[tuple[str, str]]) -> str:
+        gen = self.gen
+        params = [self._param(p.name, p.type_ann) for p in fn.params]
+        parts = [self._function(f"_zeta_guard_{fn.name}_{i}", params, _BOOL, code) for i, (code, _) in enumerate(clauses)]
+        signature, setup, seen, passed = [], [], [], []
+        for p in fn.params:
+            name, t = gen._rs_var(p.name), gen._rs_type(p.type_ann)
+            if p.mutable and _accept_owned_argument(fn, p.type_ann):
+                signature.append(f"mut {name}: impl {_RS_BORROW_MUT}<{t}>")
+                setup.append(f"    let {name}: &mut {t} = {_RS_BORROW_MUT}::<{t}>::borrow_mut(&mut {name});")
+            else:
+                signature.append(f"{name}: {'&mut ' if p.mutable else ''}{t}")
+            seen.append(f"&{'*' if p.mutable else ''}{name}" if self._is_aggregate(p.type_ann)
+                        else self._value(f"(*{name})" if p.mutable else name, p.type_ann))
+            passed.append(name)
+        ret = "()" if _is_void(fn.return_type) else gen._rs_type(fn.return_type)
+        lines = [f"pub fn {guard_name(fn.name)}({', '.join(signature)}) -> ::std::result::Result<{ret}, &'static {_RS_PRIM}str> {{", *setup]
+        if clauses:
+            lines.append(f"    let _zeta_steps = &::std::cell::Cell::new({MAX_GUARD_STEPS}i128);")
+        for i, (_, text) in enumerate(clauses):
+            lines += [f"    match self::_zeta_guard_{fn.name}_{i}({', '.join(['_zeta_steps', *seen])}) {{",
+                      f"        {_SOME}(true) => {{}}",
+                      f"        {_SOME}(false) => return {_ERR}({_rust_string('Precondition violated: ' + text)}),",
+                      f"        {_NONE} => return {_ERR}({_rust_string('Precondition violated: cannot evaluate ' + text)}),",
+                      "    }"]
+        lines += [f"    {_OK}(self::{gen._rs_ident(fn.name)}({', '.join(passed)}))", "}", ""]
+        return "\n".join([*parts, *lines])
+
+    def assemble(self, spec_fns: list[str], wrappers: list[str]) -> str:
+        return "\n".join([_RS_RUNTIME, *spec_fns, *wrappers]).rstrip() + "\n"
+
+
+def _rust_string(text: str) -> str:
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+# ---------------------------------------------------------------------------
+# Plugin entry point
+# ---------------------------------------------------------------------------
+
+
+def boundary_guard(ctx: PluginContext) -> PluginOutput:
+    """`ctx.program` is the verified implementation; `ctx.data` names the target and the locked functions."""
+    program, target, locked = ctx.program, ctx.data["target"], ctx.data["locked_functions"]
+    spec_fns = {it.name: it for it in program.items if isinstance(it, SpecFnDecl)}
+    declared = {it.name for it in program.items if isinstance(it, (FnDecl, StructDecl))}
+    guard: _PythonGuard | _RustGuard = (_PythonGuard if target == "python" else _RustGuard)(program, spec_fns)
+    findings: list[Finding] = []
+
+    def attempt(fn: FnDecl, rule_span: Span, what: str, build: Callable[[], str]) -> str:
+        try:
+            return build()
+        except NotExecutable as exc:
+            findings.append(Finding(
+                "ERROR", "GUARD_NOT_EXECUTABLE",
+                f"Cannot generate {guard_name(fn.name)}: {what} cannot be checked at run time ({exc})", fn.name, rule_span.line, rule_span.col))
+            return ""
+
+    wrappers: list[str] = []
+    guarded: list[FnDecl] = [it for it in program.items if isinstance(it, FnDecl) and it.name in locked]
+    for fn in guarded:
+        if guard_name(fn.name) in declared:
+            findings.append(Finding(
+                "ERROR", "GUARD_NAME_COLLISION", f"'{guard_name(fn.name)}' is already declared, so '{fn.name}' cannot get a guard with that name",
+                fn.name, fn.span.line, fn.span.col))
+        clauses = [(attempt(fn, r.span, f"`{format_expr(r)}`", lambda r=r: guard.expr(r)), format_expr(r)) for r in fn.requires]
+        wrappers.append(guard.wrapper(fn, clauses))
+
+    # spec fns call each other but never recursively, so this reaches a fixed point.
+    done: dict[str, str] = {}
+    while pending := [name for name in guard.needed if name not in done]:
+        for name in pending:
+            spec = spec_fns[name]
+            user = next((fn for fn in guarded if fn.requires), guarded[0])
+            done[name] = attempt(user, spec.span, f"spec fn '{name}'", lambda spec=spec: guard.spec_fn(spec))
+    if findings:
+        return PluginOutput(findings)
+    return PluginOutput(
+        details={"guards": {fn.name: guard_name(fn.name) for fn in guarded}, "max_steps": MAX_GUARD_STEPS},
+        code=guard.assemble(list(done.values()), wrappers))

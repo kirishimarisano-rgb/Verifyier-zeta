@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
 from zeta.ast_nodes import (
     FORBIDDEN_KEYWORDS,
@@ -52,6 +53,9 @@ from zeta.lexer import LexError
 from zeta.parser import ParseError, parse_source, read_source
 from zeta.typecheck import TypeCheckError, typecheck_program
 
+if TYPE_CHECKING:
+    from zeta.cases import GoldenCases
+
 LOCK_SCHEMA_VERSION = "zeta-lock-v0.1"
 
 
@@ -92,6 +96,11 @@ class MonitorReport:
     violations: list[AnticheatViolation] = field(default_factory=list)
     checked_items: list[str] = field(default_factory=list)
     implementation: Optional[Program] = field(default=None, repr=False)
+    specification: Optional[Program] = field(default=None, repr=False)
+    # The exact text this verdict is about, by role: "spec", "lock", "impl".
+    sources: dict[str, str] = field(default_factory=dict, repr=False)
+    # The lock's golden case entry, plus whether a case file was compared with it. None for a plain lock.
+    golden_cases: Optional[dict[str, Any]] = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -101,6 +110,7 @@ class MonitorReport:
             "impl_contract_sha256": self.impl_contract_sha256,
             "checked_items": self.checked_items,
             "violations": [v.to_dict() for v in self.violations],
+            **({"golden_cases": self.golden_cases} if self.golden_cases is not None else {}),
         }
 
 
@@ -471,8 +481,15 @@ def default_lock_path(spec_path: Path) -> Path:
     return spec_path.with_name(f"{stem}.zeta.lock.json")
 
 
-def lock_spec_file(spec_path: Path, out_path: Optional[Path] = None) -> tuple[Path, dict[str, Any]]:
-    program = parse_source(read_source(spec_path), source_path=str(spec_path))
+def lock_spec_file(
+    spec_path: Path,
+    out_path: Optional[Path] = None,
+    *,
+    before_write: Optional[Callable[[Program, str], dict[str, Any]]] = None,
+) -> tuple[Path, dict[str, Any]]:
+    """Write the lockfile. `before_write(program, text)` may veto it by raising ValueError, or add top-level entries."""
+    text = read_source(spec_path)
+    program = parse_source(text, source_path=str(spec_path))
     forbidden = check_forbidden(program)
     if forbidden:
         msgs = "; ".join(f"{v.line}:{v.col}: {v.message}" for v in forbidden)
@@ -484,6 +501,10 @@ def lock_spec_file(spec_path: Path, out_path: Optional[Path] = None) -> tuple[Pa
     target = out_path if out_path is not None else default_lock_path(spec_path)
     if target.exists() and target.resolve() == spec_path.resolve():
         raise ValueError("Refusing to overwrite the spec with its own lockfile")
+    if before_write is not None:
+        lock_data = {**before_write(program, text), **lock_data}
+        if error := _validate_lock_structure(lock_data):
+            raise ValueError(error)
     target.write_text(json.dumps(lock_data, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
     return target, lock_data
 
@@ -518,6 +539,11 @@ def _validate_lock_structure(lock_data: Any) -> Optional[str]:
     }
     if sha256_canonical(reconstructed_surface) != lock_data["contract_sha256"]:
         return "Lockfile tampered: top-level contract_sha256 does not match items"
+    if "golden_cases" in lock_data:  # written by `zeta lock --cases`
+        entry = lock_data["golden_cases"]
+        if (not isinstance(entry, dict) or entry.keys() != {"count", "sha256"} or type(entry["count"]) is not int
+                or entry["count"] < 1 or not isinstance(entry["sha256"], str) or not re.fullmatch("[0-9a-f]{64}", entry["sha256"])):
+            return "Malformed lockfile entry 'golden_cases'"
     return None
 
 
@@ -530,16 +556,20 @@ def _unique_keys(pairs):
     return result
 
 
-def monitor_files(spec_path: Path, lock_path: Path, impl_path: Path) -> MonitorReport:
+def monitor_files(
+    spec_path: Path, lock_path: Path, impl_path: Path, cases: Optional[GoldenCases] = None
+) -> MonitorReport:
     violations: list[AnticheatViolation] = []
     checked_items: list[str] = []
+    sources: dict[str, str] = {}
 
     # 1. Read and validate lockfile
     if not lock_path.exists():
         violations.append(AnticheatViolation(rule="LOCK_MISSING", message=f"Lockfile not found: {lock_path}"))
         return MonitorReport(passed=False, violations=violations)
     try:
-        lock_data = json.loads(lock_path.read_text(encoding="utf-8"), object_pairs_hook=_unique_keys)
+        sources["lock"] = lock_path.read_text(encoding="utf-8")
+        lock_data = json.loads(sources["lock"], object_pairs_hook=_unique_keys)
     except Exception as exc:
         violations.append(AnticheatViolation(rule="LOCK_INVALID", message=f"Failed to parse lockfile JSON: {exc}"))
         return MonitorReport(passed=False, violations=violations)
@@ -550,13 +580,23 @@ def monitor_files(spec_path: Path, lock_path: Path, impl_path: Path) -> MonitorR
         return MonitorReport(passed=False, lock_sha256=lock_data.get("contract_sha256") if isinstance(lock_data, dict) else None, violations=violations)
 
     lock_sha: str = lock_data["contract_sha256"]
+    golden = lock_data.get("golden_cases")
+    if cases is not None and golden is None:
+        violations.append(AnticheatViolation(rule="CASES_NOT_LOCKED", message="The lockfile records no golden cases; run zeta lock --cases first"))
+    elif cases is not None and cases.lock_entry() != golden:
+        difference = (f"expected {golden['count']} case(s), got {len(cases.cases)}" if len(cases.cases) != golden["count"]
+                      else "same number of cases, different content")
+        violations.append(AnticheatViolation(
+            rule="CASES_LOCK_MISMATCH", message=f"Golden cases do not match the lockfile: {difference} (case file or lockfile was modified)",
+            expected_sha256=golden["sha256"], actual_sha256=cases.sha256))
 
     # 2. Parse spec
     if not spec_path.exists():
         violations.append(AnticheatViolation(rule="SPEC_MISSING", message=f"Spec file not found: {spec_path}"))
         return MonitorReport(passed=False, lock_sha256=lock_sha, violations=violations)
     try:
-        spec_prog = parse_source(read_source(spec_path), source_path=str(spec_path))
+        sources["spec"] = read_source(spec_path)
+        spec_prog = parse_source(sources["spec"], source_path=str(spec_path))
     except (LexError, ParseError) as exc:
         violations.append(AnticheatViolation(rule="SPEC_PARSE_ERROR", message=str(exc), line=exc.line, col=exc.col))
         return MonitorReport(passed=False, lock_sha256=lock_sha, violations=violations)
@@ -586,7 +626,8 @@ def monitor_files(spec_path: Path, lock_path: Path, impl_path: Path) -> MonitorR
         violations.append(AnticheatViolation(rule="IMPL_MISSING", message=f"Implementation file not found: {impl_path}"))
         return MonitorReport(passed=False, spec_sha256=spec_sha, lock_sha256=lock_sha, violations=violations)
     try:
-        impl_prog = parse_source(read_source(impl_path), source_path=str(impl_path))
+        sources["impl"] = read_source(impl_path)
+        impl_prog = parse_source(sources["impl"], source_path=str(impl_path))
     except (LexError, ParseError) as exc:
         violations.append(AnticheatViolation(rule="IMPL_PARSE_ERROR", message=str(exc), line=exc.line, col=exc.col))
         return MonitorReport(passed=False, spec_sha256=spec_sha, lock_sha256=lock_sha, violations=violations)
@@ -704,4 +745,7 @@ def monitor_files(spec_path: Path, lock_path: Path, impl_path: Path) -> MonitorR
         violations=violations,
         checked_items=checked_items,
         implementation=impl_prog,
+        specification=spec_prog,
+        sources=sources,
+        golden_cases=None if golden is None else {**golden, "compared_with_file": cases is not None},
     )
