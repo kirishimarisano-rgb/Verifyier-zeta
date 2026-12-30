@@ -738,7 +738,7 @@ def build_verified(
     inputs = [spec_path, lock_path, impl_path]
     outputs = [out_path]
     receipt_path: Optional[Path] = None
-    cases = None
+    cases = review = None
     if plugins is not None:
         from zeta.cases import load_cases
 
@@ -746,6 +746,9 @@ def build_verified(
         if plugins.cases_path is not None:
             cases = load_cases(plugins.cases_path)
             inputs.append(plugins.cases_path)
+        review = plugins.load_review()
+        if review is not None:
+            inputs += [path for path, _ in review.files().values()]
         if "receipt" in names:
             receipt_path = plugins.receipt_path or out_path.with_name(out_path.name + ".receipt.json")
             outputs += [receipt_path, *([plugins.receipt_md_path] if plugins.receipt_md_path is not None else [])]
@@ -774,12 +777,13 @@ def build_verified(
         return BuildReport(passed=not errors, target=target, contract_sha256=mon.lock_sha256, monitor_report=mon, errors=errors, **fields)
 
     # Gate 1: Anticheat + Lock + Contract AST Equivalence + Typecheck
-    mon = monitor_files(spec_path=spec_path, lock_path=lock_path, impl_path=impl_path, **({"cases": cases} if cases else {}))
+    mon = monitor_files(spec_path=spec_path, lock_path=lock_path, impl_path=impl_path, **({"cases": cases} if cases else {}),
+                        **({"review": review} if review else {}))
     if plugins is not None and plugins.active("build"):
         from zeta.plugins import PluginSession
 
         paths = {"spec": spec_path, "lock": lock_path, "impl": impl_path}
-        session = PluginSession(plugins, "build", {label: (paths[label], text) for label, text in mon.sources.items()}, outputs, cases)
+        session = PluginSession(plugins, "build", {label: (paths[label], text) for label, text in mon.sources.items()}, outputs, cases, review)
     if not mon.passed:
         return report([{"rule": "BUILD_BLOCKED_BY_MONITOR", "message": "Code generation refused: zeta monitor failed"}])
 

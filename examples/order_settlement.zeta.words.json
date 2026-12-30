@@ -1,0 +1,65 @@
+{
+  "schema_version": "zeta-words-v0.3",
+  "functions": {
+    "capture": {
+      "name": "收款",
+      "text": "向客人收取這筆訂單的全部金額。回覆「是」代表收款成功，「否」代表這筆訂單現在不能收款。",
+      "inputs": {"o": {"name": "訂單"}},
+      "result": {"name": "收款成功"}
+    },
+    "ship": {
+      "name": "出貨",
+      "text": "把訂單標記為已出貨。回覆「是」代表成功，「否」代表這筆訂單現在不能出貨。",
+      "inputs": {"o": {"name": "訂單"}},
+      "result": {"name": "出貨成功"}
+    },
+    "refund": {
+      "name": "退款",
+      "text": "把已經收到的錢退回一部分或全部。回覆「是」代表退款成功，「否」代表不能這樣退。",
+      "inputs": {"o": {"name": "訂單"}, "value": {"name": "這次要退的金額", "unit": "元", "scale": 100}},
+      "result": {"name": "退款成功"}
+    },
+    "split_net": {
+      "name": "分帳計算",
+      "text": "把一筆淨額分給商家、平台和推薦人。推薦人的錢從平台手續費裡出，除不盡的零頭歸商家。",
+      "inputs": {
+        "net": {"name": "要分的淨額", "unit": "元", "scale": 100},
+        "fee_bps": {"name": "平台費率", "unit": "%", "scale": 100},
+        "referral_bps": {"name": "推薦人費率", "unit": "%", "scale": 100}
+      }
+    },
+    "settle": {
+      "name": "結算訂單",
+      "text": "訂單完成後，把沒有退掉的錢分給商家、平台和推薦人，並結束這筆訂單。",
+      "inputs": {
+        "o": {"name": "訂單"},
+        "fee_bps": {"name": "平台費率", "unit": "%", "scale": 100},
+        "referral_bps": {"name": "推薦人費率", "unit": "%", "scale": 100}
+      }
+    },
+    "next_to_settle": {
+      "name": "找下一筆要結算的訂單",
+      "text": "從清單裡找出第一筆已出貨、等著結算的訂單，回覆它的編號（從 0 開始）。沒有的話回覆 -1。",
+      "inputs": {"orders": {"name": "訂單清單"}},
+      "result": {"name": "找到的位置", "values": {"-1": "沒有"}}
+    }
+  },
+  "structs": {
+    "Order": {
+      "fields": {
+        "id": {"name": "訂單編號"},
+        "state": {"name": "狀態", "values": {"0": "已建立", "1": "已付款", "2": "已出貨", "3": "已結算", "4": "已全額退款"}},
+        "amount": {"name": "訂單金額", "unit": "元", "scale": 100},
+        "captured": {"name": "已收款", "unit": "元", "scale": 100},
+        "refunded": {"name": "已退款", "unit": "元", "scale": 100}
+      }
+    },
+    "Payout": {
+      "fields": {
+        "merchant": {"name": "商家拿到", "unit": "元", "scale": 100},
+        "platform": {"name": "平台拿到", "unit": "元", "scale": 100},
+        "referrer": {"name": "推薦人拿到", "unit": "元", "scale": 100}
+      }
+    }
+  }
+}

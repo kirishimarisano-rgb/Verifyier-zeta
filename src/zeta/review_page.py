@@ -1,0 +1,137 @@
+"""The review page: one HTML file with the questions for one reviewer.
+
+It shows no contract, asks for no confirmation and never loads anything: its content security policy forbids every
+connection and every script but its own. An optional words file (`.zeta.words.json`) replaces identifiers by names
+a reader outside the project understands. Wrong words could mislead a reviewer, so their fingerprint is part of the
+answers.
+
+    {
+      "schema_version": "zeta-words-v0.3",
+      "functions": {"refund": {"name": "Refund", "text": "A customer wants money back.",
+                               "inputs": {"value": {"name": "Amount", "unit": "NTD", "scale": 100}},
+                               "result": {"name": "Paid back"}}},
+      "structs": {"Order": {"fields": {"state": {"name": "State", "values": {"0": "new", "1": "paid"}}}}}
+    }
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import html
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Optional
+
+from zeta.anticheat import sha256_canonical
+from zeta.ast_nodes import ArrayType, FnDecl, PrimitiveType, Program, StructDecl, StructType, TypeNode, is_bool_type
+from zeta.cases import strict_json
+from zeta.registry import ReviewError
+from zeta.review import Deck, Session, question_id
+from zeta.scenes import type_range
+
+WORDS_VERSION = "zeta-words-v0.3"
+
+
+@dataclass(frozen=True)
+class Words:
+    functions: dict[str, Any]
+    structs: dict[str, Any]
+    sha256: Optional[str]
+    path: Optional[Path] = None
+
+
+NO_WORDS = Words({}, {}, None)
+
+
+def _label(raw: Any, where: str) -> None:
+    kinds = {"name": str, "text": str, "unit": str, "scale": int, "values": dict}
+    if not isinstance(raw, dict) or not raw.keys() <= kinds.keys() or not all(
+            isinstance(v, kinds[k]) and not isinstance(v, bool) for k, v in raw.items()):
+        raise ReviewError(f"{where} may only have name, text, unit, scale (a number) and values (an object)")
+    if raw.get("scale", 1) not in {10**i for i in range(19)}:
+        raise ReviewError(f"{where}: scale must be 1, 10, 100 and so on")
+    if not all(k.lstrip("-").isascii() and k.lstrip("-").isdigit() and str(int(k)) == k and isinstance(v, str) for k, v in raw.get("values", {}).items()):
+        raise ReviewError(f"{where}: values must map whole numbers to names")
+
+
+def load_words(path: Path, program: Program) -> Words:
+    """Every name has to exist in the contract, so that a misspelled entry cannot go unnoticed."""
+    try:
+        document = strict_json(path.read_bytes().decode("utf-8-sig"))
+    except OSError as exc:
+        raise ReviewError(f"Cannot read {path}: {exc.strerror or exc}") from exc
+    except ValueError as exc:
+        raise ReviewError(f"{path} is not a valid words file: {exc}") from exc
+    if not isinstance(document, dict) or not {"schema_version"} <= document.keys() <= {"schema_version", "functions", "structs"} \
+            or document["schema_version"] != WORDS_VERSION:
+        raise ReviewError(f"{path} must have schema_version {WORDS_VERSION!r} and may have functions and structs")
+    fns = {it.name: it for it in program.items if isinstance(it, FnDecl)}
+    structs = {it.name: it for it in program.items if isinstance(it, StructDecl)}
+
+    def known(names: Any, allowed: Any, where: str) -> dict[str, Any]:
+        if not isinstance(names, dict):
+            raise ReviewError(f"{path}: {where} must be an object")
+        if unknown := names.keys() - set(allowed):
+            raise ReviewError(f"{path}: {where}: the contract has no {', '.join(sorted(unknown))}")
+        return names
+
+    for name, entry in known(document.get("functions", {}), fns, "functions").items():
+        known(entry, ("name", "text", "inputs", "result"), f"function {name}")
+        _label({k: v for k, v in entry.items() if k in ("name", "text")}, f"{path}: function {name}")
+        _label(entry.get("result", {}), f"{path}: result of {name}")
+        for param, label in known(entry.get("inputs", {}), [p.name for p in fns[name].params], f"inputs of {name}").items():
+            _label(label, f"{path}: {name}.{param}")
+    for name, entry in known(document.get("structs", {}), structs, "structs").items():
+        for field, label in known(known(entry, ("fields",), f"struct {name}").get("fields", {}), [f.name for f in structs[name].fields], f"fields of {name}").items():
+            _label(label, f"{path}: {name}.{field}")
+    return Words(document.get("functions", {}), document.get("structs", {}), sha256_canonical(document), path)
+
+
+def _type(t: TypeNode, structs: dict[str, StructDecl]) -> dict[str, Any]:
+    if isinstance(t, ArrayType):
+        return {"t": "array", "of": _type(t.elem, structs)}
+    if isinstance(t, StructType):
+        return {"t": "struct", "name": t.name, "fields": [[f.name, _type(f.type_ann, structs)] for f in structs[t.name].fields]}
+    if is_bool_type(t):
+        return {"t": "bool"}
+    low, high = type_range(t)
+    return {"t": "int", "min": None if low is None else str(low), "max": None if high is None else str(high)}
+
+
+def _exact(value: Any) -> Any:
+    """Whole numbers as strings: a browser would round large ones."""
+    if isinstance(value, dict):
+        return {k: _exact(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_exact(v) for v in value]
+    return str(value) if isinstance(value, int) and not isinstance(value, bool) else value
+
+
+def _void(t: TypeNode) -> bool:
+    return isinstance(t, PrimitiveType) and t.name == "void"
+
+
+def render(program: Program, deck: Deck, *, title: str, reviewer: str = "", words: Words = NO_WORDS, earlier: Optional[list[Session]] = None) -> str:
+    structs = {it.name: it for it in program.items if isinstance(it, StructDecl)}
+    data = {
+        "id": hashlib.sha256(json.dumps([deck.contract_sha256, reviewer, words.sha256, deck.follows, [question_id(q) for q in deck.questions]]).encode()).hexdigest(),
+        "title": title, "file": title, "reviewer": reviewer, "contract_sha256": deck.contract_sha256, "words_sha256": words.sha256, "follows": deck.follows,
+        "again": deck.again > 0,
+        "sessions": [{"payload": s.payload, **({"key": s.key, "signature": s.signature} if s.signature else {})} for s in earlier or []],
+        "words": {"functions": words.functions, "structs": words.structs},
+        "functions": {it.name: {
+            "params": [[p.name, _type(p.type_ann, structs)] for p in it.params], "mutable": [p.name for p in it.params if p.mutable],
+            "result": None if _void(it.return_type) else _type(it.return_type, structs)} for it in program.items if isinstance(it, FnDecl)},
+        "questions": [{**{k: v if k in ("kind", "function", "path") else _exact(v) for k, v in q.to_dict().items()},
+                       "id": question_id(q), "raw": json.dumps(q.to_dict(), ensure_ascii=False)} for q in deck.questions],
+    }
+    here = Path(__file__).parent
+    page, script = ((here / f"review_page.{ext}").read_text(encoding="utf-8") for ext in ("html", "js"))
+    embedded = json.dumps(data, ensure_ascii=False).replace("<", "\\u003c").replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
+    parts = {"@@HASH@@": base64.b64encode(hashlib.sha256(script.encode("utf-8")).digest()).decode(), "@@TITLE@@": html.escape(title),
+             "@@SCRIPT@@": script, "@@DATA@@": embedded}
+    for mark, text in parts.items():  # the data comes last, so nothing in it is ever taken for a mark
+        page = page.replace(mark, text, 1)
+    return page

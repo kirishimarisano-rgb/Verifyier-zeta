@@ -1,0 +1,593 @@
+"""v0.3: reviews by people. Whatever is wrong with a record, a key or a contract, the answer has to be FAIL."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import re
+import shutil
+import subprocess
+import sys
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+import z3
+
+from zeta import cli, keys, review, review_page
+from zeta.ast_nodes import Program
+from zeta.keys import RECEIPT_DOMAIN, REVIEW_DOMAIN, Signer, load_signers, new_key, valid
+from zeta.mutate import contract_items, edit_mutants
+from zeta.parser import parse_source
+from zeta.registry import ReviewError
+from zeta.review import Record, check, deck, make_session, read_record, record_text, sign
+from zeta.scenes import Answer, Case, Choice, Explorer, Limit, Reach, flat, get
+from zeta.typecheck import typecheck_program
+
+ROOT = Path(__file__).resolve().parent.parent
+
+ACCOUNT = """
+struct Account { balance: i64, open: bool }
+
+fn withdraw(mut a: Account, amount: i64) -> bool
+    requires { a.balance >= 0; amount >= 1; amount <= 500; }
+    ensures {
+        result == (old(a.open) && amount <= old(a.balance));
+        result ==> a.balance == old(a.balance) - amount;
+        !result ==> a.balance == old(a.balance);
+        a.open == old(a.open);
+    }"""
+BODY = """
+{
+    if a.open && amount <= a.balance { a.balance = a.balance - amount; return true; }
+    return false;
+}
+"""
+
+
+def load(source: str) -> Program:
+    program = parse_source(source)
+    typecheck_program(program)
+    return program
+
+
+SPEC = load(ACCOUNT + ";")
+
+
+def ideal(program: Program, questions: list, name: str = "Ming", **options) -> review.Session:
+    """What someone answers who wants exactly this contract."""
+    explorer = Explorer(contract_items(program))
+    answers = [(q, explorer.reply(q)) for q in questions]
+    assert all(a is not None for _, a in answers)
+    return make_session(name, review.contract_sha256(program), answers, **options)
+
+
+@pytest.fixture(scope="module")
+def questions() -> list:
+    result = deck(SPEC)
+    assert not result.undecided
+    return result.questions
+
+
+@pytest.fixture(scope="module")
+def session(questions) -> review.Session:
+    return ideal(SPEC, questions)
+
+
+def rules(output) -> set[str]:
+    return {f.rule for f in output.findings if f.severity == "ERROR"}
+
+
+# ---------------------------------------------------------------------------
+# The verdict
+# ---------------------------------------------------------------------------
+
+
+def test_a_complete_review_passes(session, questions):
+    output = check(SPEC, Record((session,)))
+    assert not output.findings
+    report = output.details["reviewers"][0]
+    assert report["complete"] and report["not_ruled_out"] == 0
+    assert report["ruled_out"] + report["same_meaning"] + report["no_meaning"] == output.details["near_misses"] > 50
+    assert {type(q) for q in questions} >= {Case, Limit}
+
+
+def test_every_question_is_needed(session, questions):
+    for i in range(len(questions)):
+        shorter = make_session("Ming", session.contract_sha256, [(g.question, g.answer) for j, g in enumerate(session.given) if j != i])
+        assert "REVIEW_INCOMPLETE" in rules(check(SPEC, Record((shorter,)))), review.describe(questions[i])
+
+
+def test_answers_for_the_right_contract_refuse_every_near_miss(session):
+    """The point of the whole thing: the reviewer knows what they want, and the contract says something else."""
+    mutants = list(edit_mutants(contract_items(SPEC)))
+    explorer, checked = Explorer(contract_items(SPEC)), 0
+    for mutant in mutants[::9]:
+        twins = {"withdraw": explorer._twin(explorer.models["withdraw"], mutant.items)}
+        if explorer._same_meaning(explorer.models["withdraw"], twins["withdraw"]):
+            continue
+        assert rules(check(Program(mutant.items), Record((session,)))), (mutant.before, mutant.after)
+        checked += 1
+    assert checked >= 5
+
+
+@pytest.mark.parametrize("change, rule", [
+    (lambda q, a: Answer(not a.allowed) if isinstance(q, Case) and not a.allowed else None, "REVIEW_DISAGREES"),
+    (lambda q, a: Answer(False) if isinstance(q, Case) and a.allowed else None, "REVIEW_DISAGREES"),
+    (lambda q, a: replace(a, outcome={**a.outcome, "result": not a.outcome["result"]}) if isinstance(q, Case) and a.allowed else None, "REVIEW_DISAGREES"),
+    (lambda q, a: replace(a, open=frozenset({("result",)})) if isinstance(q, Case) and a.allowed else None, "REVIEW_DISAGREES"),
+    (lambda q, a: replace(a, high=499) if isinstance(q, Limit) and a.high == 500 else None, "REVIEW_DISAGREES"),
+    (lambda q, a: replace(a, high=None) if isinstance(q, Limit) and a.high == 500 else None, "REVIEW_DISAGREES"),
+    (lambda q, a: "unsure" if isinstance(q, Case) else None, "REVIEW_UNSURE"),
+])
+def test_one_different_answer_blocks(session, change, rule):
+    answers, changed = [], False
+    for g in session.given:
+        new = None if changed else change(g.question, g.answer)
+        changed = changed or new is not None
+        answers.append((g.question, g.answer if new is None else None if new == "unsure" else new))
+    if not changed:  # the deck needed no such question: ask one
+        explorer = Explorer(contract_items(SPEC))
+        inputs = {"a": {"balance": 9, "open": True}, "amount": 3}
+        question = Limit("withdraw", inputs, ("amount",)) if "high" in change.__code__.co_names or 499 in change.__code__.co_consts else Case(
+            "withdraw", inputs if rule != "REVIEW_DISAGREES" or change(Case("withdraw", inputs), Answer(False)) is None else {**inputs, "amount": 0})
+        reply = explorer.reply(question)
+        new = change(question, reply) or Answer(True, {"result": False, "mut": {"a": question.inputs["a"]}})
+        assert new != reply
+        answers.append((question, None if new == "unsure" else new))
+    assert rule in rules(check(SPEC, Record((make_session("Ming", session.contract_sha256, answers),))))
+
+
+def test_a_contract_that_permits_more_than_the_reviewer_said_is_refused(session):
+    loose = load(ACCOUNT.replace("!result ==> a.balance == old(a.balance);", "") + ";")
+    output = check(loose, Record((session,)))
+    assert "REVIEW_DISAGREES" in rules(output)
+
+
+def test_a_clause_that_nobody_was_asked_about_is_noticed(session):
+    """A hidden exception has to be written down in the contract, and then its near misses need an answer."""
+    hidden = load(ACCOUNT.replace("result == (old(a.open) && amount <= old(a.balance));",
+                                  "result == (old(a.open) && (amount <= old(a.balance) || amount == 437));") + ";")
+    assert "REVIEW_INCOMPLETE" in rules(check(hidden, Record((session,))))
+
+
+def test_answers_about_another_interface_are_not_used(session):
+    renamed = load(ACCOUNT.replace("fn withdraw", "fn take") + ";")
+    output = check(renamed, Record((session,)))
+    assert "REVIEW_INCOMPLETE" in rules(output) and any(f.rule == "REVIEW_OBSOLETE" for f in output.findings)
+
+
+def test_an_answer_without_an_outcome_is_not_ignored(session):
+    """`allowed` alone does not say enough to be used, but it can still contradict the contract."""
+    for amount, rule in ((0, {"REVIEW_DISAGREES", "REVIEW_TOO_FEW"}), (3, set())):
+        question = Case("withdraw", {"a": {"balance": 9, "open": True}, "amount": amount})
+        more = make_session("Ming", session.contract_sha256, [(question, Answer(True))])
+        assert rules(check(SPEC, Record((session, more)))) == rule
+
+
+def test_an_undecided_solver_never_passes(session, monkeypatch):
+    monkeypatch.setattr(Explorer, "_attempts", lambda *a: z3.unknown)
+    monkeypatch.setattr("zeta.scenes.find", lambda *a: z3.unknown)
+    assert "REVIEW_UNDECIDED" in rules(check(SPEC, Record((session,))))
+
+
+def test_an_empty_time_budget_never_passes(session):
+    assert "REVIEW_UNDECIDED" in rules(check(SPEC, Record((session,)), budget=review.Budget(0)))
+
+
+def test_codes_have_to_be_listed():
+    program = load("fn next(state: u32) -> u32 requires { state <= 2; } ensures { result == state + 1; };")
+    asked = deck(program).questions
+    assert any(isinstance(q, Reach) for q in asked)
+    full = ideal(program, asked)
+    assert not check(program, Record((full,))).findings
+    without = make_session("Ming", full.contract_sha256, [(g.question, g.answer) for g in full.given if not isinstance(g.question, Reach)])
+    assert "REVIEW_INCOMPLETE" in rules(check(program, Record((without,))))
+
+
+def test_several_right_outcomes():
+    program = load("fn pick(x: i64) -> i64 requires { x > 0; x < 100; } ensures { result == x || result == 0 - x; };")
+    asked = deck(program).questions
+    assert any(isinstance(q, Choice) for q in asked)
+    full = ideal(program, asked)
+    assert not check(program, Record((full,))).findings
+    strict = load("fn pick(x: i64) -> i64 requires { x > 0; x < 100; } ensures { result == x; };")
+    assert "REVIEW_DISAGREES" in rules(check(strict, Record((full,))))
+
+
+# ---------------------------------------------------------------------------
+# Several people, several sessions
+# ---------------------------------------------------------------------------
+
+
+def test_reviewers_are_counted_as_people(session, questions):
+    second = ideal(SPEC, questions, "Lan")
+    again = ideal(SPEC, questions, "  MING ", date="2026-12-31")
+    assert "REVIEW_TOO_FEW" in rules(check(SPEC, Record((session,)), reviewers=2))
+    assert "REVIEW_TOO_FEW" in rules(check(SPEC, Record((session, again)), reviewers=2))
+    assert not check(SPEC, Record((session, second)), reviewers=2).findings
+
+
+def test_every_reviewer_counts_even_if_enough_others_agree(session):
+    q = session.given[0].question
+    wrong = make_session("Lan", session.contract_sha256, [(q, None)])
+    assert "REVIEW_UNSURE" in rules(check(SPEC, Record((session, wrong)), reviewers=1))
+
+
+def test_disagreeing_reviewers_are_reported_as_such(session):
+    limit = Limit("withdraw", {"a": {"balance": 5, "open": True}, "amount": 3}, ("amount",))
+    one = make_session("Ming", session.contract_sha256, [(limit, Answer(True, low=1, high=500))])
+    two = make_session("Lan", session.contract_sha256, [(limit, Answer(True, low=0, high=500))])
+    found = [f for f in check(SPEC, Record((one, two))).findings if f.rule == "REVIEWERS_DISAGREE"]
+    assert len(found) == 1 and "Ming: from 1 to 500" in found[0].message and "Lan: from 0 to 500" in found[0].message
+
+
+def test_changed_answers_keep_their_history(session):
+    limit = Limit("withdraw", {"a": {"balance": 5, "open": True}, "amount": 3}, ("amount",))
+    wrong = make_session("Ming", session.contract_sha256, [(limit, Answer(True, low=0, high=500))])
+    right = make_session("Ming", session.contract_sha256, [(limit, Answer(True, low=1, high=500))], follows=[wrong.digest])
+    assert "REVIEW_DISAGREES" in rules(check(SPEC, Record((session, wrong))))
+    output = check(SPEC, Record((session, wrong, right)))
+    assert not output.findings and output.details["reviewers"][0]["revised"] == 1
+    assert "REVIEW_HISTORY_MISSING" in rules(check(SPEC, Record((session, right))))
+    unordered = make_session("Ming", session.contract_sha256, [(limit, Answer(True, low=1, high=500))])
+    assert "REVIEW_CONTRADICTION" in rules(check(SPEC, Record((session, wrong, unordered))))
+
+
+def test_only_the_difference_is_asked_after_a_change(session, questions):
+    record = Record((session,))
+    assert deck(SPEC, record, "ming").questions == []
+    assert len(deck(SPEC, record, "Lan").questions) == len(questions)  # nobody inherits another person's answers
+    changed = load(ACCOUNT.replace("amount <= 500", "amount <= 800") + ";")
+    second = deck(changed, record, "Ming")
+    assert 0 < second.new + second.again < len(questions) and second.kept > 0
+    assert second.follows == [session.digest]
+    if second.again:
+        assert second.decoys > 0  # being asked again must not mean "you were wrong"
+    more = ideal(changed, second.questions, follows=second.follows)
+    assert not check(changed, Record((session, more))).findings
+    assert rules(check(SPEC, Record((session, more))))  # and the old contract is not what they want any more
+
+
+# ---------------------------------------------------------------------------
+# Record files
+# ---------------------------------------------------------------------------
+
+
+def test_records_survive_a_round_trip(session, tmp_path):
+    path = tmp_path / "r.zeta.review.json"
+    path.write_text(record_text([session]), encoding="utf-8")
+    record = review.load_record([path, path])
+    assert record.sessions == (session,)  # the same session in two files counts once
+
+
+def _payload(session, **changes) -> dict:
+    return {**json.loads(session.payload), **changes}
+
+
+@pytest.mark.parametrize("damage", [
+    lambda b: b.update(extra=1), lambda b: b.pop("follows"), lambda b: b.update(schema_version="zeta-review-session-v9"),
+    lambda b: b.update(reviewer="  "), lambda b: b.update(answers=[]), lambda b: b.update(follows=["abc"]), lambda b: b.update(contract_sha256="x"),
+    lambda b: b.update(answers=b["answers"][:1] * 2), lambda b: b["answers"][0].update(answer={}), lambda b: b["answers"][0].update(answer={"unsure": False}),
+    lambda b: b["answers"][0].update(answer={"allowed": 1}), lambda b: b["answers"][0].update(answer={"allowed": False, "outcome": {}}),
+    lambda b: b["answers"][0]["question"].update(kind="other"), lambda b: b["answers"][0]["question"].update(kind=["case"]),
+    lambda b: b["answers"][0]["question"].update(note="hm"), lambda b: b["answers"][0].update(note=5),
+])
+def test_malformed_sessions_are_refused(session, damage):
+    body = _payload(session)
+    damage(body)
+    with pytest.raises(ReviewError):
+        read_record(json.dumps({"schema_version": review.RECORD_VERSION, "sessions": [{"payload": json.dumps(body)}]}).encode(), "r")
+
+
+@pytest.mark.parametrize("text", [
+    "", "[]", '{"schema_version": "zeta-review-v0.3", "sessions": []}', '{"schema_version": "zeta-review-v9", "sessions": [{}]}',
+    '{"schema_version": "zeta-review-v0.3", "schema_version": "zeta-review-v0.3", "sessions": [{}]}', "\udcff",
+    '{"schema_version": "zeta-review-v0.3", "sessions": [{"payload": "{\\"a\\": 1, \\"a\\": 1}"}]}',
+    '{"schema_version": "zeta-review-v0.3", "sessions": [{"payload": "{\\"a\\": 1.5}"}]}',
+])
+def test_malformed_records_are_refused(text):
+    with pytest.raises(ReviewError):
+        read_record(text.encode("utf-8", "surrogateescape"), "r")
+
+
+# ---------------------------------------------------------------------------
+# Signatures and signers
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def pems(tmp_path) -> dict[str, Signer]:
+    for name in ("ming", "lan", "ci", "thief"):
+        new_key(tmp_path / f"{name}.pem")
+    return {name: Signer(tmp_path / f"{name}.pem") for name in ("ming", "lan", "ci", "thief")}
+
+
+def write_signers(path: Path, pems, **changes) -> Path:
+    document = {"schema_version": keys.SIGNERS_VERSION, "min_reviewers": 1, "auditors": {"Ming": [pems["ming"].public], "Lan": [pems["lan"].public]},
+                "builders": {"ci": [pems["ci"].public]}, **changes}
+    path.write_text(json.dumps(document), encoding="utf-8")
+    return path
+
+
+def test_a_signature_is_bound_to_the_text_the_key_and_the_purpose(pems):
+    signature = pems["ming"].sign(REVIEW_DOMAIN, b"text")
+    assert valid(pems["ming"].public, signature, REVIEW_DOMAIN, b"text")
+    assert not valid(pems["ming"].public, signature, REVIEW_DOMAIN, b"other")
+    assert not valid(pems["ming"].public, signature, RECEIPT_DOMAIN, b"text")
+    assert not valid(pems["lan"].public, signature, REVIEW_DOMAIN, b"text")
+    assert not valid("00" * 31, signature, REVIEW_DOMAIN, b"text")
+
+
+def test_only_trusted_signatures_count(session, pems, tmp_path):
+    signers = load_signers(write_signers(tmp_path / "signers.json", pems))
+    good = sign(session, pems["ming"])
+
+    def verdict(*sessions) -> set[str]:
+        return rules(check(SPEC, Record(sessions), signers=signers))
+
+    assert verdict(good) == set()
+    assert verdict(session) == {"REVIEW_UNSIGNED"}
+    assert verdict(sign(session, pems["thief"])) == {"REVIEW_UNKNOWN_KEY"}
+    assert verdict(sign(session, pems["lan"])) == {"REVIEW_UNKNOWN_KEY"}  # an auditor's key, but not Ming's
+    assert verdict(sign(session, pems["ci"])) == {"REVIEW_UNKNOWN_KEY"}  # a builder cannot approve a contract
+    body = session.payload.replace('"date": ""', '"date": "2020-01-01"')
+    assert body != session.payload
+    forged = review.read_session({"payload": body, "key": good.key, "signature": good.signature}, "s")
+    assert verdict(forged) == {"REVIEW_SIGNATURE_INVALID"}
+    assert rules(check(SPEC, Record((forged,)))) == {"REVIEW_SIGNATURE_INVALID"}  # also without a signers file
+
+
+def test_one_key_is_one_person(session, questions, pems):
+    ming, lan = sign(session, pems["ming"]), sign(ideal(SPEC, questions, "Lan"), pems["ming"])
+    assert "REVIEW_KEY_SHARED" in rules(check(SPEC, Record((ming, lan)), reviewers=2))
+
+
+def test_without_the_library_nothing_is_verified(session, pems, monkeypatch):
+    good = sign(session, pems["ming"])
+    monkeypatch.setitem(sys.modules, "cryptography.hazmat.primitives.asymmetric", None)
+    assert rules(check(SPEC, Record((good,)))) == {"REVIEW_SIGNATURE_INVALID"}
+
+
+def test_keys_are_never_overwritten(tmp_path):
+    new_key(tmp_path / "k.pem")
+    before = (tmp_path / "k.pem").read_bytes()
+    with pytest.raises(ReviewError):
+        new_key(tmp_path / "k.pem")
+    assert (tmp_path / "k.pem").read_bytes() == before
+
+
+@pytest.mark.parametrize("changes", [
+    {"schema_version": "x"}, {"min_reviewers": 0}, {"min_reviewers": 3}, {"min_reviewers": True}, {"auditors": {}}, {"auditors": {"Ming": []}},
+    {"auditors": {"Ming": ["AB" * 32]}}, {"auditors": {"Ming": ["ab" * 32], " ming": ["cd" * 32]}}, {"auditors": {"Ming": ["ab" * 32, "ab" * 32]}},
+    {"auditors": {"Ming": ["ab" * 32]}, "builders": {"ci": ["ab" * 32]}}, {"builders": []}, {"more": 1},
+])
+def test_malformed_trust_files_are_refused(pems, tmp_path, changes):
+    with pytest.raises(ReviewError):
+        load_signers(write_signers(tmp_path / "signers.json", pems, **changes))
+
+
+def test_the_trust_file_can_be_pinned(pems, tmp_path):
+    path = write_signers(tmp_path / "signers.json", pems)
+    fingerprint = load_signers(path).sha256
+    assert load_signers(path, fingerprint.upper()).sha256 == fingerprint
+    write_signers(path, pems, auditors={"Ming": [pems["thief"].public]})
+    with pytest.raises(ReviewError, match="fingerprint"):
+        load_signers(path, fingerprint)
+
+
+# ---------------------------------------------------------------------------
+# lock, monitor and build
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def project(tmp_path, session, pems):
+    files = {"spec": tmp_path / "account.zeta.spec", "impl": tmp_path / "account.zeta", "lock": tmp_path / "account.zeta.lock.json",
+             "review": tmp_path / "account.zeta.review.json", "signers": write_signers(tmp_path / "signers.json", pems)}
+    files["spec"].write_text(ACCOUNT + ";", encoding="utf-8")
+    files["impl"].write_text(ACCOUNT + BODY, encoding="utf-8")
+    files["review"].write_text(record_text([sign(session, pems["ming"])]), encoding="utf-8")
+    return files
+
+
+def run(capsys, *argv) -> tuple[int, dict]:
+    code = cli.main([*map(str, argv), "--json"])
+    return code, json.loads(capsys.readouterr().out)
+
+
+def all_rules(document) -> set[str]:
+    if isinstance(document, dict):
+        return ({document["rule"]} if isinstance(document.get("rule"), str) else set()).union(*map(all_rules, document.values()))
+    return set().union(*map(all_rules, document)) if isinstance(document, list) else set()
+
+
+def test_lock_monitor_and_build_with_a_signed_review(project, tmp_path, capsys):
+    p, options = project, ("--review", project["review"], "--signers", project["signers"])
+    code, out = run(capsys, "lock", p["spec"], *options)
+    assert code == 0 and out["review"]["reviewers"] == ["ming"] and out["review"]["signers_sha256"] == load_signers(p["signers"]).sha256
+    three = ("--spec", p["spec"], "--lock", p["lock"], "--impl", p["impl"])
+    code, out = run(capsys, "monitor", *three, *options)
+    assert code == 0 and out["review"]["compared_with_file"] is True
+    code, out = run(capsys, "monitor", *three)
+    assert code == 0 and out["review"]["compared_with_file"] is False
+    for target, suffix in (("python", "py"), ("rust", "rs")):
+        made = tmp_path / f"out.{suffix}"
+        code, out = run(capsys, "build", *three, "--target", target, "-o", made, "--compile-check", *options, "--receipt", tmp_path / f"{suffix}.receipt.json")
+        assert code == 0 and made.exists()
+        receipt = json.loads((tmp_path / f"{suffix}.receipt.json").read_text(encoding="utf-8"))
+        assert next(x for x in receipt["plugins"] if x["name"] == "human-review")["details"]["reviewers"][0]["complete"] is True
+
+
+def test_a_wrong_contract_gets_no_lockfile(project, capsys):
+    project["spec"].write_text(ACCOUNT.replace("amount <= 500", "amount < 500") + ";", encoding="utf-8")
+    code, out = run(capsys, "lock", project["spec"], "--review", project["review"])
+    assert code == 1 and not project["lock"].exists() and "REVIEW_DISAGREES" in all_rules(out)
+
+
+def test_relocking_a_changed_contract_does_not_help(project, tmp_path, capsys):
+    """Someone who can edit every file, but has no auditor's key, changes the contract and locks it again."""
+    p = project
+    assert run(capsys, "lock", p["spec"], "--review", p["review"], "--signers", p["signers"])[0] == 0
+    entry = json.loads(p["lock"].read_text(encoding="utf-8"))["review"]
+    for path, end in ((p["spec"], ";"), (p["impl"], BODY)):
+        path.write_text(ACCOUNT.replace("amount <= 500", "amount <= 5000") + end, encoding="utf-8")
+    p["lock"].unlink()
+    assert run(capsys, "lock", p["spec"])[0] == 0  # a plain lock still works
+    lock = json.loads(p["lock"].read_text(encoding="utf-8"))
+    p["lock"].write_text(json.dumps({**lock, "review": entry}), encoding="utf-8")
+    code, out = run(capsys, "build", "--spec", p["spec"], "--lock", p["lock"], "--impl", p["impl"], "--target", "python", "-o", tmp_path / "out.py",
+                    "--review", p["review"], "--signers", p["signers"])
+    assert code == 1 and not (tmp_path / "out.py").exists() and "REVIEW_DISAGREES" in all_rules(out)
+
+
+def test_monitor_notices_every_change_of_the_review(project, session, pems, capsys):
+    p = project
+    three = ("--spec", p["spec"], "--lock", p["lock"], "--impl", p["impl"])
+    assert run(capsys, "lock", p["spec"])[0] == 0
+    assert "REVIEW_NOT_LOCKED" in all_rules(run(capsys, "monitor", *three, "--review", p["review"])[1])
+    assert run(capsys, "lock", p["spec"], "--review", p["review"], "--signers", p["signers"])[0] == 0
+    assert "REVIEW_LOCK_MISMATCH" in all_rules(run(capsys, "monitor", *three, "--review", p["review"])[1])  # without the signers file
+    other = make_session("Ming", session.contract_sha256, [(session.given[0].question, session.given[0].answer)])
+    p["review"].write_text(record_text([sign(session, pems["ming"]), sign(other, pems["ming"])]), encoding="utf-8")
+    assert "REVIEW_LOCK_MISMATCH" in all_rules(run(capsys, "monitor", *three, "--review", p["review"], "--signers", p["signers"])[1])
+    lock = json.loads(p["lock"].read_text(encoding="utf-8"))
+    for bad in ({}, None, {**lock["review"], "required": 0}, {**lock["review"], "required": 2}, {**lock["review"], "sha256": "x"}, {**lock["review"], "more": 1}):
+        p["lock"].write_text(json.dumps({**lock, "review": bad}), encoding="utf-8")
+        assert "LOCK_TAMPERED" in all_rules(run(capsys, "monitor", *three)[1])
+
+
+def test_requests_that_cannot_be_met_fail(project, capsys):
+    p = project
+    for options in (("--reviewers", "2"), ("--signers", p["signers"]), ("--plugin", "human-review"), ("--review", p["review"], "--signers-sha256", "ab" * 32)):
+        assert all_rules(run(capsys, "audit", p["spec"], *options)[1]) == {"PLUGIN_CONFIG_INVALID"}
+    assert "REVIEW_INVALID" in all_rules(run(capsys, "audit", p["spec"], "--review", p["spec"])[1])
+    assert "REVIEW_INVALID" in all_rules(run(capsys, "audit", p["spec"], "--review", p["review"], "--signers", p["signers"], "--signers-sha256", "ab" * 32)[1])
+    assert "PLUGIN_TIMEOUT" in all_rules(run(capsys, "audit", p["spec"], "--review", p["review"], "--plugin-timeout-ms", "1")[1])
+    before = p["review"].read_bytes()
+    assert run(capsys, "lock", p["spec"], "--review", p["review"], "-o", p["review"])[0] == 1 and p["review"].read_bytes() == before
+
+
+def test_a_crash_is_a_failure(project, capsys, monkeypatch):
+    monkeypatch.setattr(review, "near_misses", lambda items: 1 / 0)
+    assert "PLUGIN_CRASHED" in all_rules(run(capsys, "audit", project["spec"], "--review", project["review"])[1])
+
+
+def test_the_command_line_tells_the_whole_story(project, tmp_path, capsys):
+    p = project
+    code, out = run(capsys, "review", "check", p["spec"], "--review", p["review"], "--signers", p["signers"])
+    assert code == 0 and out["status"] == "PASS"
+    assert run(capsys, "review", "check", p["spec"], "--review", p["review"], "--reviewers", "2")[0] == 1
+    code, out = run(capsys, "review", "show", p["review"])
+    assert code == 0 and out["sessions"][0]["reviewer"] == "Ming" and out["sessions"][0]["key"]
+    page = tmp_path / "page.html"
+    code, out = run(capsys, "review", "ask", p["spec"], "-o", page)
+    assert code == 0 and out["questions"] > 0 and page.exists()
+    code, out = run(capsys, "review", "ask", p["spec"], "--review", p["review"], "--reviewer", "Ming", "-o", tmp_path / "second.html")
+    assert code == 0 and out["questions"] == 0 and not (tmp_path / "second.html").exists()
+    assert run(capsys, "review", "ask", p["spec"], "--review", p["review"])[0] == 1
+    assert run(capsys, "review", "ask", p["spec"], "-o", p["spec"])[0] == 1 and "withdraw" in p["spec"].read_text(encoding="utf-8")
+    code, out = run(capsys, "key", "new", tmp_path / "new.pem")
+    assert code == 0 and run(capsys, "key", "show", tmp_path / "new.pem")[1]["key"] == out["key"]
+
+
+def test_signing_from_the_command_line(session, questions, tmp_path, pems, capsys):
+    path = tmp_path / "both.zeta.review.json"
+    path.write_text(record_text([session, ideal(SPEC, questions, "Lan")]), encoding="utf-8")
+    code, out = run(capsys, "review", "sign", path, "--key", tmp_path / "ming.pem", "--reviewer", "ming")
+    assert code == 0 and out["signed"] == [session.digest]
+    ming, lan = review.load_record([path]).sessions
+    assert ming.key == pems["ming"].public and lan.signature is None  # nobody signs for somebody else
+    assert run(capsys, "review", "sign", path, "--key", tmp_path / "ming.pem", "--reviewer", "Nobody")[0] == 1
+
+
+def test_plain_commands_do_not_load_any_of_this():
+    code = ("import sys; from zeta.cli import main; main(['audit', 'examples/bank_transfer.zeta.spec', '--json']); "
+            "sys.exit(any(m in sys.modules for m in ('zeta.review', 'zeta.scenes', 'zeta.keys', 'zeta.plugins', 'cryptography')))")
+    assert subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, env={**__import__("os").environ, "PYTHONPATH": "src"}).returncode == 0
+
+
+# ---------------------------------------------------------------------------
+# The page
+# ---------------------------------------------------------------------------
+
+BIG = load("struct Box { size: u64, label: bool } fn grow(mut b: Box, by: Array<int>, code: u32) -> Box "
+           "requires { len(by) <= 2; code <= 3; } ensures { result.size == old(b.size); result.label == !b.label; b.label == old(b.label); };")
+
+
+def page_data(page: str) -> dict:
+    return json.loads(re.search(r'id="data">(.*?)</script>', page, re.S).group(1))
+
+
+def test_the_page_is_closed_and_gives_nothing_away(questions):
+    page = review_page.render(SPEC, deck(SPEC), title="x</title><script>alert(1)</script>")
+    script = re.search(r"<script>(.*?)</script>", page, re.S).group(1)
+    assert f"'sha256-{base64.b64encode(hashlib.sha256(script.encode()).digest()).decode()}'" in page
+    assert page.count("<script") == 2 and "default-src 'none'" in page and "alert(1)</script>" not in page
+    assert not re.search(r"https?://|innerHTML|eval\(|fetch\(|XMLHttp", page)
+    data = page_data(page)
+    assert "requires" not in page and "ensures" not in page and "old(" not in page
+    assert data["questions"][0].keys() <= {"kind", "function", "inputs", "options", "path", "values", "id", "raw"}
+
+
+def test_words_must_belong_to_the_contract(tmp_path):
+    good = {"schema_version": review_page.WORDS_VERSION, "functions": {"withdraw": {"name": "Take money out", "inputs": {"amount": {"unit": "EUR", "scale": 100}}}},
+            "structs": {"Account": {"fields": {"open": {"name": "</script><b>"}}}}}
+    path = tmp_path / "w.json"
+    path.write_text(json.dumps(good), encoding="utf-8")
+    words = review_page.load_words(path, SPEC)
+    page = review_page.render(SPEC, deck(SPEC), title="t", words=words)
+    assert page_data(page)["words_sha256"] == words.sha256 and "</script><b>" not in page
+    for wrong in ({**good, "functions": {"withdrw": {}}}, {**good, "structs": {"Account": {"fields": {"opn": {}}}}}, {**good, "more": {}},
+                  {**good, "functions": {"withdraw": {"inputs": {"amount": {"scale": 3}}}}}, {**good, "functions": {"withdraw": {"inputs": {"amount": {"values": {"x": "y"}}}}}},
+                  {**good, "functions": {"withdraw": {"inputs": {"sum": {}}}}}, {**good, "schema_version": "x"}):
+        path.write_text(json.dumps(wrong), encoding="utf-8")
+        with pytest.raises(ReviewError):
+            review_page.load_words(path, SPEC)
+
+
+SHIM = """
+const fs = require("fs"), node = () => ({ style: {}, append() {}, setAttribute() {}, addEventListener() {}, replaceChildren() {}, querySelector: () => null, focus() {}, textContent: "" });
+const parts = {}, page = fs.readFileSync(process.argv[2], "utf8"), pick = r => r.exec(page)[1];
+globalThis.document = { getElementById: id => parts[id] || (parts[id] = node()), createElement: node, documentElement: {}, querySelector: node, body: node() };
+globalThis.scrollTo = () => {}; globalThis.scrollY = 0;
+globalThis.localStorage = { getItem: () => JSON.stringify({ name: "Ming", lang: process.argv[4], answers: JSON.parse(fs.readFileSync(process.argv[3], "utf8")) }), setItem() {} };
+document.getElementById("data").textContent = pick(/id="data">(.*?)<\\/script>/s);
+eval(pick(/<script>(.*?)<\\/script>/s) + "; for (let i = -1; i <= D.questions.length; i++) { state.at = i; draw(); } "
+  + "if (progress() !== 0) throw new Error('incomplete'); process.stdout.write(payload());");
+"""
+
+
+def draft(explorer: Explorer, question, answer: Answer) -> dict:
+    """An answer the way the page keeps it while it is being edited."""
+    if isinstance(question, Reach):
+        return {"codes": {str(v): v in answer.values for v in question.values}}
+    if not answer.allowed:
+        return {"allowed": False}
+    if isinstance(question, Limit):
+        return {"allowed": True, **{k: None if v is None else str(v) for k, v in (("low", answer.low), ("high", answer.high))},
+                "nolow": answer.low is None, "nohigh": answer.high is None}
+    if isinstance(question, Choice):
+        return {"allowed": True, "right": {str(i): i in answer.right for i in range(len(question.options))}}
+    leaves = [path for path, _ in explorer._output_leaves(explorer.models[question.function])]
+    return {"allowed": True, "parts": {".".join(p): {"value": review_page._exact(get(flat(answer.outcome), p)), "open": p in answer.open} for p in leaves}}
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="needs Node.js")
+@pytest.mark.parametrize("language", ["zh", "en"])
+@pytest.mark.parametrize("program", [SPEC, BIG], ids=["account", "big"])
+def test_the_page_exports_exactly_what_was_answered(program, language, tmp_path):
+    asked, explorer = deck(program), Explorer(contract_items(program))
+    big = Case("grow", {"b": {"size": 2**64 - 1, "label": True}, "by": [10**30, -5], "code": 3})
+    asked.questions += [big] if program is BIG else []
+    answers = {review.question_id(q): draft(explorer, q, explorer.reply(q)) for q in asked.questions}
+    for name, text in (("page.html", review_page.render(program, asked, title="t")), ("answers.json", json.dumps(answers)), ("shim.js", SHIM)):
+        (tmp_path / name).write_text(text, encoding="utf-8")
+    done = subprocess.run(["node", str(tmp_path / "shim.js"), str(tmp_path / "page.html"), str(tmp_path / "answers.json"), language],
+                          capture_output=True, encoding="utf-8", timeout=60)
+    assert done.returncode == 0, done.stderr
+    session = review.read_session({"payload": done.stdout}, "page")
+    assert [(g.question, g.answer) for g in session.given] == [(q, explorer.reply(q)) for q in asked.questions]
+    assert session.contract_sha256 == asked.contract_sha256 and session.reviewer == "Ming"
+    assert not check(program, Record((session,))).findings

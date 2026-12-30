@@ -28,14 +28,17 @@ import time
 import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Iterable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Optional
 
 from zeta.agent import AgentCommandError, build_agent_argv, resolve_program
 from zeta.anticheat import extract_contract_surface
 from zeta.ast_nodes import Program
 from zeta.cases import GoldenCases, load_cases, strict_json
-from zeta.registry import BUILTIN_PLUGINS, CONTRACT_PLUGINS, PROFILES, PluginConfigError, plugins_for
+from zeta.registry import CONTRACT_PLUGINS, PLUGINS, PROFILES, PluginConfigError, plugins_for
 from zeta.typecheck import typecheck_program
+
+if TYPE_CHECKING:
+    from zeta.review import ReviewRequest
 
 PLUGIN_SCHEMA_VERSION = "zeta-plugin-v0.2"
 SEVERITIES = ("ERROR", "WARNING", "INFO")
@@ -110,6 +113,7 @@ class PluginContext:
     budget: Budget
     cases: Optional[GoldenCases] = None
     data: dict[str, Any] = field(default_factory=dict)
+    review: Optional[ReviewRequest] = None
 
 
 @dataclass(frozen=True)
@@ -121,6 +125,21 @@ class PluginConfig:
     cases_path: Optional[Path] = None
     receipt_path: Optional[Path] = None
     receipt_md_path: Optional[Path] = None
+    review_paths: tuple[Path, ...] = ()
+    reviewers: Optional[int] = None
+    signers_path: Optional[Path] = None
+    signers_sha256: Optional[str] = None
+    slow_timeout_ms: int = 600_000  # for plugins that are marked as slow
+
+    def limit_ms(self, name: str) -> int:
+        return self.slow_timeout_ms if PLUGINS[name].slow else self.timeout_ms
+
+    def load_review(self) -> Optional[ReviewRequest]:
+        if not self.review_paths:
+            return None
+        from zeta.review import ReviewRequest
+
+        return ReviewRequest.load(self.review_paths, self.reviewers, self.signers_path, self.signers_sha256)
 
     def names(self, command: str) -> list[str]:
         """The built-in plugins to run, in registry order. Raises instead of ignoring a request."""
@@ -132,15 +151,22 @@ class PluginConfig:
             if name not in available:
                 raise PluginConfigError(f"Plugin {name!r} is not available for 'zeta {command}'; use one of {', '.join(available)}")
         if self.profile == "deep":
-            wanted |= {name for name in available if BUILTIN_PLUGINS[name].deep}
-        for implied, path in (("golden-cases", self.cases_path), ("receipt", self.receipt_path), ("receipt", self.receipt_md_path)):
+            wanted |= {name for name in available if PLUGINS[name].deep}
+        for implied, path in (("golden-cases", self.cases_path), ("receipt", self.receipt_path), ("receipt", self.receipt_md_path),
+                              ("human-review", next(iter(self.review_paths), None))):
             if path is not None:
                 if implied not in available:
                     raise PluginConfigError(f"{path}: plugin {implied!r} is not available for 'zeta {command}'")
                 wanted.add(implied)
         if "golden-cases" in wanted and self.cases_path is None:
             raise PluginConfigError("Plugin 'golden-cases' needs a case file: --cases <file.zeta.cases.json>")
-        return [name for name in BUILTIN_PLUGINS if name in wanted]
+        if "human-review" in wanted and not self.review_paths:
+            raise PluginConfigError("Plugin 'human-review' needs the answers of a reviewer: --review <file.zeta.review.json>")
+        if "human-review" not in wanted and (self.reviewers is not None or self.signers_path is not None):
+            raise PluginConfigError("--reviewers and --signers need the answers of a reviewer: --review <file.zeta.review.json>")
+        if self.signers_sha256 is not None and self.signers_path is None:
+            raise PluginConfigError("--signers-sha256 needs a signers file: --signers <file>")
+        return [name for name in PLUGINS if name in wanted]
 
     def active(self, command: str) -> bool:
         return bool(self.names(command) or self.external)
@@ -326,10 +352,11 @@ class PluginSession:
     """
 
     def __init__(self, config: PluginConfig, command: str, sources: dict[str, tuple[Path, str]],
-                 outputs: Iterable[Path] = (), cases: Optional[GoldenCases] = None) -> None:
+                 outputs: Iterable[Path] = (), cases: Optional[GoldenCases] = None, review: Optional[ReviewRequest] = None) -> None:
         self.config, self.command = config, command
         self.names = config.names(command)
         self.cases = load_cases(config.cases_path) if cases is None and config.cases_path is not None else cases
+        self.review = config.load_review() if review is None else review
         self.results: list[PluginResult] = []
         self._outputs = tuple(outputs)
         self._texts = {label: text for label, (_, text) in sources.items()}
@@ -337,6 +364,8 @@ class PluginSession:
             label: (path, _read_or_none(path)) for label, (path, _) in sources.items()}
         if self.cases is not None:
             self._files["cases"] = (self.cases.path, self.cases.data)
+        if self.review is not None:
+            self._files.update(self.review.files())
         stale = [label for label, text in self._texts.items() if not self._matches(self._files[label][1], text)]
         self._reported = set(stale)
         if stale:
@@ -383,11 +412,11 @@ class PluginSession:
         def body(budget: Budget) -> PluginOutput:
             private = copy.deepcopy(program)
             typecheck_program(private)
-            module, function = BUILTIN_PLUGINS[name].target.split(":")
+            module, function = PLUGINS[name].target.split(":")
             return getattr(importlib.import_module(module), function)(
-                PluginContext(self.command, private, budget, self.cases, data))
+                PluginContext(self.command, private, budget, self.cases, data, self.review))
 
-        result = _run_guarded(name, self.config.timeout_ms, body)
+        result = _run_guarded(name, self.config.limit_ms(name), body)
         self.results.append(result)
         return result
 
@@ -401,6 +430,9 @@ class PluginSession:
             return
         files = {label: {"name": path.name, "sha256": self.sha256(label), "text": self._texts.get(label)}
                  for label, (path, _) in self._files.items() if label != "cases"}
+        if self.review is not None:
+            for label, (_, data) in self.review.files().items():
+                files[label]["text"] = data.decode("utf-8-sig")
         if self.cases is not None:
             files["cases"] = {"name": self.cases.path.name, "sha256": self.sha256("cases"),
                               "text": self.cases.data.decode("utf-8-sig")}

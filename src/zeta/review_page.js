@@ -1,0 +1,321 @@
+"use strict";
+const T = {
+  zh: {
+    lang: "English", heading: "請你判斷這些情況", intro: [
+      "每一題都是一個具體情況。先判斷送進來的資料合不合理，合理的話再寫出系統應該給的結果。",
+      "「這筆訂單不能退款」也是一種結果，資料還是合理的。「訂單金額是負的」才是資料不合理，根本不該送進來。",
+      "這裡不會顯示程式的內容，也沒有提示。有些題目的資料是故意寫錯的，所以請不要猜。",
+      "不知道的時候請選「我不確定」。那代表規定沒有說清楚，比猜一個答案有用。"],
+    again: "其中有些題目你以前答過。這不代表你答錯了，請重新判斷。", name: "你的名字", start: "開始", resume: "繼續", local: "答案只存在這台電腦的瀏覽器裡，不會送到網路上。",
+    situation: "情況", ask: "送進來的資料合理嗎？", yes: "合理，系統要給出結果", no: "不合理，不該送進來", unsure: "我不確定", outcome: "系統應該給出什麼結果？",
+    after: "處理之後", result: "回覆的結果", before: "原本", same: "沒有改變", allsame: "全部沒有改變", other: "其他值", any: "這一項不重要，什麼值都可以", need: "還沒填",
+    choice: "下面每一種結果分別是對還是不對？可能不只一種是對的。", right: "對", wrong: "不對", option: "結果",
+    limit: "其他都不變，這一項最小和最大可以是多少，資料才算合理？", limit_yes: "有合理的範圍", limit_no: "填什麼都不合理", low: "最小的合理值", high: "最大的合理值", nolow: "沒有下限", nohigh: "沒有上限", varies: "可以變動的是這一項",
+    reach: "這一項有可能出現哪些值？", possible: "會出現", never: "不會出現", back: "上一題", next: "下一題", overview: "全部題目", note: "想補充的話（可以不填）",
+    finish: "檢查並匯出", left: n => `還有 ${n} 題沒有回答。`, all: "全部回答完了。匯出之後，把檔案交給請你審計的人。", export: "匯出答案", sign: "用我的金鑰簽名後匯出", make: "幫我建立一把金鑰",
+    signing: "簽名可以證明這些答案真的是你給的，而且事後沒有人改過。", keynote: "已下載你的私鑰。請自己收好，不要交給任何人。請把下面這串公鑰交給專案負責人：", nokey: "這個瀏覽器不支援這種簽名。請先匯出，再請人用 zeta review sign 簽名。", badkey: "這個檔案不是可以使用的金鑰。",
+    answered: "已回答", open: "未回答", t: "是", f: "否", empty: "空的", items: n => `共 ${n} 項`, first: "編號從 0 開始", add: "加一項", remove: "移除最後一項", integer: "請填整數", range: (a, b) => `這一項只能是 ${a} 到 ${b}`, order: "最小值比最大值還大", restart: "清除這一頁的答案", sure: "再按一次就會清除", of: "的", saved: "檔案已下載。"},
+  en: {
+    lang: "中文", heading: "Please judge these situations", intro: [
+      "Each question describes one concrete situation. First judge whether the data is valid. If it is, write down the result the system should give.",
+      "“This order cannot be refunded” is a result, and the data is still valid. “The order amount is negative” is invalid data that must never be sent in.",
+      "You will not see the program, and there are no hints. Some questions contain wrong data on purpose, so please do not guess.",
+      "If you do not know, choose “I am not sure”. That means a rule is unclear, which is more useful than a guess."],
+    again: "You have answered some of these questions before. That does not mean you were wrong. Please judge them afresh.", name: "Your name", start: "Start", resume: "Continue", local: "Your answers stay in this browser. Nothing is sent over the network.",
+    situation: "Situation", ask: "Is this data valid?", yes: "Valid, the system has to give a result", no: "Invalid, it must never be sent in", unsure: "I am not sure", outcome: "What result should the system give?",
+    after: "Afterwards", result: "Result", before: "before", same: "unchanged", allsame: "Nothing changed here", other: "Another value", any: "This does not matter, any value is fine", need: "not filled in",
+    choice: "Is each of these results right or wrong? More than one can be right.", right: "Right", wrong: "Wrong", option: "Outcome",
+    limit: "Everything else stays the same. What is the smallest and the largest valid value of this one?", limit_yes: "There is a valid range", limit_no: "No value is valid", low: "Smallest valid value", high: "Largest valid value", nolow: "No lower limit", nohigh: "No upper limit", varies: "this is the one that varies",
+    reach: "Which values can occur here at all?", possible: "Can occur", never: "Never", back: "Back", next: "Next", overview: "All questions", note: "Anything to add? (optional)",
+    finish: "Check and export", left: n => `${n} question(s) are still open.`, all: "All questions are answered. Export the file and give it to the person who asked you.", export: "Export answers", sign: "Sign with my key and export", make: "Create a key for me",
+    signing: "A signature proves that these answers are yours and that nobody changed them afterwards.", keynote: "Your private key was downloaded. Keep it to yourself. Give this public key to the project owner:", nokey: "This browser cannot make such signatures. Export the file and have it signed with zeta review sign.", badkey: "This file is not a usable key.",
+    answered: "answered", open: "open", t: "yes", f: "no", empty: "empty", items: n => `${n} item(s)`, first: "numbered from 0", add: "Add an item", remove: "Remove the last item", integer: "Enter a whole number", range: (a, b) => `This can only be ${a} to ${b}`, order: "The smallest value is larger than the largest", restart: "Clear the answers on this page", sure: "Press again to clear", of: " / ", saved: "The file was downloaded."},
+};
+const D = JSON.parse(document.getElementById("data").textContent);
+const KEY = "zeta-review:" + D.id;
+let state = { name: D.reviewer, lang: "zh", at: -1, answers: {} };
+try { const old = JSON.parse(localStorage.getItem(KEY)); if (old && old.answers) state = { ...state, ...old }; } catch (_) { /* a private window has no storage */ }
+const save = () => { try { localStorage.setItem(KEY, JSON.stringify(state)); } catch (_) { /* see above */ } };
+const t = k => T[state.lang][k];
+
+// ----- small helpers -----
+function h(tag, props, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(props || {})) {
+    if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else if (k === "value" || k === "disabled" || k === "htmlFor") e[k] = v;
+    else if (v !== null && v !== undefined) e.setAttribute(k, v);
+  }
+  for (const kid of kids.flat(9)) if (kid !== null && kid !== undefined) e.append(kid);
+  return e;
+}
+const choose = (label, on, act) => h("button", { type: "button", "aria-pressed": String(on), onclick: act }, label);
+const copy = v => JSON.parse(JSON.stringify(v));
+const words = (map, name) => (map && map[name]) || {};
+const label = (w, name) => w.name || name.replaceAll("_", " ");
+const at = (value, path) => path.reduce((v, k) => (v === undefined || v === null ? undefined : v[k]), value);
+const isInt = s => /^-?\d+$/.test(s);
+function grouped(s) { const m = /^(-?)(\d+)$/.exec(s); return m ? m[1] + m[2].replace(/\B(?=(\d{3})+$)/g, ",") : s; }
+/** "12345" with scale 100 and unit "NTD" also reads as "123.45 NTD". */
+function meaning(s, w) {
+  if (!isInt(s)) return "";
+  if (w.values && w.values[s]) return w.values[s];
+  if (!w.unit) return "";
+  if (!w.scale || w.scale === 1) return w.unit;
+  const n = BigInt(s), a = n < 0n ? -n : n, sc = BigInt(w.scale), digits = String(w.scale).length - 1;
+  const rest = String(a % sc).padStart(digits, "0").replace(/0+$/, "");
+  return `= ${n < 0n ? "-" : ""}${grouped(String(a / sc))}${rest ? "." + rest : ""} ${w.unit}`;
+}
+
+// ----- showing values -----
+function show(value, type, w, open, path = "") {
+  if (type.t === "bool") return h("span", {}, value ? t("t") : t("f"));
+  if (type.t === "int") { const m = meaning(value, w || {}); return h("span", {}, grouped(value), m ? h("span", { class: "hint" }, "  " + m) : null); }
+  if (type.t === "array") {
+    if (!value.length) return h("span", {}, t("empty"));
+    return h("div", { class: "nested" }, h("div", { class: "hint" }, `${t("items")(value.length)} (${t("first")})`),
+      h("dl", { class: "values" }, value.map((v, i) => [h("dt", {}, `#${i}`), h("dd", {}, show(v, type.of, w))])));
+  }
+  const ws = words(D.words.structs, type.name).fields;
+  return h("div", { class: "nested" }, h("dl", { class: "values" }, type.fields.map(([n, ft]) => {
+    const here = path ? path + "." + n : n, w2 = words(ws, n);
+    return [h("dt", { title: w2.text }, label(w2, n)), h("dd", {}, show(value[n], ft, w2, open, here), here === open ? h("div", { class: "hint" }, h("span", { class: "changed" }, "↑ " + t("varies"))) : null)];
+  })));
+}
+function situation(q, open) {
+  const f = D.functions[q.function], w = words(D.words.functions, q.function);
+  if (!f.params.length) return null;
+  return [h("h3", {}, t("situation")), h("dl", { class: "values" }, f.params.map(([n, type]) => {
+    const w2 = words(w.inputs, n);
+    return [h("dt", { title: w2.text }, label(w2, n), w2.text ? h("div", { class: "hint" }, w2.text) : null),
+      h("dd", {}, show(q.inputs[n], type, w2, open, n), n === open ? h("div", { class: "hint" }, h("span", { class: "changed" }, "↑ " + t("varies"))) : null)];
+  }))];
+}
+
+// ----- filling in values: a draft holds strings, booleans, or null for "not filled in" -----
+function blank(type) { return type.t === "struct" ? Object.fromEntries(type.fields.map(([n, ft]) => [n, blank(ft)])) : null; }
+function problem(value, type) {
+  if (value === null || value === undefined || value === "") return t("need");
+  if (type.t === "bool") return typeof value === "boolean" ? null : t("need");
+  if (type.t === "int") {
+    if (!isInt(value)) return t("integer");
+    if ((type.min !== null && BigInt(value) < BigInt(type.min)) || (type.max !== null && BigInt(value) > BigInt(type.max))) return t("range")(grouped(type.min), grouped(type.max));
+    return null;
+  }
+  if (type.t === "array") return value.map(v => problem(v, type.of)).find(Boolean) || null;
+  return type.fields.map(([n, ft]) => problem(value[n], ft)).find(Boolean) || null;
+}
+function numberInput(value, type, w, set, name) {
+  const hint = h("span", { class: "hint" }), error = h("span", { class: "error", role: "alert" });
+  const update = v => { hint.textContent = v ? [grouped(v) !== v ? grouped(v) : "", meaning(v, w)].filter(Boolean).join("  ") : ""; error.textContent = v ? problem(v, type) || "" : ""; };
+  const input = h("input", { type: "text", class: "num", inputmode: "numeric", autocomplete: "off", "aria-label": name, value: value || "", oninput: e => {
+    const v = e.target.value.replace(/[\s,_]/g, "").replace(/[０-９]/g, d => String.fromCharCode(d.charCodeAt(0) - 0xFEE0)).replace(/^[−－]/, "-").replace(/^(-?)0+(?=\d)/, "$1").replace(/^-0$/, "0");
+    set(v); update(v);
+  } });
+  update(value);
+  return h("div", { class: "row" }, input, hint, error);
+}
+function editor(value, type, w, set, redraw, name) {
+  if (type.t === "bool") return h("div", { class: "row" }, [true, false].map(b => choose(b ? t("t") : t("f"), value === b, () => { set(b); redraw(); })));
+  if (type.t === "int") {
+    if (!w.values) return numberInput(value, type, w, set, name);
+    const known = value !== null && w.values[value] !== undefined, pick = v => () => { set(v); redraw(); };
+    return h("div", { class: "row" }, Object.keys(w.values).sort((a, b) => Number(a) - Number(b)).map(v => choose(`${v} ${w.values[v]}`, value === v, pick(v))),
+      choose(t("other"), value !== null && !known, pick("")), value !== null && !known ? numberInput(value, type, {}, set, name) : null);
+  }
+  if (type.t === "array") {
+    const list = value || [];
+    return h("div", { class: "nested" }, h("div", { class: "hint" }, value ? `${t("items")(list.length)} (${t("first")})` : t("need")),
+      list.map((v, i) => h("div", { class: "row" }, h("span", { class: "hint" }, `#${i}`), editor(v, type.of, w, n => { list[i] = n; set(list); }, redraw, `${name} #${i}`))),
+      h("div", { class: "row" }, h("button", { type: "button", class: "small", onclick: () => { set([...list, blank(type.of)]); redraw(); } }, t("add")),
+        list.length ? h("button", { type: "button", class: "small", onclick: () => { set(list.slice(0, -1)); redraw(); } }, t("remove")) : h("button", { type: "button", class: "small", "aria-pressed": String(!!value), onclick: () => { set([]); redraw(); } }, t("empty"))));
+  }
+  return h("div", {}, type.fields.map(([n, ft]) => { const w2 = words(words(D.words.structs, type.name).fields, n); return h("div", { class: "leaf" }, h("span", { class: "name" }, label(w2, n)), editor(value[n], ft, w2, v => { value[n] = v; set(value); }, redraw, label(w2, n))); }));
+}
+/** The parts of an outcome that are judged one by one: scalars and arrays, reached through struct fields. */
+function parts(q) {
+  const f = D.functions[q.function], w = words(D.words.functions, q.function), found = [];
+  const walk = (path, type, w2, group) => {
+    if (type.t === "struct") for (const [n, ft] of type.fields) walk([...path, n], ft, words(words(D.words.structs, type.name).fields, n), group);
+    else found.push({ path, type, w: w2, group, before: path[0] === "result" ? undefined : at(q.inputs, path) });
+  };
+  if (f.result) walk(["result"], f.result, w.result || {}, t("result"));
+  for (const [n, type] of f.params) if (f.mutable.includes(n)) walk([n], type, words(w.inputs, n), `${label(words(w.inputs, n), n)} (${t("after")})`);
+  return found;
+}
+
+// ----- one question -----
+const answerOf = i => state.answers[D.questions[i].id] || (state.answers[D.questions[i].id] = { note: "" });
+function complete(i) {
+  const q = D.questions[i], a = state.answers[q.id];
+  if (!a) return false;
+  if (a.unsure) return true;
+  if (q.kind === "reach") return q.values.every(v => a.codes && typeof a.codes[v] === "boolean");
+  if (a.allowed === false) return true;
+  if (a.allowed !== true) return false;
+  if (q.kind === "limit") return !limitProblem(q, a);
+  if (q.kind === "choice") return q.options.every((_, k) => a.right && typeof a.right[k] === "boolean");
+  return parts(q).every(p => { const s = (a.parts || {})[p.path.join(".")]; return s && (s.open || !problem(s.value, p.type)); });
+}
+function limitWords(q) {
+  let type = Object.fromEntries(D.functions[q.function].params)[q.path[0]], w = words(words(D.words.functions, q.function).inputs, q.path[0]);
+  const names = [label(w, q.path[0])];
+  for (const n of q.path.slice(1)) { w = words(words(D.words.structs, type.name).fields, n); names.push(label(w, n)); type = Object.fromEntries(type.fields)[n]; }
+  return [w, names.join(t("of"))];
+}
+function limitProblem(q, a) {
+  const wide = { t: "int", min: null, max: null };
+  for (const [v, none] of [[a.low, a.nolow], [a.high, a.nohigh]]) if (!none) { const p = problem(v, wide); if (p) return p; }
+  return !a.nolow && !a.nohigh && BigInt(a.low) > BigInt(a.high) ? t("order") : null;
+}
+function verdict(a, redraw, yes = t("yes"), no = t("no")) {
+  const set = change => { Object.assign(a, change); redraw(); };
+  return h("div", { class: "row" }, choose(yes, a.allowed === true && !a.unsure, () => set({ allowed: true, unsure: false })),
+    choose(no, a.allowed === false && !a.unsure, () => set({ allowed: false, unsure: false })), choose(t("unsure"), !!a.unsure, () => set({ unsure: true, allowed: undefined })));
+}
+function outcomeForm(q, a, redraw) {
+  a.parts = a.parts || {};
+  const all = parts(q), draft = p => { const id = p.path.join("."); return a.parts[id] || (a.parts[id] = { value: null, open: false }); };
+  const groups = [...new Set(all.map(p => p.group))].map(g => all.filter(p => p.group === g));
+  return [h("h3", {}, t("outcome")), groups.map(group => {
+    const old = group.filter(p => p.before !== undefined), last = p => p.path[p.path.length - 1];
+    const title = group[0].path.length > 1 || group[0].path[0] !== "result" ? h("div", { class: "row" }, h("h3", {}, group[0].group),
+      old.length > 1 ? h("button", { type: "button", class: "small", onclick: () => { for (const p of old) Object.assign(draft(p), { value: copy(p.before), open: false }); redraw(); } }, t("allsame")) : null) : null;
+    return [title, group.map(p => {
+      const s = draft(p), name = label(p.w, last(p) === "result" ? t("result") : last(p));
+      return h("div", { class: "leaf" }, h("span", { class: "name" }, name, p.before !== undefined && p.type.t !== "array" ? h("span", { class: "hint" }, `  (${t("before")} `, show(p.before, p.type, p.w), ")") : null),
+        h("div", { class: "row" }, s.open ? null : editor(s.value, p.type, p.w, v => { s.value = v; save(); progress(); }, redraw, name),
+          p.before !== undefined && !s.open ? h("button", { type: "button", class: "small", onclick: () => { s.value = copy(p.before); redraw(); } }, t("same")) : null,
+          h("label", { class: "soft" }, box(s.open, v => { s.open = v; redraw(); }), " " + t("any"))));
+    })];
+  })];
+}
+function box(on, set) { const e = h("input", { type: "checkbox", onchange: ev => set(ev.target.checked) }); e.checked = on; return e; }
+function body(q, a, redraw) {
+  if (q.kind === "reach") {
+    const [w, name] = limitWords(q);
+    a.codes = a.codes || {};
+    return [h("h3", {}, `${name}: ${t("reach")}`), h("div", { class: "codes" }, q.values.map(v => h("div", { class: "code" }, show(v, { t: "int" }, w), h("div", { class: "row" },
+      choose(t("possible"), !a.unsure && a.codes[v] === true, () => { a.unsure = false; a.codes[v] = true; redraw(); }), choose(t("never"), !a.unsure && a.codes[v] === false, () => { a.unsure = false; a.codes[v] = false; redraw(); }))))),
+      h("p", {}, choose(t("unsure"), !!a.unsure, () => { a.unsure = !a.unsure; redraw(); }))];
+  }
+  if (q.kind === "limit") {
+    const [w, name] = limitWords(q), end = (key, none, title, noneText) => h("div", { class: "leaf" }, h("span", { class: "name" }, title),
+      a[none] ? null : numberInput(a[key], { t: "int", min: null, max: null }, w, v => { a[key] = v; save(); progress(); }, title), h("label", { class: "soft" }, box(!!a[none], v => { a[none] = v; redraw(); }), " " + noneText));
+    return [situation(q, q.path.join(".")), h("h3", {}, `${name}: ${t("limit")}`), verdict(a, redraw, t("limit_yes"), t("limit_no")),
+      a.allowed && !a.unsure ? [end("low", "nolow", t("low"), t("nolow")), end("high", "nohigh", t("high"), t("nohigh"))] : null];
+  }
+  const ask = [situation(q), h("h3", {}, t("ask")), verdict(a, redraw)];
+  if (!a.allowed || a.unsure) return ask;
+  if (q.kind === "choice") {
+    a.right = a.right || {};
+    return [ask, h("h3", {}, t("choice")), q.options.map((o, k) => h("div", { class: "option" }, h("strong", {}, `${t("option")} ${k + 1}`),
+      h("dl", { class: "values" }, parts(q).map(p => { const v = at(p.path[0] === "result" ? o : o.mut, p.path); return [h("dt", {}, p.path.length > 1 ? `${p.group} ${label(p.w, p.path[p.path.length - 1])}` : p.group), h("dd", {}, show(v, p.type, p.w), p.before !== undefined && JSON.stringify(p.before) === JSON.stringify(v) ? h("span", { class: "hint" }, `  (${t("same")})`) : null)]; })),
+      h("div", { class: "row" }, choose(t("right"), a.right[k] === true, () => { a.right[k] = true; redraw(); }), choose(t("wrong"), a.right[k] === false, () => { a.right[k] = false; redraw(); }))))];
+  }
+  return parts(q).length ? [ask, outcomeForm(q, a, redraw)] : ask;
+}
+
+// ----- pages -----
+const main = document.getElementById("main");
+function progress() {
+  const done = D.questions.filter((_, i) => complete(i)).length, all = D.questions.length;
+  document.getElementById("bar").style.width = `${100 * done / all}%`;
+  document.getElementById("count").textContent = `${done} / ${all}`;
+  document.getElementById("title").textContent = D.title;
+  document.getElementById("lang").textContent = t("lang");
+  document.documentElement.lang = state.lang === "zh" ? "zh-Hant" : "en";
+  document.querySelector(".bar").setAttribute("aria-valuenow", String(done));
+  return all - done;
+}
+function go(i) { state.at = i; save(); draw(); scrollTo(0, 0); const f = main.querySelector("h1,h2"); if (f) { f.tabIndex = -1; f.focus({ preventScroll: true }); } }
+function draw() {
+  progress();
+  main.replaceChildren(...[state.at < 0 ? start() : state.at >= D.questions.length ? finish() : question(state.at)].flat(9).filter(Boolean));
+}
+function start() {
+  const button = h("button", { class: "main", type: "button", disabled: !state.name.trim(), onclick: () => go(0) }, Object.keys(state.answers).length ? t("resume") : t("start"));
+  return [h("h1", {}, t("heading")), h("div", { class: "card" }, t("intro").map(p => h("p", {}, p)), D.again ? h("p", { class: "notice" }, t("again")) : null),
+    h("div", { class: "card" }, h("label", {}, t("name"), h("input", { type: "text", value: state.name, disabled: D.reviewer !== "", oninput: e => { state.name = e.target.value; button.disabled = !state.name.trim(); save(); } })), h("p", {}, button), h("p", { class: "soft" }, t("local")))];
+}
+function question(i) {
+  const q = D.questions[i], a = answerOf(i), w = words(D.words.functions, q.function);
+  const redraw = () => { save(); const y = scrollY; draw(); scrollTo(0, y); };
+  return [h("div", { class: "card" }, h("p", { class: "soft" }, `${i + 1} / ${D.questions.length}`), h("h2", {}, label(w, q.function)), w.text ? h("p", { class: "soft" }, w.text) : null, body(q, a, redraw),
+    h("h3", {}, t("note")), h("textarea", { rows: 2, "aria-label": t("note"), value: a.note || "", oninput: e => { a.note = e.target.value; save(); } })),
+    h("nav", {}, h("button", { type: "button", onclick: () => go(i - 1) }, t("back")), h("button", { type: "button", onclick: () => go(D.questions.length) }, t("overview")),
+      h("button", { type: "button", class: "main", onclick: () => go(i + 1) }, t("next")))];
+}
+function finish() {
+  const left = progress(), message = h("p", { role: "status" }), file = h("input", { type: "file", accept: ".pem,.key", style: "display:none", onchange: async e => { const f = e.target.files[0]; if (f) await exportFile(await f.text(), message); } });
+  return [h("h1", {}, t("finish")), h("div", { class: "card" }, h("p", { class: left ? "notice" : "" }, left ? t("left")(left) : t("all")),
+    h("div", { class: "row" }, h("button", { type: "button", class: "main", disabled: left > 0, onclick: () => exportFile(null, message) }, t("export")), h("button", { type: "button", disabled: left > 0, onclick: () => file.click() }, t("sign")), h("button", { type: "button", onclick: () => makeKey(message) }, t("make")), file),
+    h("p", { class: "soft" }, t("signing")), message),
+    h("div", { class: "card list" }, h("h2", {}, t("overview")), D.questions.map((q, i) => h("button", { type: "button", onclick: () => go(i) }, h("span", {}, `${i + 1}. ${label(words(D.words.functions, q.function), q.function)}`), h("span", { class: complete(i) ? "done" : "error" }, complete(i) ? t("answered") : t("open"))))),
+    h("nav", {}, h("button", { type: "button", onclick: () => go(D.questions.length - 1) }, t("back")), restart())];
+}
+function restart() { let armed = false; return h("button", { type: "button", onclick: e => { if (!armed) { armed = true; e.target.textContent = t("sure"); return; } state.answers = {}; go(-1); } }, t("restart")); }
+
+// ----- export -----
+/** JSON text in which whole numbers of any size stay exact. Numbers are strings of digits until here. */
+function write(value, type) {
+  if (type.t === "bool") return String(value);
+  if (type.t === "int") return String(BigInt(value));
+  if (type.t === "array") return `[${value.map(v => write(v, type.of)).join(",")}]`;
+  return `{${type.fields.map(([n, ft]) => `${JSON.stringify(n)}:${write(value[n], ft)}`).join(",")}}`;
+}
+function filler(type) { return type.t === "bool" ? false : type.t === "int" ? "0" : type.t === "array" ? [] : null; }
+function answerText(q, a) {
+  if (a.unsure) return '{"unsure":true}';
+  if (q.kind === "reach") return `{"values":[${q.values.filter(v => a.codes[v]).join(",")}]}`;
+  if (!a.allowed) return '{"allowed":false}';
+  if (q.kind === "limit") return `{"allowed":true,"low":${a.nolow ? "null" : BigInt(a.low)},"high":${a.nohigh ? "null" : BigInt(a.high)}}`;
+  if (q.kind === "choice") return `{"allowed":true,"right":[${q.options.map((_, k) => k).filter(k => a.right[k]).join(",")}]}`;
+  const f = D.functions[q.function], ps = parts(q), open = [];
+  if (!ps.length && !f.result && !f.mutable.length) return '{"allowed":true}';
+  const build = (path, type) => {
+    if (type.t === "struct") return Object.fromEntries(type.fields.map(([n, ft]) => [n, build([...path, n], ft)]));
+    const s = a.parts[path.join(".")];
+    if (s.open) { open.push(path); return problem(s.value, type) ? filler(type) : s.value; }
+    return s.value;
+  };
+  const text = [];
+  if (f.result) text.push(`"result":${write(build(["result"], f.result), f.result)}`);
+  const mut = f.params.filter(([n]) => f.mutable.includes(n)).map(([n, type]) => `${JSON.stringify(n)}:${write(build([n], type), type)}`);
+  if (mut.length) text.push(`"mut":{${mut.join(",")}}`);
+  return `{"allowed":true,"outcome":{${text.join(",")}},"open":${JSON.stringify(open)}}`;
+}
+function payload() {
+  const entries = D.questions.map(q => { const a = state.answers[q.id], note = (a.note || "").trim(); return `{"question":${q.raw},"answer":${answerText(q, a)}${note ? `,"note":${JSON.stringify(note)}` : ""}}`; });
+  const now = new Date(), date = new Date(now - now.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+  return `{"schema_version":"zeta-review-session-v0.3","reviewer":${JSON.stringify(state.name.trim())},"date":"${date}","contract_sha256":"${D.contract_sha256}","words_sha256":${JSON.stringify(D.words_sha256)},"follows":${JSON.stringify(D.follows)},"answers":[${entries.join(",")}]}`;
+}
+const hex = bytes => [...new Uint8Array(bytes)].map(b => b.toString(16).padStart(2, "0")).join("");
+function download(name, text) { const url = URL.createObjectURL(new Blob([text], { type: "application/octet-stream" })); const a = h("a", { href: url, download: name }); document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 10000); }
+const publicHex = async key => { const x = (await crypto.subtle.exportKey("jwk", key)).x; return hex(Uint8Array.from(atob(x.replaceAll("-", "+").replaceAll("_", "/")), c => c.charCodeAt(0))); };
+async function signed(text, pem) {
+  const der = Uint8Array.from(atob(pem.replace(/-----[^-]+-----/g, "").replace(/\s/g, "")), c => c.charCodeAt(0));
+  const key = await crypto.subtle.importKey("pkcs8", der, { name: "Ed25519" }, true, ["sign"]);
+  const signature = await crypto.subtle.sign({ name: "Ed25519" }, key, new TextEncoder().encode("zeta-review-v0.3\n" + text));
+  return { payload: text, key: await publicHex(key), signature: hex(signature) };
+}
+async function exportFile(pem, message) {
+  const text = payload();
+  let session = { payload: text };
+  if (pem !== null) {
+    try { session = await signed(text, pem); } catch (e) { message.textContent = e.name === "NotSupportedError" || !globalThis.crypto || !crypto.subtle ? t("nokey") : t("badkey"); return; }
+  }
+  const slug = state.name.trim().replace(/[^\p{L}\p{N}]+/gu, "-");
+  download(`${D.file}.${slug}.zeta.review.json`, JSON.stringify({ schema_version: "zeta-review-v0.3", sessions: [...D.sessions, session] }, null, 2) + "\n");
+  message.textContent = t("saved");
+}
+async function makeKey(message) {
+  try {
+    const pair = await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]);
+    const der = new Uint8Array(await crypto.subtle.exportKey("pkcs8", pair.privateKey));
+    download(`${(state.name.trim() || "reviewer").replace(/[^\p{L}\p{N}]+/gu, "-")}.pem`, `-----BEGIN PRIVATE KEY-----\n${btoa(String.fromCharCode(...der)).replace(/(.{64})/g, "$1\n")}\n-----END PRIVATE KEY-----\n`);
+    message.replaceChildren(t("keynote"), h("br"), h("code", {}, await publicHex(pair.privateKey)));
+  } catch (_) { message.textContent = t("nokey"); }
+}
+document.getElementById("lang").addEventListener("click", () => { state.lang = state.lang === "zh" ? "en" : "zh"; save(); draw(); });
+draw();

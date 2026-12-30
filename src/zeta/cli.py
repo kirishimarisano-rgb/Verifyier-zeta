@@ -16,7 +16,7 @@ from zeta.auditor import audit_program
 from zeta.codegen import build_verified
 from zeta.lexer import LexError
 from zeta.parser import ParseError, parse_source, read_source
-from zeta.registry import PROFILES, CasesError, PluginConfigError, plugins_for
+from zeta.registry import PROFILES, CasesError, PluginConfigError, ReviewError, plugins_for
 from zeta.typecheck import TypeCheckError
 from zeta.verifier import verify_program
 
@@ -44,12 +44,16 @@ def _plugin_config(args: argparse.Namespace) -> PluginConfig | None:
     """The requested plugins, or None for a plain run. Raises PluginConfigError if a request cannot be met."""
     paths = {name: Path(value) if (value := getattr(args, option, None)) is not None else None
              for name, option in (("cases_path", "cases"), ("receipt_path", "receipt"), ("receipt_md_path", "receipt_md"))}
-    if not args.plugin and not args.external_plugin and args.profile == "fast" and not any(paths.values()):
+    reviews = tuple(map(Path, getattr(args, "review", [])))
+    review = {"review_paths": reviews, "reviewers": getattr(args, "reviewers", None), "signers_sha256": getattr(args, "signers_sha256", None),
+              "signers_path": Path(args.signers) if getattr(args, "signers", None) else None}
+    if not args.plugin and not args.external_plugin and args.profile == "fast" and not any(paths.values()) and not any(review.values()):
         return None
     from zeta.plugins import PluginConfig
 
     config = PluginConfig(plugins=tuple(args.plugin), profile=args.profile, external=tuple(args.external_plugin),
-                          timeout_ms=args.plugin_timeout_ms or args.timeout_ms, **paths)
+                          timeout_ms=args.plugin_timeout_ms or args.timeout_ms, **paths, **review,
+                          **({"slow_timeout_ms": args.plugin_timeout_ms} if args.plugin_timeout_ms else {}))
     config.names(args.subcommand)
     return config
 
@@ -160,6 +164,8 @@ def _cmd_lock(args: argparse.Namespace) -> int:
         cases = session.cases
         if cases is not None and target.resolve() == cases.path.resolve():
             raise ValueError("Refusing to overwrite the golden cases with the lockfile")
+        if session.review is not None and any(target.resolve() == path.resolve() for path, _ in session.review.files().values()):
+            raise ValueError("Refusing to overwrite the review or the signers file with the lockfile")
         if set(session.names) - {"golden-cases"} or config.external:
             audit = audit_program(program, timeout_ms=args.timeout_ms)
             if not audit.passed:
@@ -171,12 +177,13 @@ def _cmd_lock(args: argparse.Namespace) -> int:
         session.check_inputs()
         if not session.passed:
             raise ValueError(f"No lockfile was written because of: {session.failed_names()}")
-        return {"golden_cases": cases.lock_entry()} if cases is not None else {}
+        return {**({"golden_cases": cases.lock_entry()} if cases is not None else {}),
+                **({"review": session.review.lock_entry()} if session.review is not None else {})}
 
     try:
         written_path, lock_data = lock_spec_file(
             spec_path, out_path=out_path, before_write=before_write if config is not None else None)
-    except CasesError:
+    except (CasesError, ReviewError):
         raise  # reported by main() under its own rule
     except (LexError, ParseError) as exc:
         payload = {
@@ -225,6 +232,9 @@ def _cmd_lock(args: argparse.Namespace) -> int:
     if "golden_cases" in lock_data:
         payload["golden_cases"] = lock_data["golden_cases"]
         lines.append(f"  golden_cases: {lock_data['golden_cases']['count']} case(s), sha256 {lock_data['golden_cases']['sha256']}")
+    if "review" in lock_data:
+        entry = payload["review"] = lock_data["review"]
+        lines.append(f"  review: {', '.join(map(_printable, entry['reviewers']))} ({entry['required']} required), sha256 {entry['sha256']}")
     _emit(payload, args.json, lines)
     return 0
 
@@ -281,7 +291,14 @@ def _cmd_monitor(args: argparse.Namespace) -> int:
         from zeta.cases import load_cases
 
         cases = load_cases(Path(args.cases))
-    report = monitor_files(spec_path=spec_path, lock_path=lock_path, impl_path=impl_path, cases=cases)
+    review = None
+    if args.review or args.signers or args.reviewers or args.signers_sha256:
+        from zeta.review import ReviewRequest
+
+        if not args.review or (args.signers_sha256 and not args.signers):
+            raise PluginConfigError("--reviewers and --signers need --review, and --signers-sha256 needs --signers")
+        review = ReviewRequest.load(map(Path, args.review), args.reviewers, Path(args.signers) if args.signers else None, args.signers_sha256)
+    report = monitor_files(spec_path=spec_path, lock_path=lock_path, impl_path=impl_path, cases=cases, review=review)
     payload = {
         "command": "monitor",
         "spec_file": str(spec_path),
@@ -300,6 +317,21 @@ def _cmd_monitor(args: argparse.Namespace) -> int:
 
     _emit(payload, args.json, lines)
     return 0 if report.passed else 1
+
+
+def _cmd_people(args: argparse.Namespace) -> int:
+    """`zeta review ...` and `zeta key ...`"""
+    from zeta import review_cli
+
+    command = f"{args.subcommand} {args.action}"
+    try:
+        payload, lines, passed = getattr(review_cli, args.reply)(args)
+    except (LexError, ParseError, TypeCheckError) as exc:
+        rule = "TYPE_ERROR" if isinstance(exc, TypeCheckError) else "PARSE_ERROR"
+        payload, lines, passed = {"errors": [{"rule": rule, "message": str(exc)}]}, [f"  ERROR [{rule}]: {exc}"], False
+    status = "PASS" if passed else "FAIL"
+    _emit({"command": command, "status": status, **payload}, args.json, [f"[{status}] zeta {command}", *map(_printable, lines)])
+    return 0 if passed else 1
 
 
 def _cmd_build(args: argparse.Namespace) -> int:
@@ -391,6 +423,52 @@ def _add_plugin_options(parser: argparse.ArgumentParser, command: str) -> None:
     group.add_argument("--plugin-timeout-ms", type=_positive_int, default=None, help="Time limit for each plugin in ms (default: --timeout-ms)")
     if command != "verify":
         group.add_argument("--cases", default=None, metavar="FILE", help="Golden cases (.zeta.cases.json) the contract must agree with")
+        _add_review_options(group)
+
+
+def _add_review_options(group: Any, required: bool = False) -> None:
+    group.add_argument("--review", action="append", default=[], required=required, metavar="FILE", help="Answers of reviewers (.zeta.review.json, repeatable)")
+    group.add_argument("--reviewers", type=_positive_int, default=None, metavar="N", help="How many people must each have a complete review (default: 1)")
+    group.add_argument("--signers", default=None, metavar="FILE", help="Only accept answers signed by the auditors in this signers file")
+    group.add_argument("--signers-sha256", default=None, metavar="HEX", help="Expected fingerprint of the signers file; keep it outside the repository")
+
+
+def _add_people_parsers(sub: Any) -> None:
+    review = sub.add_parser("review", help="Let people check a contract without reading it").add_subparsers(dest="action", required=True)
+    key = sub.add_parser("key", help="Ed25519 keys for reviewers and build systems").add_subparsers(dest="action", required=True)
+
+    def command(group: Any, name: str, function: str, text: str) -> argparse.ArgumentParser:
+        parser = group.add_parser(name, help=text)
+        parser.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit structured JSON output")
+        parser.set_defaults(func=_cmd_people, reply=function)
+        return parser
+
+    p = command(review, "ask", "ask", "Write a page with the questions one reviewer has to answer")
+    p.add_argument("file", help="Path to .zeta.spec file")
+    p.add_argument("-o", "--out", default=None, help="Output page (default: <file>.review.html)")
+    p.add_argument("--reviewer", default=None, metavar="NAME", help="Who will answer; needed together with --review")
+    p.add_argument("--review", action="append", default=[], metavar="FILE", help="Earlier answers: only ask what they leave open (repeatable)")
+    p.add_argument("--words", default=None, metavar="FILE", help="Readable names, units and codes (.zeta.words.json)")
+    p.add_argument("--cases", default=None, metavar="FILE", help="Golden cases, used as realistic starting points")
+
+    p = command(review, "check", "check", "Hold the answers against the contract, near miss by near miss")
+    p.add_argument("file", help="Path to .zeta.spec file")
+    _add_review_options(p, required=True)
+    p.add_argument("--plugin-timeout-ms", type=_positive_int, default=None, help="Time limit in ms (default: 10 minutes)")
+
+    p = command(review, "sign", "sign_record", "Sign one reviewer's answers")
+    p.add_argument("file", help="Path to .zeta.review.json file")
+    p.add_argument("--key", required=True, metavar="FILE", help="The reviewer's private key")
+    p.add_argument("--reviewer", required=True, metavar="NAME", help="Sign only this person's answers")
+    p.add_argument("-o", "--out", default=None, help="Output file (default: sign in place)")
+
+    p = command(review, "show", "show", "Print review records in plain text")
+    p.add_argument("files", nargs="+", help="Path to .zeta.review.json files")
+
+    p = command(key, "new", "key_new", "Create a private key")
+    p.add_argument("file", help="Where to write the private key; never overwrites a file")
+    p = command(key, "show", "key_show", "Print the public key of a private key")
+    p.add_argument("file", help="Path to the private key")
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -434,6 +512,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_mon.add_argument("--impl", required=True, help="Path to .zeta implementation file")
     p_mon.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit structured JSON output")
     p_mon.add_argument("--cases", default=None, metavar="FILE", help="Also compare this golden case file with the lockfile")
+    _add_review_options(p_mon)
     p_mon.set_defaults(func=_cmd_monitor)
 
     # build (verified-only Python/Rust codegen)
@@ -470,6 +549,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_agent.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit structured JSON output")
     p_agent.set_defaults(func=_cmd_run_agent)
 
+    _add_people_parsers(sub)
+
     return parser
 
 
@@ -480,8 +561,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.json = False
     try:
         return int(args.func(args))
-    except (PluginConfigError, CasesError) as exc:
-        rule = "CASES_INVALID" if isinstance(exc, CasesError) else "PLUGIN_CONFIG_INVALID"
+    except (PluginConfigError, CasesError, ReviewError) as exc:
+        rule = {CasesError: "CASES_INVALID", ReviewError: "REVIEW_INVALID"}.get(type(exc), "PLUGIN_CONFIG_INVALID")
         payload = {"command": args.subcommand, "status": "FAIL", "errors": [{"rule": rule, "message": str(exc)}]}
         _emit(payload, args.json, [f"[FAIL] {args.subcommand}: {rule}: {_printable(exc)}"])
         return 1

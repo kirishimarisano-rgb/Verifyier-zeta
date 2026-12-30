@@ -15,15 +15,19 @@ class CasesError(ValueError):
     """The golden case file cannot be used. It never counts as an agreeing case."""
 
 
+class ReviewError(ValueError):
+    """The review record, key or signers file cannot be used. It never counts as an approval."""
+
+
 class BuiltinPlugin:
-    def __init__(self, commands: tuple[str, ...], target: str, deep: bool = False) -> None:
+    def __init__(self, commands: tuple[str, ...], target: str, deep: bool = False, slow: bool = False) -> None:
         self.commands = commands  # zeta commands that accept it
         self.target = target  # "module:function", imported on first use
         self.deep = deep  # part of --profile deep
+        self.slow = slow  # may take minutes; has its own default time limit
 
 
-# Registry order is execution order, whatever order the command line used. `receipt` has to stay last: it
-# reports the results of all others.
+# The five plugins of v0.2.
 BUILTIN_PLUGINS: dict[str, BuiltinPlugin] = {
     "golden-cases": BuiltinPlugin(("audit", "lock", "build"), "zeta.contract_checks:golden_cases"),
     "frame-check": BuiltinPlugin(("audit", "lock", "verify", "build"), "zeta.contract_checks:frame_check", deep=True),
@@ -31,9 +35,16 @@ BUILTIN_PLUGINS: dict[str, BuiltinPlugin] = {
     "boundary-guard": BuiltinPlugin(("build",), "zeta.boundary:boundary_guard"),
     "receipt": BuiltinPlugin(("build",), "zeta.receipt:receipt"),
 }
-CONTRACT_PLUGINS = ("golden-cases", "frame-check", "ambiguity-check")
+# Added in v0.3: they bring in someone or something other than Z3 and the code generator.
+ASSURANCE_PLUGINS: dict[str, BuiltinPlugin] = {
+    "human-review": BuiltinPlugin(("audit", "lock", "build"), "zeta.review:human_review", slow=True),
+}
+# Execution order, whatever order the command line used. `receipt` has to stay last: it reports the results of all others.
+PLUGINS: dict[str, BuiltinPlugin] = {name: {**BUILTIN_PLUGINS, **ASSURANCE_PLUGINS}[name] for name in (
+    "golden-cases", "frame-check", "ambiguity-check", "human-review", "boundary-guard", "receipt")}
+CONTRACT_PLUGINS = ("golden-cases", "frame-check", "ambiguity-check", "human-review")
 PROFILES = ("fast", "deep")
 
 
 def plugins_for(command: str) -> list[str]:
-    return [name for name, plugin in BUILTIN_PLUGINS.items() if command in plugin.commands]
+    return [name for name, plugin in PLUGINS.items() if command in plugin.commands]

@@ -101,6 +101,8 @@ class MonitorReport:
     sources: dict[str, str] = field(default_factory=dict, repr=False)
     # The lock's golden case entry, plus whether a case file was compared with it. None for a plain lock.
     golden_cases: Optional[dict[str, Any]] = None
+    # The same for the lock's review entry.
+    review: Optional[dict[str, Any]] = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -111,6 +113,7 @@ class MonitorReport:
             "checked_items": self.checked_items,
             "violations": [v.to_dict() for v in self.violations],
             **({"golden_cases": self.golden_cases} if self.golden_cases is not None else {}),
+            **({"review": self.review} if self.review is not None else {}),
         }
 
 
@@ -544,6 +547,11 @@ def _validate_lock_structure(lock_data: Any) -> Optional[str]:
         if (not isinstance(entry, dict) or entry.keys() != {"count", "sha256"} or type(entry["count"]) is not int
                 or entry["count"] < 1 or not isinstance(entry["sha256"], str) or not re.fullmatch("[0-9a-f]{64}", entry["sha256"])):
             return "Malformed lockfile entry 'golden_cases'"
+    if "review" in lock_data:  # written by `zeta lock --review`
+        from zeta.review import valid_lock_entry
+
+        if not valid_lock_entry(lock_data["review"]):
+            return "Malformed lockfile entry 'review'"
     return None
 
 
@@ -557,7 +565,7 @@ def _unique_keys(pairs):
 
 
 def monitor_files(
-    spec_path: Path, lock_path: Path, impl_path: Path, cases: Optional[GoldenCases] = None
+    spec_path: Path, lock_path: Path, impl_path: Path, cases: Optional[GoldenCases] = None, review: Optional[ReviewRequest] = None
 ) -> MonitorReport:
     violations: list[AnticheatViolation] = []
     checked_items: list[str] = []
@@ -589,6 +597,11 @@ def monitor_files(
         violations.append(AnticheatViolation(
             rule="CASES_LOCK_MISMATCH", message=f"Golden cases do not match the lockfile: {difference} (case file or lockfile was modified)",
             expected_sha256=golden["sha256"], actual_sha256=cases.sha256))
+    reviewed = lock_data.get("review")
+    if review is not None:
+        from zeta.review import compare_with_lock
+
+        violations += [AnticheatViolation(rule=rule, message=message) for rule, message in compare_with_lock(review, reviewed)]
 
     # 2. Parse spec
     if not spec_path.exists():
@@ -748,4 +761,5 @@ def monitor_files(
         specification=spec_prog,
         sources=sources,
         golden_cases=None if golden is None else {**golden, "compared_with_file": cases is not None},
+        review=None if reviewed is None else {**reviewed, "compared_with_file": review is not None},
     )
