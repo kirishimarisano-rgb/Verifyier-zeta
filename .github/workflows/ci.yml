@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, feat/neon-4h]
+    branches: [main, feat/neon-4h, feat/v0.3-stage1]
   pull_request:
   workflow_dispatch:
 

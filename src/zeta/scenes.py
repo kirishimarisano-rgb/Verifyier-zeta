@@ -1,0 +1,1088 @@
+"""Questions about concrete situations that tell a contract from its near misses.
+
+A question shows plain values and never the contract. There are four kinds:
+  - Case:   one call. "Should this be accepted? If so, what has to come out?" The person writes the outcome down.
+  - Limit:  one number is left open. "What is the smallest and the largest value that is acceptable here?"
+  - Reach:  "Which of these codes can occur here at all?" for small sets such as the states of an order.
+  - Choice: one call with several outcomes, for contracts that permit more than one. "Which of these are right?"
+
+Each answer yields facts, such as "refund(o, 0) must be refused". A fact mentions no contract, so it can be held
+against any contract: this one, a near miss of it, or next year's version. A person whose facts agree with the
+contract and contradict every near miss has checked the contract without ever reading it.
+
+For every near miss from mutate.py the Explorer finds a question that tells it apart, or lets Z3 prove that none
+exists. Anything in between is reported as undecided, never as covered.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import random
+from dataclasses import dataclass, field
+from types import SimpleNamespace
+from typing import Any, Callable, Iterable, Iterator, Optional
+
+import z3
+
+from zeta.ast_nodes import (
+    INT_BOUNDS,
+    ArrayType,
+    CallExpr,
+    Expr,
+    FnDecl,
+    Item,
+    PrimitiveType,
+    Program,
+    SpecFnDecl,
+    StructDecl,
+    StructType,
+    TypeNode,
+    is_bool_type,
+    types_equal,
+)
+from zeta.contract_checks import ContractModel, Leaf, Outcome, Typed, ValueMismatch, differ, find, from_model, to_z3
+from zeta.interp import Env, Interpreter, Undecided, Undefined, conforms, same
+from zeta.mutate import Mutant, edit_mutants, gap_mutants, walk
+from zeta.plugins import Budget
+from zeta.typecheck import typecheck_program
+from zeta.verifier import Z3TypeRegistry
+
+MAX_OPTIONS = 4
+MAX_CODES = 12  # a number that can only take this many values is treated as a code, such as the state of an order
+_FUEL = 200_000
+_FAR = 10**30  # stands for "any size" when a value has no limit and its type has none either
+_NICE = (100, 200, 500, 1000, 2000, 5000, 10_000)
+_SMALL = (2, 1, 3, 0, 4, 5)
+
+Path = tuple[str, ...]  # a parameter name followed by struct field names
+
+
+# ---------------------------------------------------------------------------
+# Questions, answers and facts
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class Case:
+    function: str
+    inputs: Env
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"kind": "case", "function": self.function, "inputs": self.inputs}
+
+
+@dataclass
+class Choice:
+    function: str
+    inputs: Env
+    options: list[Env] = field(default_factory=list)  # {"result": value, "mut": {name: value}}, either may be absent
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"kind": "choice", "function": self.function, "inputs": self.inputs, "options": self.options}
+
+
+@dataclass
+class Limit:
+    function: str
+    inputs: Env  # one acceptable input; the value at `path` is only an example
+    path: Path
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"kind": "limit", "function": self.function, "inputs": self.inputs, "path": list(self.path)}
+
+
+@dataclass
+class Reach:
+    function: str
+    path: Path
+    values: list[int]  # all values that can occur under the contract, and their neighbours
+
+    inputs: Env = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"kind": "reach", "function": self.function, "path": list(self.path), "values": self.values}
+
+
+Question = Case | Choice | Limit | Reach
+
+
+@dataclass(frozen=True)
+class Answer:
+    allowed: bool
+    outcome: Optional[Env] = None  # Case: what comes out; the values at `open` are only examples
+    open: frozenset[Path] = frozenset()  # Case: parts of the outcome that do not matter
+    right: frozenset[int] = frozenset()  # Choice: indices of the options that are right
+    low: Optional[int] = None  # Limit: None is "no limit apart from the type"
+    high: Optional[int] = None
+    values: frozenset[int] = frozenset()  # Reach
+
+
+@dataclass
+class Fact:
+    kind: str  # "input" | "case" | "outcome" | "limit" | "reach"
+    function: str
+    inputs: Env
+    says: Any  # bool; for a limit [low, high] or False; for reach the possible values
+    outcome: Optional[Env] = None
+    open: frozenset[Path] = frozenset()  # "case": the outcome is the only right one, except for these parts
+    path: Path = ()
+
+
+def facts_of(question: Question, answer: Answer) -> list[Fact]:
+    f, inputs = question.function, question.inputs
+    if isinstance(question, Limit):
+        return [Fact("limit", f, inputs, [answer.low, answer.high] if answer.allowed else False, path=question.path)]
+    if isinstance(question, Reach):
+        return [Fact("reach", f, {}, sorted(answer.values), path=question.path)]
+    facts = [Fact("input", f, inputs, answer.allowed)]
+    if answer.allowed and isinstance(question, Choice):
+        facts += [Fact("outcome", f, inputs, i in answer.right, option) for i, option in enumerate(question.options)]
+    elif answer.allowed and answer.outcome is not None:
+        facts.append(Fact("case", f, inputs, True, answer.outcome, answer.open))
+    return facts
+
+
+# ---------------------------------------------------------------------------
+# Plain values
+# ---------------------------------------------------------------------------
+
+
+def get(values: Env, path: Path) -> Any:
+    value: Any = values
+    for name in path:
+        value = value[name]
+    return value
+
+
+def put(values: Env, path: Path, new: Any) -> Env:
+    if not path:
+        return new
+    return {**values, path[0]: put(values[path[0]], path[1:], new)}
+
+
+def flat(outcome: Env) -> Env:
+    return {**({"result": outcome["result"]} if "result" in outcome else {}), **outcome.get("mut", {})}
+
+
+def shaped(values: Env) -> Env:
+    mut = {k: v for k, v in values.items() if k != "result"}
+    return {**({"result": values["result"]} if "result" in values else {}), **({"mut": mut} if mut else {})}
+
+
+def scalar_paths(name: str, t: TypeNode, structs: dict[str, StructDecl]) -> Iterator[tuple[Path, TypeNode]]:
+    """The scalars and arrays of a value, reached through struct fields."""
+    if isinstance(t, StructType):
+        for f in structs[t.name].fields:
+            for path, inner in scalar_paths(f.name, f.type_ann, structs):
+                yield (name, *path), inner
+    else:
+        yield (name,), t
+
+
+def variations(value: Any, others: Iterable[int] = ()) -> Iterator[Any]:
+    """Copies of a plain value with one thing changed: a flag flipped, a number off by one or mixed up with another."""
+    if isinstance(value, bool):
+        yield not value
+    elif isinstance(value, int):
+        yield from sorted({value - 1, value + 1, 0, -value, *others} - {value})
+    elif isinstance(value, dict):
+        for name, item in value.items():
+            for changed in variations(item, others):
+                yield {**value, name: changed}
+    elif value:
+        yield value[:-1]
+        yield [*value, value[-1]]
+        yield value[::-1]
+        for i, item in enumerate(value[:4]):
+            for changed in variations(item, others):
+                yield [*value[:i], changed, *value[i + 1:]]
+
+
+def numbers(value: Any) -> set[int]:
+    if isinstance(value, dict):
+        return set().union(*map(numbers, value.values()))
+    if isinstance(value, list):
+        return set().union(*map(numbers, value))
+    return set() if isinstance(value, bool) else {value}
+
+
+def type_range(t: TypeNode) -> tuple[Optional[int], Optional[int]]:
+    assert isinstance(t, PrimitiveType)
+    return INT_BOUNDS.get(t.name, (None, None))
+
+
+# ---------------------------------------------------------------------------
+# A contract that can be asked
+# ---------------------------------------------------------------------------
+
+
+class Contract:
+    def __init__(self, items: Iterable[Item]) -> None:
+        self.interp = Interpreter(items, fuel=_FUEL)
+
+    def agrees(self, fact: Fact) -> Optional[bool]:
+        """Is the fact true under this contract? None if that could not be computed.
+
+        A limit is tried at and around its ends. False is therefore certain, True is strong evidence only.
+        """
+        fn = self.interp.fns.get(fact.function)
+        if fn is None:
+            return False
+        try:
+            if fact.kind == "reach":
+                return None  # a statement about all inputs, see Explorer.agrees
+            if fact.kind == "limit":
+                return self._agrees_limit(fn, fact)
+            accepted = self.interp.accepts_input(fn, fact.inputs)
+            if fact.kind == "input":
+                return accepted == fact.says
+            assert fact.outcome is not None  # for "case" this tests the outcome itself, see also Explorer.tells_apart
+            return accepted and self.interp.accepts_outcome(fn, fact.inputs, flat(fact.outcome)) == fact.says
+        except Undefined:
+            return False  # a contract without a meaning here cannot be the one the person has in mind
+        except Undecided:
+            return None
+
+    def _agrees_limit(self, fn: FnDecl, fact: Fact) -> bool:
+        t = next(t for p in fn.params for path, t in scalar_paths(p.name, p.type_ann, self.interp.structs) if path == fact.path)
+        bottom, top = type_range(t)
+        low, high = fact.says if fact.says else (None, None)
+        low_end = low if low is not None else bottom if bottom is not None else -_FAR
+        high_end = high if high is not None else top if top is not None else _FAR
+        example = get(fact.inputs, fact.path)
+        probes = {example, 0, 1, -1, example - 1, example + 1, (low_end + high_end) // 2, -10**9, 10**9,
+                  *(end + d for end in (low_end, high_end) for d in (-2, -1, 0, 1, 2))}
+        for v in sorted(probes):
+            if (bottom is None or bottom <= v) and (top is None or v <= top):
+                inside = bool(fact.says) and low_end <= v <= high_end
+                if self.interp.accepts_input(fn, put(fact.inputs, fact.path, v)) != inside:
+                    return False
+        return True
+
+    def contradicts(self, facts: Iterable[Fact]) -> bool:
+        return any(self.agrees(f) is False for f in facts)
+
+def users_of(items: Iterable[Item], owner: str) -> list[str]:
+    """The fns whose contract depends on `owner`, which is a fn or a spec fn."""
+    items = list(items)
+    reaches = _reaching(items, owner)
+    return [it.name for it in items if isinstance(it, FnDecl) and (it.name == owner or any(map(reaches, (*it.requires, *it.ensures))))]
+
+
+def _reaching(items: Iterable[Item], owner: str) -> Callable[[Expr], bool]:
+    """Does an expression call the spec fn `owner`, directly or through others?"""
+    spec_fns = {it.name: it for it in items if isinstance(it, SpecFnDecl)}
+
+    def reaches(e: Expr, seen: frozenset[str] = frozenset()) -> bool:
+        called = {n.callee for _, n, _, _ in walk(e) if isinstance(n, CallExpr)}
+        return owner in called or any(
+            reaches(c, seen | {name}) for name in called - seen if name in spec_fns
+            for c in (*spec_fns[name].requires, *spec_fns[name].ensures, spec_fns[name].body))
+
+    return reaches
+
+
+def affected(mutant: Mutant, facts: Iterable[Fact]) -> list[Fact]:
+    """The facts that a change in this place can influence at all. The others still agree."""
+    if mutant.part == "ensures":
+        return [f for f in facts if f.kind in ("outcome", "case")]
+    if mutant.part == "requires" and any(isinstance(it, FnDecl) and it.name == mutant.owner for it in mutant.items):
+        return [f for f in facts if f.kind in ("input", "limit")]
+    return list(facts)
+
+
+def near_misses(items: list[Item]) -> list[Mutant]:
+    return [*edit_mutants(items), *gap_mutants(items)]
+
+
+# ---------------------------------------------------------------------------
+# The Explorer
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class Coverage:
+    """How each near miss was dealt with."""
+
+    separated: dict[str, int] = field(default_factory=dict)  # mutant id -> index of the question that tells it apart
+    equivalent: list[str] = field(default_factory=list)  # proved to mean the same
+    undefined: list[str] = field(default_factory=list)  # has no meaning for some input, so nobody can have meant it
+    undecided: list[str] = field(default_factory=list)
+
+
+class Explorer:
+    """Finds questions for one contract. `items` are contract_items() of a typechecked program.
+
+    `examples` are typical inputs by function name. They only make the questions easier to read.
+    """
+
+    def __init__(self, items: list[Item], query_ms: int = 3000, examples: Optional[dict[str, Env]] = None) -> None:
+        self.items, self.query_ms = items, query_ms
+        self.checker = typecheck_program(Program(list(items)))
+        self.structs = self.checker.structs
+        self.reg = Z3TypeRegistry(self.structs)
+        self.models = {fn.name: ContractModel(fn, self.checker, self.reg) for fn in self.checker.fns.values()}
+        self.contract = Contract(items)
+        self.questions: list[Question] = []
+        self.facts: list[list[Fact]] = []  # what this contract answers to each question
+        self._users: dict[str, list[str]] = {}
+        self._pool: dict[str, list[Env]] = {}
+        self._inputs_near: dict[str, list[tuple[Env, bool]]] = {}
+        self._outcomes_near: dict[str, list[tuple[Env, frozenset[int]]]] = {}
+        self._touched: dict[str, dict[str, frozenset[int]]] = {}
+        self._answers: dict[str, Optional[tuple[Question, Answer]]] = {}
+        self.examples = {name: self._example(model, (examples or {}).get(name)) for name, model in self.models.items()}
+
+    # ------------------------------------------------------------------
+    # Solver questions
+    # ------------------------------------------------------------------
+
+    def _find(self, variables: Typed, *claims: z3.BoolRef) -> Any:
+        if self._impossible(variables, *claims):
+            return z3.unsat
+        return find(self.reg, variables, list(claims), Budget(self.query_ms))
+
+    def _impossible(self, variables: Typed, *claims: z3.BoolRef) -> bool:
+        """A quick proof that no values satisfy the claims. False means nothing."""
+        solver = z3.Solver()
+        solver.set("timeout", 500)
+        solver.add(*[b for v, t in variables for b in self.reg.type_bounds(v, t)], *claims)
+        return solver.check() == z3.unsat
+
+    def _template(self, t: TypeNode, guide: Any, leaves: list[tuple[z3.ExprRef, TypeNode, Any]]) -> tuple[z3.ExprRef, Any]:
+        """A term with the array lengths of `guide` and a fresh variable for every scalar, plus the same as plain values."""
+        if isinstance(t, ArrayType):
+            info = self.reg.array_sort_info(t)
+            data, plain = z3.K(z3.IntSort(), self.reg.default_value(t.elem)), []
+            for i, item in enumerate(guide):
+                term, inner = self._template(t.elem, item, leaves)
+                data = z3.Store(data, i, term)
+                plain.append(inner)
+            return info.ctor(data, z3.IntVal(len(guide))), plain
+        if isinstance(t, StructType):
+            info = self.reg.struct_sort_info(t.name)
+            if not info.decl.fields:
+                return self.reg.default_value(t), {}
+            parts = {f.name: self._template(f.type_ann, guide[f.name], leaves) for f in info.decl.fields}
+            return info.ctor(*[term for term, _ in parts.values()]), {name: plain for name, (_, plain) in parts.items()}
+        term = self.reg.fresh_const(self.reg.fresh_name("near"), t)
+        leaves.append((term, t, guide))
+        return term, term
+
+    def near(self, variables: Typed, claims: list[z3.BoolRef], guide: list[Any]) -> Any:
+        """Like find(), but as close to `guide` as the claims allow. Every scalar of `guide` may be a tuple of wishes."""
+        found = self._find(variables, *claims)
+        if not isinstance(found, list) or not variables:
+            return found
+        for wish in (guide, [_merge(f, g) for f, g in zip(found, guide)]):
+            leaves: list[tuple[z3.ExprRef, TypeNode, Any]] = []
+            shape = [self._template(t, w, leaves) for (_, t), w in zip(variables, wish)]
+            solver = z3.Solver()
+            solver.set("timeout", 300)
+            solver.add(*[b for term, t, _ in leaves for b in self.reg.type_bounds(term, t)])
+            solver.add(*[z3.simplify(z3.substitute(c, *[(v, term) for (v, _), (term, _) in zip(variables, shape)])) for c in claims])
+            if solver.check() != z3.sat:
+                continue
+            model = solver.model()
+            for term, t, wishes in leaves:
+                model = self._wish(solver, model, term, t, wishes if isinstance(wishes, tuple) else (wishes,))
+            try:
+                values = [self._read(model, plain) for _, plain in shape]
+                constants = [(v, to_z3(self.reg, value, t, "value")) for value, (v, t) in zip(values, variables)]
+            except ValueMismatch:
+                continue
+            exact = z3.Solver()
+            exact.set("timeout", self.query_ms)
+            exact.add(*[z3.simplify(z3.substitute(c, *constants)) for c in claims])
+            if exact.check() == z3.sat:
+                return values
+        return found
+
+    @staticmethod
+    def _wish(solver: z3.Solver, model: z3.ModelRef, term: z3.ExprRef, t: TypeNode, wishes: tuple[Any, ...]) -> z3.ModelRef:
+        """Fix `term` to the first wish that is still possible, or at least close to one."""
+        def holds(claim: z3.BoolRef) -> bool:
+            return z3.is_true(model.eval(claim, model_completion=True))
+
+        claims = [term == w for w in wishes]
+        if not is_bool_type(t):
+            claims += [z3.And(w - d <= term, term <= w + d) for w in wishes[:1] for d in (1, 10)]
+            claims += [z3.And(-limit <= term, term <= limit) for limit in (10, 1000, 1_000_000)]
+        for claim in claims:
+            if holds(claim):
+                solver.add(claim)
+                return model
+            solver.push()
+            solver.add(claim)
+            if solver.check() == z3.sat:
+                return solver.model()
+            solver.pop()
+        return model
+
+    def _read(self, model: z3.ModelRef, plain: Any) -> Any:
+        if isinstance(plain, list):
+            return [self._read(model, item) for item in plain]
+        if isinstance(plain, dict):
+            return {name: self._read(model, item) for name, item in plain.items()}
+        return from_model(self.reg, model, plain, PrimitiveType("bool" if z3.is_bool(plain) else "int", None))  # type: ignore[arg-type]
+
+    def constants(self, model: ContractModel, inputs: Env) -> Outcome:
+        return {name: to_z3(self.reg, value, model.param_types[name], name) for name, value in inputs.items()}
+
+    # ------------------------------------------------------------------
+    # Inputs
+    # ------------------------------------------------------------------
+
+    def _wishes(self, t: TypeNode, number: Iterator[int], choose: Any) -> Any:
+        """A guide for near(): `choose(type, k)` lists the wishes for the k-th scalar."""
+        if isinstance(t, ArrayType):
+            return [self._wishes(t.elem, number, choose) for _ in range(3)]
+        if isinstance(t, StructType):
+            return {f.name: self._wishes(f.type_ann, number, choose) for f in self.structs[t.name].fields}
+        return (False, True) if is_bool_type(t) else choose(t, next(number))
+
+    def _inputs(self, model: ContractModel, choose: Any, *claims: z3.BoolRef) -> Optional[Env]:
+        number = iter(range(10_000))
+        guide = [self._wishes(t, number, choose) for t in model.param_types.values()]
+        found = self.near(model.typed(model.inputs), [model.requires, *claims], guide)
+        return dict(zip(model.inputs, found)) if isinstance(found, list) else None
+
+    def _example(self, model: ContractModel, hint: Optional[Env]) -> Optional[Env]:
+        """A typical acceptable input with different round numbers, so that mixed-up fields become visible."""
+        if hint is not None and self._accepts(model.fn.name, hint):
+            return copy.deepcopy(hint)
+        return self._inputs(model, lambda t, k: (*_NICE[k % 7:], *_NICE[:k % 7], *_SMALL[k % 4:], *_SMALL[:k % 4]))
+
+    def _accepts(self, function: str, inputs: Env) -> Optional[bool]:
+        try:
+            return self.contract.interp.accepts_input(self.contract.interp.fns[function], inputs)
+        except Undefined:
+            return False
+        except Undecided:
+            return None
+
+    def _corners(self, model: ContractModel) -> Iterator[Env]:
+        """Acceptable inputs in which as many numbers as possible are extreme."""
+        def high(t: TypeNode, _: int) -> tuple[int, ...]:
+            return (type_range(t)[1] or 10**9, *_NICE)
+
+        def low(t: TypeNode, _: int) -> tuple[int, ...]:
+            bottom = type_range(t)[0]
+            return (-10**9 if bottom is None else bottom, -1, 0, 1)
+
+        for choose in (high, low, lambda t, k: (0, 1, 2), lambda t, k: (1, 0, 2)):
+            if (inputs := self._inputs(model, choose)) is not None:
+                yield inputs
+
+    # ------------------------------------------------------------------
+    # Limits
+    # ------------------------------------------------------------------
+
+    def interval(self, function: str, inputs: Env, path: Path) -> Optional[tuple[Optional[int], Optional[int]]]:
+        """(low, high) if the acceptable values at `path` are exactly those in between; proved by Z3, otherwise None."""
+        model, leaf = self.models[function], Leaf(path[0], path[1:], PrimitiveType("int", None))  # type: ignore[arg-type]
+        t = next(t for p, t in self._leaves(model) if p == path)
+        bottom, top = type_range(t)
+        start = get(inputs, path)
+        if not self._accepts(function, inputs):
+            return None
+
+        def last_accepted(direction: int, end: Optional[int]) -> Optional[int]:
+            """Double the distance until a value is refused, then halve the gap."""
+            limit = abs(end - start) if end is not None else _FAR
+            good, step = 0, 1
+            while good < limit and self._accepts(function, put(inputs, path, start + direction * min(step, limit))):
+                good, step = min(step, limit), step * 2
+            if good >= limit:
+                return None
+            bad = min(step, limit)
+            while bad - good > 1:
+                middle = (good + bad) // 2
+                if self._accepts(function, put(inputs, path, start + direction * middle)):
+                    good = middle
+                else:
+                    bad = middle
+            return start + direction * good
+
+        low, high = last_accepted(-1, bottom), last_accepted(1, top)
+        x = z3.Int(self.reg.fresh_name("open"))
+        env = model.replace(self.constants(model, inputs), leaf, x)
+        inside = z3.And(*([x >= low] if low is not None else []), *([x <= high] if high is not None else []))
+        solver = z3.Solver()
+        solver.set("timeout", self.query_ms)
+        solver.add(*self.reg.type_bounds(x, t), z3.Xor(z3.simplify(z3.And(*[model.clause(r, env, env) for r in model.fn.requires])), inside))
+        return (low, high) if solver.check() == z3.unsat else None
+
+    def _leaves(self, model: ContractModel) -> list[tuple[Path, TypeNode]]:
+        return [leaf for name, t in model.param_types.items() for leaf in scalar_paths(name, t, self.structs)]
+
+    def reach(self, function: str, path: Path) -> Optional[list[int]]:
+        """All values that occur at `path` in acceptable inputs, if they are few; proved by Z3, otherwise None."""
+        model = self.models[function]
+        x = model.get(model.inputs, Leaf(path[0], path[1:], PrimitiveType("int", None)))  # type: ignore[arg-type]
+        inputs = model.typed(model.inputs)
+        if not self._impossible(inputs, model.requires, z3.Or(x < -1, x > MAX_CODES)):
+            return None
+        values = []
+        for v in range(-1, MAX_CODES + 1):
+            found = self._find(inputs, model.requires, x == v)
+            if isinstance(found, list):
+                values.append(v)
+            elif found != z3.unsat:
+                return None
+        return values
+
+    def _limits(self, model: ContractModel, example: Env) -> Iterator[tuple[Limit, Answer]]:
+        """One question for each number that can vary while everything else stays as it is."""
+        for path, t in self._leaves(model):
+            if isinstance(t, ArrayType) or is_bool_type(t):
+                continue
+            inputs: Optional[Env] = example
+            limits = self.interval(model.fn.name, example, path)
+            if limits is not None and limits[0] is not None and limits[0] == limits[1]:
+                leaf, second = Leaf(path[0], path[1:], t), z3.Int(self.reg.fresh_name("second"))
+                other = model.replace(model.inputs, leaf, second)
+                found = self.near([*model.typed(model.inputs), (second, t)], [
+                    model.requires, z3.And(*[model.clause(r, other, other) for r in model.fn.requires]),
+                    second > model.get(model.inputs, leaf) + 1], [*example.values(), 10])
+                inputs = dict(zip(model.inputs, found)) if isinstance(found, list) else None
+                limits = self.interval(model.fn.name, inputs, path) if inputs is not None else None
+            if inputs is not None and limits is not None:
+                yield Limit(model.fn.name, inputs, path), Answer(True, low=limits[0], high=limits[1])
+
+    # ------------------------------------------------------------------
+    # Outcomes
+    # ------------------------------------------------------------------
+
+    def _guess(self, t: TypeNode, inputs: Env, model: ContractModel) -> Any:
+        """A first idea of an outcome: something of the same type that went in, or zeros."""
+        for name, u in model.param_types.items():
+            if types_equal(t, u) and not isinstance(t, PrimitiveType):
+                return inputs[name]
+        if isinstance(t, ArrayType):
+            return []
+        if isinstance(t, StructType):
+            return {f.name: self._guess(f.type_ann, inputs, model) for f in self.structs[t.name].fields}
+        return False if is_bool_type(t) else 0
+
+    def right_outcome(self, model: ContractModel, inputs: Env) -> Optional[Env]:
+        """An outcome this contract permits. What the contract leaves open stays as it was."""
+        guide = {name: inputs[name] if name != "result" else self._guess(t, inputs, model) for name, t in model.output_types.items()}
+        known = numbers(inputs)
+        for values in [guide, *variations(guide, {*range(-1, 6), *known})] if guide else []:
+            if self._permits(model.fn.name, inputs, values):
+                return shaped(values)
+        return self._outcome(model, inputs, [model], guide)
+
+    def _possible(self, function: str, outcome: Env) -> bool:
+        types = self.models[function].output_types
+        return outcome.keys() == types.keys() and all(conforms(outcome[n], t, self.structs) for n, t in types.items())
+
+    def _permits(self, function: str, inputs: Env, outcome: Env) -> Optional[bool]:
+        """Whether this contract permits a complete outcome for acceptable inputs; None if it is not a possible value."""
+        if not self._possible(function, outcome):
+            return None
+        try:
+            return self.contract.interp.accepts_outcome(self.contract.interp.fns[function], inputs, outcome)
+        except (Undecided, Undefined):
+            return None
+
+    def _outcome(self, model: ContractModel, inputs: Env, permit: list[ContractModel], guide: Env,
+                 forbid: Iterable[ContractModel] = (), avoid: Iterable[Env] = ()) -> Optional[Env]:
+        """An outcome that all of `permit` allow and all of `forbid` refuse, close to `guide`."""
+        if not model.output_types:
+            return None
+        try:
+            old, post = self.constants(model, inputs), model.outcome("y")
+            claims = [m.ensures(post, old) for m in permit] + [z3.Not(m.ensures(post, old)) for m in forbid]
+            for other in avoid:
+                values = flat(other)
+                claims.append(z3.Or(*[differ(self.reg, term, to_z3(self.reg, values[n], model.output_types[n], n), model.output_types[n])
+                                      for n, term in post.items()]))
+            found = self.near(model.typed(post), claims, [guide[name] for name in post])
+        except (ValueMismatch, z3.Z3Exception):
+            return None
+        return shaped(dict(zip(post, found))) if isinstance(found, list) else None
+
+    # ------------------------------------------------------------------
+    # One near miss
+    # ------------------------------------------------------------------
+
+    def _twin(self, model: ContractModel, items: Iterable[Item]) -> ContractModel:
+        """The near miss over the same symbolic inputs."""
+        items = list(items)
+        fn = next(it for it in items if isinstance(it, FnDecl) and it.name == model.fn.name)
+        twin = ContractModel(fn, SimpleNamespace(spec_fns={it.name: it for it in items if isinstance(it, SpecFnDecl)}), self.reg)  # type: ignore[arg-type]
+        twin.inputs = model.inputs
+        twin.requires = z3.And(*[twin.clause(r, model.inputs, model.inputs) for r in fn.requires])
+        return twin
+
+    def add(self, question: Question, answer: Answer) -> int:
+        self.questions.append(question)
+        self.facts.append(facts_of(question, answer))
+        return len(self.questions) - 1
+
+    def users(self, owner: str) -> list[str]:
+        if owner not in self._users:
+            self._users[owner] = users_of(self.items, owner)
+        return self._users[owner]
+
+    def separate(self, mutant: Mutant, extend: bool = True) -> int | str:
+        """The index of a question that tells `mutant` apart, or why there is none.
+
+        With `extend` a question is added when the known ones are not enough. Without it the answer is
+        "undecided" for every near miss that is neither told apart nor proved harmless.
+        """
+        other, users = Contract(mutant.items), self.users(mutant.owner)
+        relevant = [i for i, q in enumerate(self.questions) if q.function in users]
+        for i in relevant:
+            if self.tells_apart(i, mutant, other):
+                return i
+        if extend and (i := self._nearby(relevant, users, mutant, other)) is not None:
+            return i
+        twins = {name: self._twin(self.models[name], mutant.items) for name in users}
+        twins = {name: twin for name, twin in twins.items() if not self._same_meaning(self.models[name], twin)}
+        if not twins:
+            return "equivalent"
+        if self._undefined(twins):
+            return "undefined"
+        certain = True
+        for name, twin in twins.items():
+            model = self.models[name]
+            if mutant.part != "requires":
+                for i in relevant:
+                    if self.questions[i].function == name and self._looser(i, twin):
+                        return i
+            if not extend:
+                certain = False
+                continue
+            if mutant.part != "requires" and (i := self._widen(relevant, model, twin, other)) is not None:
+                return i
+            found = self._new(model, twin, mutant, other)
+            if not isinstance(found, int):
+                certain = certain and found == z3.unsat
+                found = None if found == z3.unsat else self._small(model, mutant, other)
+            if found is not None:
+                return found
+        return "equivalent" if certain else "undecided"
+
+    def tells_apart(self, i: int, mutant: Mutant, other: Contract) -> bool:
+        """Do the facts of question `i` contradict the near miss? Quick and certain if True."""
+        facts = self.facts[i]
+        if other.contradicts(affected(mutant, facts)):
+            return True
+        if facts[-1].kind != "case" or mutant.part == "requires":
+            return False
+        # The person said that no other outcome is right. The near miss can only permit one that fails nothing
+        # but clauses it has changed.
+        touched, function, inputs = self._touched_clauses(mutant, facts[-1].function), facts[-1].function, facts[-1].inputs
+        return any(other.agrees(Fact("outcome", function, inputs, not broken, shaped(values))) is False
+                   for values, broken in self._near_outcomes(facts[-1]) if broken <= touched)
+
+    def _touched_clauses(self, mutant: Mutant, function: str) -> frozenset[int]:
+        if mutant.part == "ensures" and mutant.owner == function:
+            return frozenset() if mutant.position is None or mutant.position < 0 else frozenset({mutant.position})
+        if function not in self._touched.setdefault(mutant.owner, {}):
+            reaches = _reaching(self.items, mutant.owner)
+            self._touched[mutant.owner][function] = frozenset(
+                i for i, clause in enumerate(self.models[function].fn.ensures) if reaches(clause))
+        return self._touched[mutant.owner][function]
+
+    def _near_outcomes(self, fact: Fact) -> list[tuple[Env, frozenset[int]]]:
+        """Variations of the right outcome and the ensures clauses each one breaks (none: it is right as well)."""
+        assert fact.outcome is not None
+        key = json.dumps([fact.function, fact.inputs, fact.outcome], sort_keys=True)
+        if key not in self._outcomes_near:
+            right, interp, fn = flat(fact.outcome), self.contract.interp, self.models[fact.function].fn
+            found = self._outcomes_near[key] = []
+            for values in variations(right, numbers(fact.inputs) | numbers(right)):
+                if not self._possible(fact.function, values):
+                    continue
+                broken = set()
+                for i, clause in enumerate(fn.ensures):
+                    try:
+                        if not interp.value(clause, {**fact.inputs, **values}, fact.inputs):
+                            broken.add(i)
+                    except (Undefined, Undecided):
+                        broken.add(i)
+                found.append((values, frozenset(broken)))
+        return self._outcomes_near[key]
+
+    def _looser(self, i: int, twin: ContractModel) -> bool:
+        """Ask Z3 for another outcome that the near miss permits although the person said there is only one."""
+        fact = self.facts[i][-1]
+        if fact.kind != "case":
+            return False
+        assert fact.outcome is not None
+        model, right = self.models[fact.function], flat(fact.outcome)
+        old, post = self.constants(model, fact.inputs), model.outcome("y")
+        found = self._find(model.typed(post), twin.ensures(post, old), self._unlike(model, post, right, fact.open))
+        return isinstance(found, list)
+
+    def _unlike(self, model: ContractModel, post: Outcome, right: Env, open_: frozenset[Path] = frozenset()) -> z3.BoolRef:
+        """`post` differs from `right` in a part that is not open."""
+        parts = []
+        for path, t in self._output_leaves(model):
+            if path not in open_:
+                term, u = post[path[0]], model.output_types[path[0]]
+                for name in path[1:]:
+                    info = self.reg.struct_sort_info(u.name)  # type: ignore[attr-defined]
+                    term, u = info.accessors[name](term), next(f.type_ann for f in info.decl.fields if f.name == name)
+                parts.append(differ(self.reg, term, to_z3(self.reg, get(right, path), t, ".".join(path)), t))
+        return z3.Or(*parts)
+
+    def _output_leaves(self, model: ContractModel) -> list[tuple[Path, TypeNode]]:
+        return [leaf for name, t in model.output_types.items() for leaf in scalar_paths(name, t, self.structs)]
+
+    # ------------------------------------------------------------------
+    # Turning inputs into a question
+    # ------------------------------------------------------------------
+
+    def ask(self, function: str, inputs: Env) -> Optional[tuple[Question, Answer]]:
+        """The question about these inputs and what this contract answers, or None if that cannot be determined."""
+        key = json.dumps([function, inputs], sort_keys=True)
+        if key not in self._answers:
+            self._answers[key] = self._ask(function, inputs)
+        return self._answers[key]
+
+    def _ask(self, function: str, inputs: Env) -> Optional[tuple[Question, Answer]]:
+        accepted, model = self._accepts(function, inputs), self.models[function]
+        if accepted is None:
+            return None
+        if not accepted:
+            return Case(function, inputs), Answer(False)
+        if not model.output_types:
+            return Case(function, inputs), Answer(True)
+        right = self.right_outcome(model, inputs)
+        if right is None:
+            return None
+        old, post = self.constants(model, inputs), model.outcome("y")
+        values = flat(right)
+        if self._impossible(model.typed(post), model.ensures(post, old), self._unlike(model, post, values)):
+            return Case(function, inputs), Answer(True, right)
+        # Which parts are fixed, and which can be anything without affecting the rest?
+        open_: set[Path] = set()
+        for path, t in self._output_leaves(model):
+            if self._impossible(model.typed(post), model.ensures(post, old), self._unlike(model, post, values, frozenset(
+                    p for p, _ in self._output_leaves(model) if p != path))):
+                continue
+            free = self.reg.fresh_const(self.reg.fresh_name("free"), t)
+            constants = {n: to_z3(self.reg, v, model.output_types[n], n) for n, v in values.items()}
+            changed = self._replace(constants, model.output_types, path, free)
+            if not self._impossible([(free, t)], z3.Not(model.ensures(changed, old))):
+                open_.clear()
+                break
+            open_.add(path)
+        if open_:
+            return Case(function, inputs), Answer(True, right, frozenset(open_))
+        second = self._outcome(model, inputs, [model], values, avoid=[right])
+        options = [right] if second is None else [right, second]
+        return Choice(function, inputs, options), Answer(True, right=frozenset(range(len(options))))
+
+    def _replace(self, terms: Outcome, types: dict[str, TypeNode], path: Path, new: z3.ExprRef) -> Outcome:
+        def rebuild(term: z3.ExprRef, t: TypeNode, rest: Path) -> z3.ExprRef:
+            if not rest:
+                return new
+            info = self.reg.struct_sort_info(t.name)  # type: ignore[attr-defined]
+            return info.ctor(*[rebuild(info.accessors[f.name](term), f.type_ann, rest[1:]) if f.name == rest[0]
+                               else info.accessors[f.name](term) for f in info.decl.fields])
+        return {**terms, path[0]: rebuild(terms[path[0]], types[path[0]], path[1:])}
+
+    def _keep(self, function: str, inputs: Env, mutant: Mutant, other: Contract, twin: Optional[ContractModel] = None) -> Optional[int]:
+        """Add the question about these inputs, provided that it tells the near miss apart."""
+        asked = self.ask(function, inputs)
+        if asked is None:
+            return None
+        question, answer = asked
+        if isinstance(question, Choice) and twin is not None:
+            question, answer = self._with_options(question, answer, twin)
+        self.questions.append(question)
+        self.facts.append(facts_of(question, answer))
+        i = len(self.questions) - 1
+        if self.tells_apart(i, mutant, other) or (twin is not None and self._looser(i, twin)):
+            return i
+        self.questions.pop()
+        self.facts.pop()
+        return None
+
+    def _with_options(self, choice: Choice, answer: Answer, twin: ContractModel) -> tuple[Choice, Answer]:
+        """Add outcomes about which the contract and the near miss disagree."""
+        model, options, right = self.models[choice.function], list(choice.options), set(answer.right)
+        for permit, forbid in ((model, twin), (twin, model)):
+            option = self._outcome(model, choice.inputs, [permit], flat(options[0]), [forbid])
+            if option is not None and not any(same(option, o) for o in options):
+                if permit is model:
+                    right.add(len(options))
+                options.append(option)
+        return Choice(choice.function, choice.inputs, options), Answer(True, right=frozenset(right))
+
+    def _nearby(self, relevant: list[int], users: list[str], mutant: Mutant, other: Contract) -> Optional[int]:
+        """Look at small changes of known situations. They need no solver and make natural questions."""
+        if mutant.part != "requires":
+            for i in relevant:
+                choice = self.questions[i]
+                if isinstance(choice, Choice) and len(choice.options) < MAX_OPTIONS and other.agrees(self.facts[i][0]) is True:
+                    for values, broken in self._near_outcomes(self.facts[i][1]):
+                        fact = Fact("outcome", choice.function, choice.inputs, not broken, shaped(values))
+                        if other.agrees(fact) is False:
+                            self.questions[i] = Choice(choice.function, choice.inputs, [*choice.options, shaped(values)])
+                            self.facts[i] = [*self.facts[i], fact]
+                            return i
+        if mutant.part != "ensures":
+            for name in users:
+                for inputs, says in self._near_inputs(name):
+                    if other.agrees(Fact("input", name, inputs, says)) is False:
+                        return self._keep(name, inputs, mutant, other)
+        return None
+
+    def _known_inputs(self, function: str) -> list[Env]:
+        return [q.inputs for q in self.questions if q.function == function and not isinstance(q, Reach)]
+
+    def _near_inputs(self, function: str) -> list[tuple[Env, bool]]:
+        if function not in self._inputs_near:
+            model, seen = self.models[function], []
+            for inputs in self._known_inputs(function):
+                if not any(same(inputs, other) for other in seen):
+                    seen.append(inputs)
+            found = self._inputs_near[function] = []
+            for base in seen:
+                for inputs in variations(base, numbers(base)):
+                    if all(conforms(inputs[n], t, self.structs) for n, t in model.param_types.items()):
+                        accepted = self._accepts(function, inputs)
+                        if accepted is not None:
+                            found.append((inputs, accepted))
+        return self._inputs_near[function]
+
+    def _same_meaning(self, model: ContractModel, twin: ContractModel) -> bool:
+        """One quick proof for the whole contract of one fn. False means nothing."""
+        post = model.outcome("post")
+        return self._impossible(model.typed(model.inputs) + model.typed(post), z3.Or(
+            z3.Xor(model.requires, twin.requires), z3.And(model.requires, z3.Xor(model.ensures(post), twin.ensures(post)))))
+
+    def _undefined(self, twins: dict[str, ContractModel]) -> bool:
+        """Is there an input for which a clause of the near miss has no meaning, although all earlier clauses hold?"""
+        for twin in twins.values():
+            post = twin.outcome("post")
+            for clauses, env, variables, known in (
+                    (twin.fn.requires, twin.inputs, twin.typed(twin.inputs), []),
+                    (twin.fn.ensures, {**twin.inputs, **post}, twin.typed(twin.inputs) + twin.typed(post), [twin.requires])):
+                broken: list[z3.BoolRef] = []
+                for clause in clauses:
+                    checks: list[z3.BoolRef] = []
+                    value = twin.clause(clause, env, twin.inputs, checks)
+                    if checks:
+                        broken.append(z3.And(*known, z3.Not(z3.And(*checks))))
+                    known = [*known, value]
+                if broken and isinstance(self._find(variables, z3.Or(*broken)), list):
+                    return True
+        return False
+
+    def _widen(self, relevant: list[int], model: ContractModel, twin: ContractModel, other: Contract) -> Optional[int]:
+        """One more outcome in a situation that is already part of the review is easier to judge than a new situation."""
+        for i in relevant:
+            choice = self.questions[i]
+            if not isinstance(choice, Choice) or choice.function != model.fn.name or len(choice.options) >= MAX_OPTIONS \
+                    or other.agrees(self.facts[i][0]) is not True:
+                continue
+            option = self._outcome(model, choice.inputs, [twin], flat(choice.options[0]), [model], choice.options)
+            if option is not None:
+                self.questions[i] = Choice(choice.function, choice.inputs, [*choice.options, option])
+                self.facts[i] = [*self.facts[i], Fact("outcome", choice.function, choice.inputs, False, option)]
+                return i
+        return None
+
+    def _new(self, model: ContractModel, twin: ContractModel, mutant: Mutant, other: Contract) -> int | z3.CheckSatResult:
+        """A new question, or z3.unsat if both contracts provably mean the same for this fn, or z3.unknown."""
+        inputs, example = model.typed(model.inputs), self.examples[model.fn.name]
+        guide = list(example.values()) if example is not None else None
+
+        def solve(claims: list[z3.BoolRef], variables: Typed, wishes: Optional[list[Any]]) -> Any:
+            return self.near(variables, claims, wishes) if wishes is not None else self._find(variables, *claims)
+
+        certain = True
+        if not twin.requires.eq(model.requires):
+            answer = solve([z3.Xor(model.requires, twin.requires)], inputs, guide) if inputs else z3.unknown
+            if isinstance(answer, list):
+                if (i := self._keep(model.fn.name, dict(zip(model.inputs, answer)), mutant, other, twin)) is not None:
+                    return i
+                answer = z3.unknown
+            certain = answer == z3.unsat
+        if model.output_types:
+            post = model.outcome("post")
+            mine, theirs = model.ensures(post), twin.ensures(post)
+            if not mine.eq(theirs):
+                for claim in (z3.And(mine, z3.Not(theirs)), z3.And(theirs, z3.Not(mine))):
+                    answer = self._find(inputs + model.typed(post), model.requires, twin.requires, claim)
+                    if isinstance(answer, list):
+                        found = dict(zip(model.inputs, answer))
+                        for values in (self._closer(model, twin, found, post, claim), found):
+                            if values is not None and (i := self._keep(model.fn.name, values, mutant, other, twin)) is not None:
+                                return i
+                        answer = z3.unknown
+                    certain = certain and answer == z3.unsat
+        return z3.unsat if certain else z3.unknown
+
+    def _closer(self, model: ContractModel, twin: ContractModel, found: Env, post: Outcome, claim: z3.BoolRef) -> Optional[Env]:
+        """Inputs like `found`, but as close as possible to the typical example."""
+        example = self.examples[model.fn.name]
+        if example is None:
+            return None
+        free = [self._guess(t, found, model) for t in model.output_types.values()]
+        answer = self.near(model.typed(model.inputs) + model.typed(post), [model.requires, twin.requires, claim], [*example.values(), *free])
+        return dict(zip(model.inputs, answer)) if isinstance(answer, list) else None
+
+    # ------------------------------------------------------------------
+    # Small values, for questions that are too hard for the solver
+    # ------------------------------------------------------------------
+
+    def _random(self, t: TypeNode, rng: random.Random) -> Any:
+        if isinstance(t, ArrayType):
+            return [self._random(t.elem, rng) for _ in range(rng.randint(0, 3))]
+        if isinstance(t, StructType):
+            return {f.name: self._random(f.type_ann, rng) for f in self.structs[t.name].fields}
+        if is_bool_type(t):
+            return rng.random() < 0.5
+        return rng.choice((0, 1, 2, 3) if type_range(t)[0] == 0 else (0, 1, 2, 3, -1))
+
+    def _small_inputs(self, model: ContractModel) -> list[Env]:
+        """Acceptable inputs with small numbers: known ones, random ones, and small changes of both."""
+        name = model.fn.name
+        if name not in self._pool:
+            rng, seen = random.Random(name), set()
+            found = self._pool[name] = []
+
+            def keep(inputs: Env) -> None:
+                key = json.dumps(inputs, sort_keys=True)
+                if key not in seen and len(found) < 400 and all(conforms(inputs[n], t, self.structs) for n, t in model.param_types.items()):
+                    seen.add(key)
+                    if self._accepts(name, inputs):
+                        found.append(inputs)
+
+            for inputs in self._known_inputs(name):
+                keep(inputs)
+            for _ in range(5000):
+                keep({n: self._random(t, rng) for n, t in model.param_types.items()})
+            for inputs in found:  # grows while it is read
+                if len(found) >= 400:
+                    break
+                for changed in variations(inputs, numbers(inputs)):
+                    keep(changed)
+        return self._pool[name]
+
+    def _small(self, model: ContractModel, mutant: Mutant, other: Contract) -> Optional[int]:
+        """Try small inputs and outcomes one by one. Finding nothing proves nothing."""
+        rng, name = random.Random(model.fn.name), model.fn.name
+        for inputs in self._small_inputs(model):
+            differs = other.agrees(Fact("input", name, inputs, True)) is False
+            for _ in range(20 if model.output_types and not differs else 0):
+                values = {n: self._random(t, rng) for n, t in model.output_types.items()}
+                says = self._permits(name, inputs, values)
+                differs = differs or says is not None and other.agrees(Fact("outcome", name, inputs, says, shaped(values))) is False
+            if differs and (i := self._keep(name, inputs, mutant, other, self._twin(model, mutant.items))) is not None:
+                return i
+        return None
+
+    # ------------------------------------------------------------------
+    # The whole contract
+    # ------------------------------------------------------------------
+
+    def ambiguous(self, model: ContractModel) -> Optional[Env]:
+        """Inputs for which the contract permits several outcomes."""
+        if not model.output_types:
+            return None
+        a, b = model.outcome("a"), model.outcome("b")
+        found = self._find(
+            model.typed(model.inputs) + model.typed(a) + model.typed(b), model.requires, model.ensures(a), model.ensures(b),
+            z3.Or(*[differ(self.reg, a[n], b[n], t) for n, t in model.output_types.items()]))
+        return dict(zip(model.inputs, found)) if isinstance(found, list) else None
+
+    def start(self) -> None:
+        """Questions that are useful for every contract, before looking at any near miss."""
+        for name, model in self.models.items():
+            example = self.examples[name]
+            if example is not None:
+                for limit, answer in self._limits(model, example):
+                    self.add(limit, answer)
+                for path, t in self._leaves(model):
+                    if not isinstance(t, ArrayType) and not is_bool_type(t) and (codes := self.reach(name, path)):
+                        bottom = type_range(t)[0]
+                        shown = [v for v in range(codes[0] - 1, codes[-1] + 2) if bottom is None or bottom <= v]
+                        self.add(Reach(name, path, shown), Answer(True, values=frozenset(codes)))
+            for inputs in (example, *self._corners(model), self.ambiguous(model)):
+                if inputs is not None and not any(
+                        not isinstance(q, (Limit, Reach)) and q.function == name and same(q.inputs, inputs) for q in self.questions):
+                    asked = self.ask(name, inputs)
+                    if asked is not None:
+                        self.add(*asked)
+
+    def agrees(self, fact: Fact) -> Optional[bool]:
+        """Is the fact true under this contract? Decided by Z3 where trying values is not enough."""
+        if fact.kind == "reach":
+            values = self.reach(fact.function, fact.path)
+            return None if values is None else values == fact.says
+        return self.contract.agrees(fact)
+
+    def explore(self, mutants: Iterable[Mutant]) -> Coverage:
+        coverage = Coverage()
+        for mutant in mutants:
+            verdict = self.separate(mutant)
+            if isinstance(verdict, int):
+                coverage.separated[mutant.id] = verdict
+            else:
+                getattr(coverage, verdict).append(mutant.id)
+        return coverage
+
+    def smallest_set(self, mutants: Iterable[Mutant], coverage: Coverage) -> list[int]:
+        """Few questions that still tell every separable near miss apart (greedy set cover)."""
+        known = coverage.separated
+        kills: list[set[int]] = [set() for _ in self.questions]
+        for j, mutant in enumerate(mutants):
+            other, users = Contract(mutant.items), self.users(mutant.owner)
+            hits = [i for i, question in enumerate(self.questions) if question.function in users and self.tells_apart(i, mutant, other)]
+            for i in hits or ([known[mutant.id]] if mutant.id in known else []):
+                kills[i].add(j)
+        effort = [_effort(q) for q in self.questions]
+        chosen = [i for i, q in enumerate(self.questions) if isinstance(q, Reach)]  # they look for errors of another kind
+        left = set().union(*kills) if kills else set()
+        while left:
+            best = max((i for i in range(len(kills)) if i not in chosen), key=lambda i: (len(kills[i] & left) / effort[i], -i))
+            chosen.append(best)
+            left -= kills[best]
+        # A question chosen early can become redundant once the later ones are in.
+        for i in sorted(chosen, key=lambda i: len(kills[i]) / effort[i]):
+            rest = [j for j in chosen if j != i]
+            if not isinstance(self.questions[i], Reach) and rest and kills[i] <= set().union(*(kills[j] for j in rest)):
+                chosen = rest
+        return sorted(chosen)
+
+
+def _merge(found: Any, guide: Any) -> Any:
+    """`guide` with the array lengths of `found`."""
+    if isinstance(found, list):
+        return [_merge(item, guide[min(i, len(guide) - 1)]) if isinstance(guide, list) and guide else item for i, item in enumerate(found)]
+    if isinstance(found, dict):
+        return {name: _merge(value, guide[name]) for name, value in found.items()}
+    return guide
+
+
+def _effort(question: Question) -> float:
+    """Roughly how much a person has to read and decide, for choosing between equally useful questions."""
+    if isinstance(question, (Limit, Reach)):
+        return 1.5
+    options = question.options if isinstance(question, Choice) else []
+    values = len(json.dumps(question.inputs)) + sum(len(json.dumps(o)) for o in options)
+    # Equal numbers hide a mix-up: if both roles are 2, nobody can tell which one was meant.
+    repeated = list(_scalars(question.inputs))
+    return 2 + 0.5 * len(options) + values / 200 + 0.3 * (len(repeated) - len(set(repeated)))
+
+
+def _scalars(value: Any) -> Iterator[int]:
+    if isinstance(value, dict):
+        for item in value.values():
+            yield from _scalars(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _scalars(item)
+    elif not isinstance(value, bool):
+        yield value

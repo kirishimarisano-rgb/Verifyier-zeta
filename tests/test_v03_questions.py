@@ -1,0 +1,298 @@
+"""v0.3: the reference interpreter, the near misses of a contract, and the questions that tell them apart."""
+
+from __future__ import annotations
+
+import random
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+import z3
+
+from zeta import scenes
+from zeta.ast_nodes import Program
+from zeta.cases import MISSING, load_cases
+from zeta.contract_checks import ContractModel, to_z3
+from zeta.interp import Fault, Interpreter, Undecided, Undefined, same, trunc_div, trunc_rem
+from zeta.mutate import contract_items, edit_mutants
+from zeta.parser import parse_source
+from zeta.pretty import format_expr
+from zeta.scenes import Case, Contract, Explorer, Limit, near_misses
+from zeta.typecheck import typecheck_program
+from zeta.verifier import Z3TypeRegistry
+
+ROOT = Path(__file__).resolve().parent.parent
+EXAMPLES = ("bank_transfer", "binary_search", "rbac_state_machine", "ring_buffer", "order_settlement")
+
+
+def load(source: str) -> Program:
+    program = parse_source(source)
+    typecheck_program(program)
+    return program
+
+
+def example(name: str, suffix: str = ".zeta.spec") -> Program:
+    return load((ROOT / "examples" / f"{name}{suffix}").read_text(encoding="utf-8"))
+
+
+def explored(source: str) -> tuple[Explorer, list, scenes.Coverage]:
+    items = contract_items(load(source))
+    explorer = Explorer(items)
+    explorer.start()
+    mutants = near_misses(items)
+    return explorer, mutants, explorer.explore(mutants)
+
+
+# ---------------------------------------------------------------------------
+# Interpreter
+# ---------------------------------------------------------------------------
+
+
+def test_division_rounds_toward_zero():
+    for a in range(-7, 8):
+        for b in (-3, -2, -1, 1, 2, 3):
+            assert trunc_div(a, b) == int(a / b)
+            assert trunc_div(a, b) * b + trunc_rem(a, b) == a
+
+
+def test_same_keeps_bool_and_int_apart():
+    assert not same(True, 1) and not same([0], [False]) and same({"a": [1]}, {"a": [1]})
+
+
+def test_interpreter_agrees_with_the_golden_cases():
+    interp = Interpreter(example("order_settlement", ".zeta").items)
+    for case in load_cases(ROOT / "examples/order_settlement.zeta.cases.json").cases:
+        if not interp.accepts_input(interp.fns[case.function], case.inputs):
+            assert case.expect == "reject"
+            continue
+        outcome = interp.call(case.function, case.inputs)
+        if case.expected_result is not MISSING:
+            assert same(outcome.result, case.expected_result), case.name
+        if case.expected_mut is not MISSING:
+            assert same(outcome.mut, case.expected_mut), case.name
+
+
+@pytest.mark.parametrize("name", EXAMPLES)
+def test_interpreter_and_z3_give_contract_clauses_the_same_value(name):
+    program = example(name)
+    checker = typecheck_program(program)
+    interp, reg, rng = Interpreter(program.items), Z3TypeRegistry(checker.structs), random.Random(name)
+    explorer = Explorer(contract_items(program))
+    compared = 0
+    for fn in checker.fns.values():
+        model = ContractModel(fn, checker, reg)
+        for _ in range(25):
+            inputs = {n: explorer._random(t, rng) for n, t in model.param_types.items()}
+            outcome = {n: explorer._random(t, rng) for n, t in model.output_types.items()}
+            old = {n: to_z3(reg, v, model.param_types[n], n) for n, v in inputs.items()}
+            env = {**old, **{n: to_z3(reg, v, model.output_types[n], n) for n, v in outcome.items()}}
+            for clauses, plain in ((fn.requires, inputs), (fn.ensures, {**inputs, **outcome})):
+                for clause in clauses:
+                    checks: list = []
+                    value = model.clause(clause, old if plain is inputs else env, old, checks)
+                    solver = z3.Solver()
+                    solver.set("timeout", 2000)
+                    defined = z3.simplify(z3.And(*checks))
+                    solver.add(z3.Not(z3.And(defined, value)))
+                    try:
+                        expected = interp.value(clause, plain, inputs)
+                    except Undefined:
+                        solver = z3.Solver()
+                        solver.set("timeout", 2000)
+                        solver.add(defined)
+                        assert solver.check() != z3.sat, format_expr(clause)
+                        continue
+                    assert solver.check() != (z3.sat if expected else z3.unsat), (format_expr(clause), plain)
+                    compared += 1
+    assert compared > 50
+
+
+@pytest.mark.parametrize("body, rule", [
+    ("return x + 1;", "int_overflow"),
+    ("return -x;", None),
+    ("return 10 / (x - x);", "div_by_zero"),
+    ("let a: Array<i64> = [1, 2]; return a[2];", "array_bounds"),
+    ("assert(x < 0); return x;", "assert"),
+    ("return 5;", "postcondition"),
+    ("let mut i: i64 = 0; while i < 3 invariant { i <= 2; } decreases { 3 - i } { i = i + 1; } return x;", "loop_invariant_preserve"),
+    ("let mut i: i64 = 0; while i < 3 invariant { i > 0; } decreases { 3 - i } { i = i + 1; } return x;", "loop_invariant_entry"),
+    ("let mut i: i64 = 0; while i < 3 invariant { i <= 3; } decreases { i } { i = i + 1; } return x;", "loop_decreases_strict"),
+    ("return g(x);", "call_precondition"),
+])
+def test_interpreter_reports_every_rule_the_verifier_proves(body, rule):
+    interp = Interpreter(load(
+        "fn g(x: i64) -> i64 requires { x < 0; } ensures { result == x; } { return x; }"
+        f"fn f(x: i64) -> i64 requires {{ x > 0; }} ensures {{ result != 5; }} {{ {body} }}").items)
+    if rule is None:
+        assert interp.call("f", {"x": 7}).result == -7
+        return
+    with pytest.raises(Fault) as caught:
+        interp.call("f", {"x": 2**63 - 1})
+    assert caught.value.rule == rule
+
+
+def test_interpreter_copies_on_assignment_and_writes_back_mut_arguments():
+    interp = Interpreter(load("""
+        fn bump(mut a: Array<i64>) -> i64 requires { len(a) > 0; a[0] < 9; } ensures { a[0] == old(a[0]) + 1; } {
+            a[0] = a[0] + 1; return a[0];
+        }
+        fn f(mut a: Array<i64>) -> i64 requires { len(a) == 1; a[0] == 1; } ensures { a[0] == 2; result == 1; } {
+            let before: Array<i64> = a; let r: i64 = bump(a); return before[0];
+        }""").items)
+    outcome = interp.call("f", {"a": [1]})
+    assert (outcome.result, outcome.mut) == (1, {"a": [2]})
+
+
+def test_undefined_and_undecided_contracts_raise():
+    def accepts(requires: str, inputs: dict) -> bool:
+        program = load(f"fn f(a: Array<i64>, x: i64) -> bool requires {{ {requires}; }} ensures {{ result == true; }};")
+        interp = Interpreter(program.items)
+        return interp.accepts_input(interp.fns["f"], inputs)
+
+    inputs = {"a": [1, 2], "x": 5}
+    with pytest.raises(Undefined):
+        accepts("a[x] == 1", inputs)
+    with pytest.raises(Undefined):
+        accepts("1 / (x - 5) == 1", inputs)
+    with pytest.raises(Undecided):
+        accepts("forall |k: int| k * k >= 0", inputs)
+    assert accepts("x > 9 ==> a[x] == 1", inputs) and accepts("exists |k: int| k == 0", inputs)
+    assert not accepts("forall |k: int| k > 0", inputs)
+
+
+# ---------------------------------------------------------------------------
+# Near misses
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("name", EXAMPLES)
+def test_near_misses_change_one_place_and_keep_the_original_intact(name):
+    items = contract_items(example(name))
+    before = [repr(it) for it in items]
+    mutants = near_misses(items)
+    assert [repr(it) for it in items] == before
+    assert len({m.id for m in mutants}) == len(mutants) > 70
+    assert [m.id for m in mutants] == [m.id for m in near_misses(contract_items(example(name)))]
+    for m in mutants:
+        assert sum(a is not b for a, b in zip(m.items, items)) == 1
+
+
+def test_the_eleven_known_blind_spots_are_near_misses():
+    """The input limits of order_settlement that no v0.2 check notices, from the experiment that started v0.3."""
+    items = contract_items(example("order_settlement"))
+    seen = {(m.owner, m.before, m.after) for m in edit_mutants(items)}
+
+    def has(owner: str, old: str, new: str) -> bool:
+        return any(o == owner and a.replace(old, new, 1) == b for o, a, b in seen)
+
+    for owner, old, new in (
+            ("valid_order", "o.amount <= 1000000000000", "o.amount < 1000000000000"), ("valid_order", "0 < o.amount", "1 < o.amount"),
+            ("valid_order", "o.state <= 4", "o.state <= 5"), ("valid_rates", "0 <= referral_bps", "0 < referral_bps"),
+            ("valid_rates", "0 <= referral_bps", "1 <= referral_bps"), ("valid_rates", "referral_bps <= fee_bps", "referral_bps < fee_bps"),
+            ("valid_rates", "fee_bps <= 10000", "fee_bps < 10000"), ("refund", "value > 0", "value > 1"),
+            ("split_net", "0 <= net", "0 < net"), ("split_net", "0 <= net", "1 <= net"),
+            ("split_net", "net <= 1000000000000", "net <= 1000000000001")):
+        assert has(owner, old, new), (owner, old, new)
+
+
+# ---------------------------------------------------------------------------
+# Questions
+# ---------------------------------------------------------------------------
+
+CLAMP = """
+fn clamp(x: i64, top: i64) -> i64
+    requires { top >= 1; top <= 100; }
+    ensures { result <= top; result <= x; result == x || result == top; };
+"""
+
+
+def test_every_near_miss_is_told_apart_or_proved_harmless():
+    explorer, mutants, coverage = explored(CLAMP)
+    assert not coverage.undecided and coverage.separated and coverage.equivalent
+    for facts in explorer.facts:
+        assert all(explorer.agrees(f) is not False for f in facts)
+    by_id = {m.id: m for m in mutants}
+    for mutant_id, i in coverage.separated.items():
+        mutant = by_id[mutant_id]
+        other = Contract(mutant.items)
+        twin = explorer._twin(explorer.models["clamp"], mutant.items)
+        assert explorer.tells_apart(i, mutant, other) or explorer._looser(i, twin), mutant.after
+    # Harmless really means harmless: no small input or outcome shows a difference.
+    ours = Contract(explorer.items)
+    for mutant_id in coverage.equivalent:
+        other = Contract(by_id[mutant_id].items)
+        for x in range(-3, 4):
+            for top in (-1, 0, 1, 2, 99, 100, 101):
+                inputs = {"x": x, "top": top}
+                fn, twin_fn = ours.interp.fns["clamp"], other.interp.fns["clamp"]
+                accepted = ours.interp.accepts_input(fn, inputs)
+                assert accepted == other.interp.accepts_input(twin_fn, inputs), by_id[mutant_id].after
+                for result in range(-4, 5) if accepted else ():
+                    assert (ours.interp.accepts_outcome(fn, inputs, {"result": result})
+                            == other.interp.accepts_outcome(twin_fn, inputs, {"result": result})), by_id[mutant_id].after
+
+
+def test_the_smallest_set_loses_nothing():
+    explorer, mutants, coverage = explored(CLAMP)
+    chosen = explorer.smallest_set(mutants, coverage)
+    assert len(chosen) < len(explorer.questions)
+    small = Explorer(explorer.items)
+    small.questions, small.facts = [explorer.questions[i] for i in chosen], [explorer.facts[i] for i in chosen]
+    for mutant in mutants:
+        verdict = small.separate(mutant, extend=False)
+        assert isinstance(verdict, int) == (mutant.id in coverage.separated), mutant.after
+
+
+def test_limits_are_exact_and_proved():
+    explorer, _, _ = explored(CLAMP)
+    limits = {q.path: f[0].says for q, f in zip(explorer.questions, explorer.facts) if isinstance(q, Limit)}
+    assert limits == {("x",): [None, None], ("top",): [1, 100]}
+    assert explorer.interval("clamp", {"x": 0, "top": 5}, ("top",)) == (1, 100)
+    holes = Explorer(contract_items(load("fn f(x: i64) -> bool requires { x != 7; x > 0; } ensures { result == (x > 9); };")))
+    assert holes.interval("f", {"x": 3}, ("x",)) is None  # 7 is missing, so there is no "from 1 on"
+
+
+def test_an_open_part_is_reported_as_open():
+    explorer = Explorer(contract_items(load("""
+        struct S { a: i64, b: i64 }
+        fn f(mut s: S) -> bool ensures { s.a == old(s.a); result == true; };""")))
+    question, answer = explorer.ask("f", {"s": {"a": 1, "b": 2}})
+    assert isinstance(question, Case) and answer.open == {("s", "b")}
+
+
+def test_a_near_miss_without_meaning_is_not_asked_about():
+    items = contract_items(load("fn f(a: Array<i64>, i: int) -> i64 requires { 0 <= i; i < len(a); } ensures { result == a[i]; };"))
+    explorer = Explorer(items)
+    meaningless = {m.after for m in edit_mutants(items)
+                   if explorer._undefined({"f": explorer._twin(explorer.models["f"], m.items)})}
+    assert {"i <= len(a)", "true"} <= meaningless and "i > len(a)" not in meaningless
+    assert not any(after.startswith("result") for after in meaningless)
+
+
+def test_solver_unknown_is_never_coverage(monkeypatch):
+    items = contract_items(load(CLAMP))
+    explorer = Explorer(items)
+    monkeypatch.setattr(scenes, "find", lambda *a: z3.unknown)
+    monkeypatch.setattr(Explorer, "_impossible", lambda *a: False)
+    monkeypatch.setattr(Explorer, "_small", lambda *a: None)
+    monkeypatch.setattr(Explorer, "_nearby", lambda *a: None)
+    coverage = explorer.explore(near_misses(items))
+    assert not coverage.separated and not coverage.equivalent and not coverage.undefined and coverage.undecided
+
+
+@pytest.mark.parametrize("name, most", [("bank_transfer", 7), ("binary_search", 12)])
+def test_small_examples_need_few_questions(name, most):
+    items = contract_items(example(name))
+    explorer = Explorer(items)
+    explorer.start()
+    mutants = near_misses(items)
+    coverage = explorer.explore(mutants)
+    assert not coverage.undecided and len(explorer.smallest_set(mutants, coverage)) <= most
+
+
+def test_benchmark_runs():
+    done = subprocess.run([sys.executable, str(ROOT / "benchmarks/contract_errors.py"), "--sample", "2", "--jobs", "2", "--examples", "bank_transfer"],
+                          capture_output=True, text=True, timeout=300)
+    assert done.returncode == 0, done.stderr
+    assert "| business | all | 4 |" in done.stdout and "NO RESULT" not in done.stdout and "MISSED (wrong)" not in done.stdout

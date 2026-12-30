@@ -1,0 +1,491 @@
+"""Reference semantics: runs Zeta contracts and implementations on plain values, without Z3 and without generated code.
+
+It answers questions of the form "what happens for these values?". Three parts of the system rely on that:
+  - review.py asks what a contract, or a wrong variant of it, says about one concrete situation,
+  - translation_check.py compares the generated Python and Rust with it,
+  - both use it to double-check answers that came from a solver.
+
+Values are bool, int, list and dict (struct fields by name). Nothing here proves anything; a result is exact
+for its input and says nothing about other inputs. Whatever has no meaning raises instead of guessing.
+"""
+
+from __future__ import annotations
+
+import copy
+import itertools
+from dataclasses import dataclass
+from typing import Any, Iterable, Optional
+
+from zeta.ast_nodes import (
+    INT_BOUNDS,
+    ArrayLit,
+    ArrayType,
+    AssertStmt,
+    AssignStmt,
+    BinOp,
+    BoolLit,
+    CallExpr,
+    CastExpr,
+    Expr,
+    ExprStmt,
+    FieldExpr,
+    FnDecl,
+    IfExpr,
+    IfStmt,
+    IndexExpr,
+    IntLit,
+    LetStmt,
+    OldExpr,
+    PrimitiveType,
+    QuantifierExpr,
+    ReturnStmt,
+    SpecFnDecl,
+    Stmt,
+    StructDecl,
+    StructLit,
+    StructType,
+    TypeNode,
+    UnaryOp,
+    VarExpr,
+    WhileStmt,
+    is_bool_type,
+)
+
+Env = dict[str, Any]
+DEFAULT_FUEL = 2_000_000
+
+
+class EvalError(Exception):
+    """The value of an expression could not be determined."""
+
+
+class Undefined(EvalError):
+    """The expression has no meaning here: index out of range, zero divisor, bad cast or unmet spec fn requires."""
+
+
+class Undecided(EvalError):
+    """The evaluation gave up: out of fuel, or a quantifier without a finite range."""
+
+
+class Fault(Exception):
+    """An implementation broke one of the rules that `zeta verify` proves. `rule` uses the verifier's names."""
+
+    def __init__(self, rule: str, message: str, line: int = 0) -> None:
+        super().__init__(message)
+        self.rule, self.line = rule, line
+
+
+def trunc_div(a: int, b: int) -> int:
+    """Division that rounds toward zero, on integers of any size."""
+    q = abs(a) // abs(b)
+    return q if (a >= 0) == (b >= 0) else -q
+
+
+def trunc_rem(a: int, b: int) -> int:
+    """The remainder that belongs to trunc_div; it has the sign of `a`."""
+    r = abs(a) % abs(b)
+    return r if a >= 0 else -r
+
+
+def same(a: Any, b: Any) -> bool:
+    """Structural equality that keeps bool and int apart (in Python, True == 1)."""
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, list):
+        return len(a) == len(b) and all(map(same, a, b))
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(same(a[k], b[k]) for k in a)
+    return a == b
+
+
+def conforms(value: Any, t: TypeNode, structs: dict[str, StructDecl]) -> bool:
+    """Does a plain value belong to a declared type, range included?"""
+    if isinstance(t, ArrayType):
+        return isinstance(value, list) and all(conforms(v, t.elem, structs) for v in value)
+    if isinstance(t, StructType):
+        fields = structs[t.name].fields
+        return (isinstance(value, dict) and value.keys() == {f.name for f in fields}
+                and all(conforms(value[f.name], f.type_ann, structs) for f in fields))
+    if is_bool_type(t):
+        return isinstance(value, bool)
+    if not isinstance(value, int) or isinstance(value, bool):
+        return False
+    assert isinstance(t, PrimitiveType)
+    lo, hi = INT_BOUNDS.get(t.name, (value, value))
+    return lo <= value <= hi
+
+
+def _arrays(value: Any) -> Iterable[list[Any]]:
+    if isinstance(value, dict):
+        for item in value.values():
+            yield from _arrays(item)
+    elif isinstance(value, list):
+        yield value
+
+
+class _Return(Exception):
+    def __init__(self, value: Any) -> None:
+        self.value = value
+
+
+@dataclass
+class CallOutcome:
+    result: Any  # None for a function without a return value
+    mut: Env  # final value of every `mut` parameter
+
+
+class Interpreter:
+    """Evaluates one typechecked program. `fuel` bounds the number of steps of each public call."""
+
+    def __init__(self, items: Iterable[object], fuel: int = DEFAULT_FUEL) -> None:
+        items = list(items)
+        self.structs = {it.name: it for it in items if isinstance(it, StructDecl)}
+        self.spec_fns = {it.name: it for it in items if isinstance(it, SpecFnDecl)}
+        self.fns = {it.name: it for it in items if isinstance(it, FnDecl)}
+        self.fuel = fuel
+        self._left = fuel
+        self._plans: dict[int, tuple[Any, Any]] = {}  # id(quantifier) -> (quantifier, plan); keeps the node alive
+
+    # ------------------------------------------------------------------
+    # Contracts
+    # ------------------------------------------------------------------
+
+    def value(self, expr: Expr, env: Env, old: Optional[Env] = None) -> Any:
+        self._left = self.fuel
+        return self._spec(expr, env, env if old is None else old)
+
+    def first_false(self, clauses: list[Expr], env: Env, old: Optional[Env] = None) -> Optional[Expr]:
+        """The first clause that does not hold, reading left to right like the contract, or None if all hold."""
+        for clause in clauses:
+            if not self.value(clause, env, old):
+                return clause
+        return None
+
+    def accepts_input(self, fn: FnDecl, inputs: Env) -> bool:
+        return self.first_false(fn.requires, inputs) is None
+
+    def accepts_outcome(self, fn: FnDecl, inputs: Env, outcome: Env) -> bool:
+        """`outcome` holds `result` (unless void) and the final value of each `mut` parameter."""
+        return self.first_false(fn.ensures, {**inputs, **outcome}, inputs) is None
+
+    def _tick(self) -> None:
+        self._left -= 1
+        if self._left < 0:
+            raise Undecided("the evaluation took too many steps")
+
+    def _spec(self, e: Expr, env: Env, old: Env) -> Any:
+        self._left -= 1
+        if self._left < 0:
+            raise Undecided("the evaluation took too many steps")
+        return _SPEC[type(e)](self, e, env, old)
+
+    def _s_literal(self, e: IntLit | BoolLit, env: Env, old: Env) -> Any:
+        return e.value
+
+    def _s_name(self, e: VarExpr, env: Env, old: Env) -> Any:
+        return env[e.name]
+
+    def _s_old(self, e: OldExpr, env: Env, old: Env) -> Any:
+        return self._spec(e.expr, old, old)
+
+    def _s_binary(self, e: BinOp, env: Env, old: Env) -> Any:
+        left = self._spec(e.left, env, old)
+        if e.op == "&&":
+            return left and self._spec(e.right, env, old)
+        if e.op == "||":
+            return left or self._spec(e.right, env, old)
+        if e.op == "==>":
+            return not left or self._spec(e.right, env, old)
+        return _binary(e.op, left, self._spec(e.right, env, old))
+
+    def _s_unary(self, e: UnaryOp, env: Env, old: Env) -> Any:
+        v = self._spec(e.operand, env, old)
+        return (not v) if e.op == "!" else -v
+
+    def _s_field(self, e: FieldExpr, env: Env, old: Env) -> Any:
+        return self._spec(e.target, env, old)[e.field]
+
+    def _s_index(self, e: IndexExpr, env: Env, old: Env) -> Any:
+        array, index = self._spec(e.target, env, old), self._spec(e.index, env, old)
+        if not 0 <= index < len(array):
+            raise Undefined(f"index {index} is outside an array of length {len(array)}")
+        return array[index]
+
+    def _s_cast(self, e: CastExpr, env: Env, old: Env) -> Any:
+        return _cast(self._spec(e.expr, env, old), e.target_type)
+
+    def _s_if(self, e: IfExpr, env: Env, old: Env) -> Any:
+        return self._spec(e.then_expr if self._spec(e.cond, env, old) else e.else_expr, env, old)
+
+    def _s_struct(self, e: StructLit, env: Env, old: Env) -> Any:
+        return {name: self._spec(value, env, old) for name, value in e.fields}
+
+    def _s_array(self, e: ArrayLit, env: Env, old: Env) -> Any:
+        return [self._spec(value, env, old) for value in e.elements]
+
+    def _s_call(self, e: CallExpr, env: Env, old: Env) -> Any:
+        args = [self._spec(a, env, old) for a in e.args]
+        if e.callee == "len":
+            return len(args[0])
+        fn = self.spec_fns[e.callee]
+        scope = {p.name: v for p, v in zip(fn.params, args)}
+        if not all(self._spec(r, scope, scope) for r in fn.requires):
+            raise Undefined(f"the requires clause of spec fn '{fn.name}' does not hold")
+        return self._spec(fn.body, scope, scope)
+
+    def _quantifier(self, q: QuantifierExpr, env: Env, old: Env) -> bool:
+        from zeta.boundary import NotExecutable, plan_loops
+
+        if id(q) not in self._plans:
+            try:
+                self._plans[id(q)] = (q, plan_loops(q))
+            except NotExecutable as exc:
+                self._plans[id(q)] = (q, exc)
+        plan = self._plans[id(q)][1]
+        universal = q.kind == "forall"
+        if isinstance(plan, NotExecutable):
+            return self._unbounded(q, env, old, str(plan))
+        outside, loops, body = plan
+
+        def visit(depth: int, scope: Env, before: Env) -> bool:
+            if depth == len(loops):
+                return bool(self._spec(body, scope, before))
+            loop = loops[depth]
+            if loop.is_bool:
+                values: Iterable[Any] = (False, True)
+            else:
+                values = range(max(self._spec(x, scope, before) for x in loop.lowers),
+                               min(self._spec(x, scope, before) for x in loop.uppers))
+            for v in values:
+                self._tick()
+                inner, prior = {**scope, loop.name: v}, {**before, loop.name: v}
+                if all(self._spec(f, inner, prior) for f in loop.filters) and visit(depth + 1, inner, prior) != universal:
+                    return not universal
+            return universal
+
+        if not all(self._spec(c, env, old) for c in outside):
+            return universal
+        return visit(0, env, old)
+
+    def _unbounded(self, q: QuantifierExpr, env: Env, old: Env, why: str) -> bool:
+        """No finite range. One instance can still settle it: a false one for forall, a true one for exists."""
+        universal, guard = q.kind == "forall", q.body
+        while isinstance(guard, BinOp) and guard.op in ("&&", "==>"):
+            if isinstance(guard.right, BoolLit) and not guard.right.value and guard.op == "&&":
+                return universal  # `forall ... && false ==> ...` says nothing, `exists ... && false` cannot be met
+            guard = guard.left
+        lengths = [len(v) for v in _arrays(env)]
+        near = range(-2, max(lengths, default=2) + 3)
+        for values in itertools.product(*[(False, True) if is_bool_type(t) else near for _, t in q.binders]):
+            self._tick()
+            bound = {name: v for (name, _), v in zip(q.binders, values)}
+            if all(conforms(v, t, self.structs) for v, (_, t) in zip(values, q.binders)) \
+                    and bool(self._spec(q.body, {**env, **bound}, {**old, **bound})) != universal:
+                return not universal
+        raise Undecided(why)
+
+    # ------------------------------------------------------------------
+    # Implementations
+    # ------------------------------------------------------------------
+
+    def call(self, name: str, inputs: Env, *, check: bool = True) -> CallOutcome:
+        """Run a function. With `check`, every rule the verifier claims to have proved is tested on the way."""
+        self._left = self.fuel
+        return self._call(self.fns[name], copy.deepcopy(inputs), check)
+
+    def _call(self, fn: FnDecl, inputs: Env, check: bool) -> CallOutcome:
+        if fn.body is None:
+            raise Fault("UNIMPLEMENTED_FUNCTION", f"'{fn.name}' has no body")
+        old = copy.deepcopy(inputs)
+        if check:
+            self._clauses(fn.requires, old, old, "call_precondition")
+        frame = _Frame(self, fn, inputs, old, check)
+        result = None
+        try:
+            frame.block(fn.body)
+        except _Return as done:
+            result = done.value
+        outcome = CallOutcome(result, {p.name: frame.env[p.name] for p in fn.params if p.mutable})
+        if check:
+            env = {**old, **outcome.mut, **({} if result is None else {"result": result})}
+            self._clauses(fn.ensures, env, old, "postcondition")
+        return outcome
+
+    def _clauses(self, clauses: list[Expr], env: Env, old: Env, rule: str) -> None:
+        for clause in clauses:
+            try:
+                holds = self._spec(clause, env, old)
+            except Undefined as exc:
+                raise Fault("spec_domain", str(exc), clause.span.line) from exc
+            if not holds:
+                raise Fault(rule, f"the clause on line {clause.span.line} is false", clause.span.line)
+
+
+_SPEC: dict[type, Any] = {
+    IntLit: Interpreter._s_literal, BoolLit: Interpreter._s_literal, VarExpr: Interpreter._s_name, OldExpr: Interpreter._s_old,
+    BinOp: Interpreter._s_binary, UnaryOp: Interpreter._s_unary, FieldExpr: Interpreter._s_field, IndexExpr: Interpreter._s_index,
+    CastExpr: Interpreter._s_cast, IfExpr: Interpreter._s_if, StructLit: Interpreter._s_struct, ArrayLit: Interpreter._s_array,
+    CallExpr: Interpreter._s_call, QuantifierExpr: Interpreter._quantifier,
+}
+
+
+class _Frame:
+    """One running call. Variables hold independent copies, because assignment copies in Zeta."""
+
+    def __init__(self, owner: Interpreter, fn: FnDecl, env: Env, old: Env, check: bool) -> None:
+        self.owner, self.fn, self.env, self.old, self.check = owner, fn, env, old, check
+
+    def block(self, stmts: list[Stmt]) -> None:
+        declared: list[str] = []
+        for s in stmts:
+            self.owner._tick()
+            if isinstance(s, LetStmt):
+                self.env[s.name] = self.effect(s.value)
+                declared.append(s.name)
+            elif isinstance(s, AssignStmt):
+                self.assign(s.target, self.effect(s.value))
+            elif isinstance(s, IfStmt):
+                self.block(s.then_block if self.expr(s.cond) else s.else_block or [])
+            elif isinstance(s, WhileStmt):
+                self.loop(s)
+            elif isinstance(s, AssertStmt):
+                if self.check:
+                    self.owner._clauses([s.expr], self.env, self.old, "assert")
+            elif isinstance(s, ReturnStmt):
+                raise _Return(None if s.value is None else self.effect(s.value))
+            elif isinstance(s, ExprStmt):
+                self.effect(s.expr)
+            else:
+                raise EvalError(f"cannot run {type(s).__name__}")
+        for name in declared:
+            del self.env[name]
+
+    def loop(self, s: WhileStmt) -> None:
+        if self.check:
+            self.owner._clauses(s.invariants, self.env, self.old, "loop_invariant_entry")
+        while self.expr(s.cond):
+            before = self.measure(s)
+            self.block(s.body)
+            if self.check:
+                self.owner._clauses(s.invariants, self.env, self.old, "loop_invariant_preserve")
+                after = self.measure(s)
+                if before is not None and not (before >= 0 and after < before):
+                    raise Fault("loop_decreases_strict", f"the measure went from {before} to {after}", s.span.line)
+
+    def measure(self, s: WhileStmt) -> Any:
+        return self.owner._spec(s.decreases, self.env, self.old) if self.check and s.decreases is not None else None
+
+    def effect(self, e: Expr) -> Any:
+        """An expression in a position where a call may write back to its `mut` arguments."""
+        if isinstance(e, CallExpr) and e.callee in self.owner.fns:
+            fn = self.owner.fns[e.callee]
+            values = [copy.deepcopy(self.expr(a)) for a in e.args]
+            outcome = self.owner._call(fn, {p.name: v for p, v in zip(fn.params, values)}, self.check)
+            for p, a in zip(fn.params, e.args):
+                if p.mutable and isinstance(a, VarExpr):
+                    self.env[a.name] = outcome.mut[p.name]
+            return outcome.result
+        return copy.deepcopy(self.expr(e))
+
+    def assign(self, target: Expr, value: Any) -> None:
+        if isinstance(target, VarExpr):
+            self.env[target.name] = value
+        elif isinstance(target, FieldExpr):
+            self.expr(target.target)[target.field] = value
+        elif isinstance(target, IndexExpr):
+            array, index = self.expr(target.target), self.expr(target.index)
+            self.in_bounds(array, index, target)
+            array[index] = value
+        else:
+            raise EvalError(f"cannot assign to {type(target).__name__}")
+
+    @staticmethod
+    def in_bounds(array: list[Any], index: int, e: Expr) -> None:
+        if not 0 <= index < len(array):
+            raise Fault("array_bounds", f"index {index} is outside an array of length {len(array)}", e.span.line)
+
+    def expr(self, e: Expr) -> Any:
+        """The value of an executable expression. Lists and dicts are the live objects, so assign() can write to them."""
+        self.owner._tick()
+        if isinstance(e, (IntLit, BoolLit)):
+            return e.value
+        if isinstance(e, VarExpr):
+            return self.env[e.name]
+        if isinstance(e, BinOp):
+            left = self.expr(e.left)
+            if e.op == "&&":
+                return left and self.expr(e.right)
+            if e.op == "||":
+                return left or self.expr(e.right)
+            right = self.expr(e.right)
+            if e.op in ("/", "%") and right == 0:
+                raise Fault("div_by_zero", "division by zero", e.span.line)
+            value = _binary(e.op, left, right)
+            if e.op == "%":
+                _fits(trunc_div(left, right), e.inferred_type, e)
+            return value if isinstance(value, bool) else _fits(value, e.inferred_type, e)
+        if isinstance(e, UnaryOp):
+            v = self.expr(e.operand)
+            return (not v) if e.op == "!" else _fits(-v, e.inferred_type, e)
+        if isinstance(e, FieldExpr):
+            return self.expr(e.target)[e.field]
+        if isinstance(e, IndexExpr):
+            array, index = self.expr(e.target), self.expr(e.index)
+            self.in_bounds(array, index, e)
+            return array[index]
+        if isinstance(e, CastExpr):
+            return _fits(self.expr(e.expr), e.target_type, e)
+        if isinstance(e, IfExpr):
+            return self.expr(e.then_expr if self.expr(e.cond) else e.else_expr)
+        if isinstance(e, StructLit):
+            return {name: copy.deepcopy(self.expr(value)) for name, value in e.fields}
+        if isinstance(e, ArrayLit):
+            return [copy.deepcopy(self.expr(value)) for value in e.elements]
+        if isinstance(e, CallExpr):
+            if e.callee == "len":
+                return len(self.expr(e.args[0]))
+            fn = self.owner.fns[e.callee]
+            values = [copy.deepcopy(self.expr(a)) for a in e.args]
+            return self.owner._call(fn, {p.name: v for p, v in zip(fn.params, values)}, self.check).result
+        raise EvalError(f"cannot run {type(e).__name__}")
+
+
+def _binary(op: str, a: Any, b: Any) -> Any:
+    if op == "+":
+        return a + b
+    if op == "-":
+        return a - b
+    if op == "*":
+        return a * b
+    if op in ("/", "%"):
+        if b == 0:
+            raise Undefined("division by zero")
+        return trunc_div(a, b) if op == "/" else trunc_rem(a, b)
+    if op == "==":
+        return same(a, b)
+    if op == "!=":
+        return not same(a, b)
+    if op == "<":
+        return a < b
+    if op == "<=":
+        return a <= b
+    if op == ">":
+        return a > b
+    if op == ">=":
+        return a >= b
+    raise EvalError(f"unknown operator {op}")
+
+
+def _cast(value: int, t: TypeNode) -> int:
+    lo, hi = INT_BOUNDS.get(t.name, (value, value)) if isinstance(t, PrimitiveType) else (value, value)
+    if not lo <= value <= hi:
+        raise Undefined(f"{value} does not fit into {t.name}")
+    return value
+
+
+def _fits(value: Any, t: Optional[TypeNode], e: Expr) -> Any:
+    if isinstance(t, PrimitiveType) and t.name in INT_BOUNDS:
+        lo, hi = INT_BOUNDS[t.name]
+        if not lo <= value <= hi:
+            raise Fault("int_overflow", f"{value} does not fit into {t.name}", e.span.line)
+    return value
