@@ -29,7 +29,7 @@ from two_authors import meaningful  # noqa: E402
 from zeta.ast_nodes import BinOp, FnDecl, IntLit, Item, OldExpr, Program, StructDecl, VarExpr, is_int_type  # noqa: E402
 from zeta.mutate import leaves, with_clause  # noqa: E402
 from zeta.review import Record, check, contract_sha256, deck, make_session, question_id  # noqa: E402
-from zeta.scenes import Answer, Case, Choice, Explorer, Limit, Question, Reach, flat, shaped, variations  # noqa: E402
+from zeta.scenes import Answer, Case, Choice, Explorer, Limit, Matters, Question, Reach, flat, shaped, variations  # noqa: E402
 from zeta.typecheck import TypeCheckError, typecheck_program  # noqa: E402
 
 
@@ -78,6 +78,8 @@ def careless(kind: str) -> Callable[[Explorer, Question], Optional[Answer]]:
             return None
         if isinstance(q, Reach):
             return Answer(True, values=frozenset(q.values))
+        if isinstance(q, Matters):
+            return Answer(True, matters=frozenset(() if kind == "refuses everything" else q.paths))
         if isinstance(q, Limit):
             return Answer(True)
         if kind == "refuses everything":
@@ -99,6 +101,10 @@ def sloppy(truth: Explorer, q: Question, rng: random.Random, rate: float) -> Opt
         return right
     if isinstance(q, Reach):
         return Answer(True, values=right.values ^ {rng.choice(q.values)})
+    if isinstance(q, Matters):
+        path, sets = rng.choice(q.paths), {"matters": right.matters, "limited": right.limited, "neither": frozenset(q.paths) - right.matters - right.limited}
+        other = rng.choice([k for k, v in sets.items() if path not in v])
+        return Answer(True, **{k: (v | {path} if k == other else v - {path}) for k, v in sets.items() if k != "neither"})
     if not right.allowed:
         return Answer(True) if not isinstance(q, Choice) else Answer(True, right=frozenset({0}))
     if isinstance(q, Limit):

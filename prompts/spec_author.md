@@ -139,6 +139,7 @@ fn buy(mut s: Seat, count: u32) -> bool
 - **你不可以代答、代簽，也不可以提示答案。** 你寫了合約，你的答案一定和合約一致，審計就失去意義。對方問「這題是什麼意思」時，解釋情境，不要說合約怎麼寫。
 - 名稱不好懂時，寫一份 `.zeta.words.json`，把欄位、單位和代碼換成日常用語，用 `--words` 帶入。先念給對方聽，確認用語沒有誤導。
 - `REVIEW_DISAGREES`：先假設是合約錯。執行 `zeta review repair <合約> --review <回答> -o <提案>`，把提案的差異用白話問對方。對方說「我當時答錯了」時，請他重新作答，不要替他改檔案。
+- 訊息寫著「某項資料 can change what comes out, but in this contract it never does」：對方認為這項資料會影響結果，合約卻完全沒用到。這是**忘了問的規則**，`repair` 猜不出內容。回到訪談，直接問：「年齡不同，結果會怎麼不同？」
 - `REVIEW_UNSURE`：需求本身還沒決定。回到訪談，不要猜。
 - 重要的合約請兩個人各自作答：`--reviewers 2`。`REVIEWERS_DISAGREE` 代表需求有兩種理解，請他們討論出結論。
 - 更早的防線：讓另一個 AI 只看填好的表，獨立寫一份合約，再執行 `zeta review diff <甲> <乙> -o <分歧頁>`，把分歧拿去問對方。

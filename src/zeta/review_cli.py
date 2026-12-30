@@ -9,11 +9,12 @@ from typing import Any
 from zeta.anticheat import check_forbidden
 from zeta.ast_nodes import FnDecl, Program
 from zeta.cases import load_cases
+from zeta.influence import RESULT
 from zeta.keys import Signer, load_signers, new_key
 from zeta.parser import parse_source, read_source
 from zeta.registry import PluginConfigError, ReviewError
 from zeta.review import Deck, Record, _short, contract_sha256, deck, describe, load_record, person, record_text, says, sign, standing
-from zeta.scenes import Case
+from zeta.scenes import Case, Matters, facts_of
 from zeta.typecheck import typecheck_program
 
 Reply = tuple[dict[str, Any], list[str], bool]  # payload, lines, passed
@@ -137,6 +138,11 @@ def repair(args: argparse.Namespace) -> Reply:
     if not result.repairs:
         lines.append("  No version with few changes agrees with every answer" + ("" if result.finished else " (the time ran out; raise --timeout-ms)")
                      + ". Either more is wrong, or the answers contradict each other")
+        unused = sorted({f"{f.function}: {'.'.join(f.path)}" for g in result.disagreeing if isinstance(g.question, Matters) and g.answer is not None
+                         for f in facts_of(g.question, g.answer) if f.says == RESULT and result.explorer.agrees(f) is False})
+        if unused:
+            payload["unused"] = unused
+            lines.append(f"  The contract never uses what matters to the reviewer ({', '.join(unused)}). A rule is missing, and only the reviewer knows it: ask")
     elif result.settled and args.out:
         _write(Path(args.out), rewrite(text, result.repairs[0]), [path, *records, *([words.path] if words.path else [])])
         payload["out_file"] = str(args.out)

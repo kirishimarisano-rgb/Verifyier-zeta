@@ -6,11 +6,12 @@ what is wanted. The question is who notices:
   v0.2    zeta audit, the deep plugins, the golden cases, and the existing implementation failing to verify
   review  zeta review ask for the BROKEN contract, answered as the ORIGINAL demands, and then zeta review check
 
-Three sets of errors are used, because a tool that only finds the errors it was built for proves little:
+Four sets of errors are used, because a tool that only finds the errors it was built for proves little:
 
   near      the near misses of zeta.mutate, from which the review itself is built
   heldout   random errors from operators that zeta.mutate does not have, one third of them at two places at once
   business  misunderstandings written by hand (business_errors.json)
+  forgotten the author never thought of one field or parameter: every condition about it is gone
 
 The simulated person knows what is wanted and nothing else. "Harmless" are contracts that are stricter than the original:
 whoever keeps them also keeps the original.
@@ -23,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import dataclasses
 import json
 import multiprocessing
 import os
@@ -38,7 +40,23 @@ sys.path.insert(0, str(ROOT / "src"))
 
 import z3  # noqa: E402
 
-from zeta.ast_nodes import BinOp, BoolLit, FnDecl, IntLit, Item, Program, SpecFnDecl  # noqa: E402
+from zeta.ast_nodes import (  # noqa: E402
+    BinOp,
+    BoolLit,
+    Expr,
+    FieldExpr,
+    FnDecl,
+    IfExpr,
+    IntLit,
+    Item,
+    PrimitiveType,
+    Program,
+    QuantifierExpr,
+    SpecFnDecl,
+    StructDecl,
+    UnaryOp,
+    VarExpr,
+)
 from zeta.auditor import audit_program  # noqa: E402
 from zeta.cases import load_cases  # noqa: E402
 from zeta.contract_checks import ambiguity_check, frame_check, golden_cases  # noqa: E402
@@ -125,6 +143,55 @@ def heldout_errors(items: list[Item], count: int, seed: int = 20261231) -> list[
         if text not in known and text not in found:
             found[text] = ("heldout", (f"{first.owner}/{first.operator}: {first.before} => {first.after}  AND  " if first else "") + result[0], result[1])
     return list(found.values())
+
+
+def forget(e: Expr, name: str) -> Optional[Expr]:
+    """The clause as somebody would write it who never thought of this field or parameter. None: nothing is left."""
+    if not any(isinstance(n, FieldExpr) and n.field == name or isinstance(n, VarExpr) and n.name == name for _, n, _, _ in walk(e)):
+        return e
+    if isinstance(e, BinOp):
+        if e.op == "==" and format_expr(e.left).replace("old(", "(").strip("()") == format_expr(e.right).replace("old(", "(").strip("()"):
+            return e  # "stays as it was" is no thought about the field
+        left, right = forget(e.left, name), forget(e.right, name)
+        if e.op in ("&&", "||"):
+            return left if right is None else right if left is None else dataclasses.replace(e, left=left, right=right)
+        if e.op == "==>":
+            return right if left is None or right is None else dataclasses.replace(e, left=left, right=right)
+        return dataclasses.replace(e, left=left, right=right) if left is not None and right is not None else None
+    if isinstance(e, (UnaryOp, QuantifierExpr)):
+        part = "operand" if isinstance(e, UnaryOp) else "body"
+        inner = forget(getattr(e, part), name)
+        return dataclasses.replace(e, **{part: inner}) if inner is not None else None
+    if isinstance(e, IfExpr):
+        cond, then, other = (forget(part, name) for part in (e.cond, e.then_expr, e.else_expr))
+        if cond is None or then is None or other is None:
+            return other if then is None or cond is None and other is not None else then
+        return dataclasses.replace(e, cond=cond, then_expr=then, else_expr=other)
+    return None
+
+
+def forgotten_errors(items: list[Item]) -> Iterator[Error]:
+    """One author forgot about one field or parameter, in one place or everywhere."""
+    fields = {f.name for it in items if isinstance(it, StructDecl) for f in it.fields}
+    names = sorted(fields | {p.name for it in items if isinstance(it, FnDecl) for p in it.params if isinstance(p.type_ann, PrimitiveType)})
+    owners = [i for i, it in enumerate(items) if list(_parts(it))]
+    seen = {json.dumps([format_expr(c) for it in items for _, _, c in _parts(it)])}
+    for name in names:
+        for where in [*([i] for i in owners), owners]:
+            changed = list(items)
+            for i in where:
+                for part, pos, clause in list(_parts(items[i])):
+                    left = forget(clause, name)
+                    changed = with_clause(changed, i, part, pos, copy.deepcopy(left if left is not None else BoolLit(True, clause.span)))
+            text = json.dumps([format_expr(c) for it in changed for _, _, c in _parts(it)])
+            if text in seen:
+                continue
+            seen.add(text)
+            try:
+                typecheck_program(Program(changed))
+            except TypeCheckError:
+                continue
+            yield "forgotten", f"{name} forgotten in {items[where[0]].name if len(where) == 1 else 'all of it'}", changed
 
 
 def business_errors(name: str) -> Iterator[Error]:
@@ -245,7 +312,7 @@ def isolated(job: tuple[str, str, str, list[Item], frozenset[str]], limit_s: int
 def summary(rows: list[dict[str, Any]]) -> str:
     lines = ["| set | contract | wrong contracts | noticed by v0.2 | noticed only by the old implementation | silent in v0.2 | an answer contradicts it | only left open | silent with review | of these harmless | questions (median) |",
              "|---|---|---|---|---|---|---|---|---|---|---|"]
-    groups = sorted({(r["set"], r["example"]) for r in rows}, key=lambda g: (("near", "heldout", "business").index(g[0]), EXAMPLES.index(g[1])))
+    groups = sorted({(r["set"], r["example"]) for r in rows}, key=lambda g: (("near", "heldout", "business", "forgotten").index(g[0]), EXAMPLES.index(g[1])))
     for group in [*groups, *((s, "all") for s in dict.fromkeys(g[0] for g in groups))]:
         mine = [r for r in rows if r["set"] == group[0] and group[1] in ("all", r["example"]) and r["relation"] in ("wrong", "safe")]
         early = [r for r in mine if set(r["v02"]) - {"old implementation"}]
@@ -265,7 +332,7 @@ def main() -> int:
     parser.add_argument("--full", action="store_true", help="examine every error instead of a sample")
     parser.add_argument("--sample", type=int, default=8, help="errors per set and contract without --full")
     parser.add_argument("--examples", nargs="*", default=list(EXAMPLES), choices=EXAMPLES)
-    parser.add_argument("--sets", nargs="*", default=["near", "heldout", "business"])
+    parser.add_argument("--sets", nargs="*", default=["near", "heldout", "business", "forgotten"])
     parser.add_argument("--heldout", type=int, default=200, help="held-out errors per contract with --full")
     parser.add_argument("--seed", type=int, default=1, help="another seed examines other errors")
     parser.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 4) - 3))
@@ -277,7 +344,7 @@ def main() -> int:
         items = contract_items(read(name, ".zeta.spec"))
         useless = frozenset(k for k, v in v02_checks(name, items).items() if v)  # a check that rejects the original says nothing
         for group, errors in (("near", list(near_errors(items))), ("heldout", heldout_errors(items, args.heldout if args.full else args.sample, 20261230 + args.seed)),
-                              ("business", list(business_errors(name)))):
+                              ("business", list(business_errors(name))), ("forgotten", list(forgotten_errors(items)))):
             if group in args.sets:
                 if not args.full and group != "business":
                     errors = random.Random(args.seed).sample(errors, min(args.sample, len(errors)))

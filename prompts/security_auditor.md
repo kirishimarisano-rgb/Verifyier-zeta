@@ -52,6 +52,7 @@ Report only what you reproduced, with the input, the command and the observed ou
    - Does a receipt ever claim more than was checked: hashes of other bytes, a missing assumption, a skipped plugin, `compile_checked` without a compiler run?
 10. **Question Engine (`src/zeta/mutate.py`, `scenes.py`, `interp.py`)** — it claims that every near miss is ruled out by an answer or proved to mean the same:
    - Find a wrong contract that a truthful, complete reviewer approves. `benchmarks/contract_errors.py` lists the kinds of mistakes that were tried; look for kinds that are missing there, above all things a contract never mentions.
+   - `influence.py` decides whether a contract contradicts "the age can change what comes out". Find a contract that ignores an input and still agrees, or one that uses it and is said to ignore it: values read only after the call, copies, spec fns that call each other, arrays, inputs that cannot vary alone. `benchmarks/fuzz_influence.py` compares it with all inputs of small random contracts.
    - Is a near miss ever called harmless although it is not (`equivalent`, `undefined`)? That verdict rests on Z3 alone.
    - Do the reference interpreter and Z3 ever disagree about the same clause? `benchmarks/fuzz_same_meaning.py` and `fuzz_prover.py` look for this in small random programs. Which language features, large numbers or long arrays do they never produce?
    - Does a page, a file name, the order of options or the choice of repeated questions tell the reviewer what the contract says?

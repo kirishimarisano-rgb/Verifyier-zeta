@@ -22,7 +22,7 @@ from zeta.keys import RECEIPT_DOMAIN, REVIEW_DOMAIN, load_signers, new_key, vali
 from zeta.mutate import contract_items, edit_mutants
 from zeta.registry import ReviewError
 from zeta.review import Record, check, deck, make_session, read_record, record_text, sign
-from zeta.scenes import Answer, Case, Choice, Explorer, Limit, Reach, flat, get
+from zeta.scenes import Answer, Case, Choice, Explorer, Limit, Matters, Reach, flat, get
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -133,6 +133,100 @@ def test_an_undecided_solver_never_passes(session, monkeypatch):
 
 def test_an_empty_time_budget_never_passes(session):
     assert "REVIEW_UNDECIDED" in rules(check(SPEC, Record((session,)), budget=review.Budget(0)))
+
+
+SALE = """
+struct Buyer { id: i64, country: u32, age: u32, blocked: bool, }
+fn sell(b: Buyer, amount: i64) -> bool
+    requires { amount >= 0; }
+    ensures { result == (RULES); };
+"""
+
+
+def test_checking_an_input_is_not_using_it():
+    """The contract knows which actions exist and then ignores the action. A real miss of the benchmark."""
+    source = """fn allowed(role: u32, action: u32) -> bool requires { role <= 2; action <= 3; }
+        ensures { result == (role == 2 || role == 1 && action <= 1); };"""
+    meant, wrong = load(source), load(source.replace("role == 1 && action <= 1", "role == 1"))
+    asked, person = deck(wrong), Explorer(contract_items(meant))
+    general = [(q, person.reply(q)) for q in asked.questions if isinstance(q, Matters)]
+    assert [a.matters for _, a in general] == [{("role",), ("action",)}]
+    findings = check(wrong, Record((make_session("Ming", asked.contract_sha256, general),))).findings
+    assert any("says that action can change what comes out, but in this contract it never does" in f.message for f in findings)
+
+
+@pytest.mark.parametrize("rule, forgotten", [
+    ("b.country != 7", "b.country"), ("b.age >= 18", "b.age"), ("b.country == 1", "b.country"), ("!b.blocked", "b.blocked"),
+])
+def test_a_rule_that_nobody_wrote_down(rule, forgotten):
+    """Nothing in the contract hints at the rule, and no question shows the one country that is special."""
+    meant, wrong = load(SALE.replace("RULES", f"amount <= 500 && {rule}")), load(SALE.replace("RULES", "amount <= 500"))
+    person = Explorer(contract_items(meant))
+    asked = deck(wrong)
+    general = [q for q in asked.questions if isinstance(q, Matters)]
+    assert len(general) == 1 and len(general[0].paths) == 5
+    said = [(q, person.reply(q)) for q in asked.questions]
+    findings = check(wrong, Record((make_session("Ming", asked.contract_sha256, said),))).findings
+    assert any(f.rule == "REVIEW_DISAGREES" and f"says that {forgotten} can change what comes out, but in this contract it never does" in f.message for f in findings)
+    right = Explorer(contract_items(wrong))
+    assert not check(wrong, Record((make_session("Ming", asked.contract_sha256, [(q, right.reply(q)) for q in asked.questions]),))).findings
+
+
+def test_a_contract_that_looks_at_something_it_should_not(session):
+    """The other way round, and nobody can leave the question out."""
+    picky = load(SALE.replace("RULES", "amount <= 500 && b.age >= 18"))
+    asked, explorer = deck(picky), Explorer(contract_items(picky))
+    said = [(q, explorer.reply(q)) for q in asked.questions]
+    general, answer = next((q, a) for q, a in said if isinstance(q, Matters))
+    assert answer.matters == {("b", "age"), ("amount",)} and not answer.limited
+
+    def findings(answers):
+        return check(picky, Record((make_session("Ming", asked.contract_sha256, answers),))).findings
+
+    others = [(q, a) for q, a in said if q is not general]
+    assert not findings(said)
+    changed = findings([*others, (general, replace(answer, matters=frozenset({("amount",)}), limited=frozenset({("b", "country")})))])
+    assert any("says that b.age cannot change what comes out, but in this contract it does" in f.message
+               and "says that some values of b.country are not valid, but this contract accepts all of them" in f.message for f in changed)
+    assert any(f.rule == "REVIEW_INCOMPLETE" and "whether these make a difference: amount, b.age, b.blocked, b.country, b.id" in f.message for f in findings(others))
+    assert "REVIEW_UNSURE" in {f.rule for f in findings([*others, (general, None)])}
+
+
+def test_a_new_input_is_asked_about_alone():
+    old, new = load(SALE.replace("RULES", "amount <= 500")), load(SALE.replace("RULES", "amount <= 500").replace("amount: i64", "amount: i64, vip: bool"))
+    asked, explorer = deck(old), Explorer(contract_items(old))
+    record = Record((make_session("Ming", asked.contract_sha256, [(q, explorer.reply(q)) for q in asked.questions]),))
+    assert [q.paths for q in deck(new, record, "Ming").questions if isinstance(q, Matters)] == [[("vip",)]]
+
+
+def test_two_people_may_see_a_copied_value_differently():
+    program = load("fn note(id: i64, x: i64) -> i64 ensures { result == id; };")
+    asked, explorer = deck(program), Explorer(contract_items(program))
+    sessions = []
+    for name, matters in (("Ming", {("id",)}), ("Lea", set())):
+        said = [(q, Answer(True, matters=frozenset(matters)) if isinstance(q, Matters) else explorer.reply(q)) for q in asked.questions]
+        sessions.append(make_session(name, asked.contract_sha256, said))
+    assert not check(program, Record(tuple(sessions)), reviewers=2).findings
+
+
+@pytest.mark.parametrize("question, answer", [
+    ({"kind": "matters", "function": "f", "paths": []}, {"matters": [], "limited": []}),
+    ({"kind": "matters", "function": "f", "paths": [["x"], ["x"]]}, {"matters": [], "limited": []}),
+    ({"kind": "matters", "function": "f", "paths": [["x"]], "more": 1}, {"matters": [], "limited": []}),
+    ({"kind": "matters", "function": "f", "paths": [["x"], ["y"]]}, {"matters": [["z"]], "limited": []}),
+    ({"kind": "matters", "function": "f", "paths": [["x"], ["y"]]}, {"matters": [["x"], ["x"]], "limited": []}),
+    ({"kind": "matters", "function": "f", "paths": [["x"], ["y"]]}, {"matters": [["x"]], "limited": [["x"]]}),
+    ({"kind": "matters", "function": "f", "paths": [["x"], ["y"]]}, {"matters": [["x"]]}),
+    ({"kind": "matters", "function": "f", "paths": [["x"], ["y"]]}, {"allowed": True}),
+])
+def test_odd_statements_about_differences_are_refused(question, answer):
+    payload = {"schema_version": "zeta-review-session-v0.3", "reviewer": "Ming", "date": "2026-12-30", "contract_sha256": "0" * 64, "words_sha256": None,
+               "follows": [], "answers": [{"question": question, "answer": answer}]}
+    with pytest.raises(ReviewError):
+        review.read_session({"payload": json.dumps(payload)}, "test")
+    payload["answers"] = [{"question": {"kind": "matters", "function": "f", "paths": [["x"], ["y"]]}, "answer": {"matters": [["y"]], "limited": [["x"]]}}]
+    answer = review.read_session({"payload": json.dumps(payload)}, "test").given[0].answer
+    assert answer.matters == {("y",)} and answer.limited == {("x",)}
 
 
 def test_codes_have_to_be_listed():
@@ -509,7 +603,7 @@ def test_the_page_is_closed_and_gives_nothing_away(questions):
     assert not re.search(r"https?://|innerHTML|eval\(|fetch\(|XMLHttp", page)
     data = page_data(page)
     assert "requires" not in page and "ensures" not in page and "old(" not in page
-    assert data["questions"][0].keys() <= {"kind", "function", "inputs", "options", "path", "values", "id", "raw"}
+    assert data["questions"][0].keys() <= {"kind", "function", "inputs", "options", "path", "paths", "values", "id", "raw"}
 
 
 def test_the_order_of_the_options_does_not_depend_on_the_contract():
@@ -553,6 +647,8 @@ def draft(explorer: Explorer, question, answer: Answer) -> dict:
     """An answer the way the page keeps it while it is being edited."""
     if isinstance(question, Reach):
         return {"codes": {str(v): v in answer.values for v in question.values}}
+    if isinstance(question, Matters):
+        return {"matters": {".".join(p): "result" if p in answer.matters else "valid" if p in answer.limited else "nothing" for p in question.paths}}
     if not answer.allowed:
         return {"allowed": False}
     if isinstance(question, Limit):

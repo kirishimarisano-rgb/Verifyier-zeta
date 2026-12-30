@@ -434,3 +434,76 @@ def test_storage_is_an_excuse_only_where_it_is_the_whole_reason(text):
     assert answer.high is None and [explorer.agrees(f) for f in scenes.facts_of(limit, answer)] == [False]
     honest = explorer.reply(limit)
     assert [explorer.agrees(f) for f in scenes.facts_of(limit, honest)] == [True]
+
+
+# ---------------------------------------------------------------------------
+# What can make a difference
+# ---------------------------------------------------------------------------
+
+
+BOX = """
+struct Box { limit: i64, spare: i64, seen: bool, }
+spec fn fits(b: Box, x: int) -> bool { x <= b.limit }
+fn f(mut a: Box, b: Box, list: Array<i64>, x: i64) -> bool
+    requires { b.spare >= 0; b.spare <= 10; }
+    ensures { CLAUSES };
+"""
+
+
+@pytest.mark.parametrize("clauses, answers", [
+    # Which answers are true of this contract? "result": something else can come out, "valid": it only has to be valid.
+    ("result == (x <= 5);", {"x": "result", "a.limit": "nothing", "b.limit": "nothing", "b.spare": "valid nothing", "list": "nothing"}),
+    ("result == (x <= a.limit); a.limit == old(a.limit);", {"a.limit": "result", "a.spare": "nothing"}),  # seen only through the value after the call
+    ("result == (x <= a.limit); a.limit == old(a.spare);", {"a.limit": "nothing", "a.spare": "result"}),
+    ("result == (b.spare > 5);", {"b.spare": "result"}),  # has to be valid, but that is not all
+    ("result == fits(b, x);", {"b.limit": "result", "b.seen": "nothing", "x": "result"}),
+    ("result == fits(old(a), x); a == old(a);", {"a.limit": "result", "a.spare": "nothing"}),
+    ("a.limit == old(a.limit); a.seen == false; a.spare == x;", {"a.limit": "nothing", "a.seen": "nothing", "a.spare": "nothing", "x": "result nothing"}),  # kept, reset, copied
+    ("a.limit == old(a.limit) + 1;", {"a.limit": "result"}),
+    ("x > 0 ==> a.limit == b.limit; x <= 0 ==> a.limit == old(a.limit);", {"a.limit": "nothing", "b.limit": "result nothing", "x": "result"}),  # overwritten or kept
+    ("a.limit == old(a.limit); a.limit == b.limit;", {"a.limit": "result"}),  # possible only if both are equal
+    ("a == old(a); a.limit == x;", {"a.limit": "result", "a.spare": "nothing"}),
+    ("a.limit == (if x > 3 { old(a.limit) } else { 0 });", {"a.limit": "nothing", "x": "result"}),  # kept or reset
+    ("a.limit == (if old(a.limit) > 3 { old(a.limit) } else { 0 });", {"a.limit": "result"}),
+    ("result == (x - x == b.limit - b.limit);", {"x": "nothing", "b.limit": "nothing"}),  # mentioned, but without any effect
+    ("len(list) > 0 ==> result == (list[0] > 0);", {"list": "result"}),
+    ("a.spare == (if len(list) > 0 { list[0] } else { 0 });", {"list": "result"}),
+    ("forall |i: int| 0 <= i && i < len(list) ==> list[i] <= a.limit;", {"list": "result"}),
+])
+def test_what_makes_a_difference(clauses, answers):
+    explorer = Explorer(contract_items(load(BOX.replace("CLAUSES", clauses))))
+    for name, accepted in answers.items():
+        path = tuple(name.split("."))
+        told = {says: explorer.agrees(scenes.Fact("matters", "f", {}, says, path=path)) for says in ("result", "valid", "nothing")}
+        assert told == {says: says in accepted.split() for says in told}, name
+        assert told[explorer.influence.expected("f", path)] is True, name
+
+
+def test_a_clause_that_looks_at_an_input_is_reason_enough():
+    """Another state always comes with another amount here. Still everybody would say that the state decides."""
+    source = """fn pay(state: u32, paid: i64) -> bool requires { state <= 2; (state == 0) == (paid == 0); paid >= 0; } ensures { result == (state == 0); };"""
+    influence = Explorer(contract_items(load(source))).influence
+    assert influence.exists("both", "pay", ("state",)) is True and influence.exists("outcome", "pay", ("state",)) is False
+    assert [influence.agrees("pay", ("state",), says) for says in ("result", "valid", "nothing")] == [True, True, True]
+    assert influence.expected("pay", ("state",)) == "result" and influence.agrees("pay", ("paid",), "result") is False
+
+
+def test_an_input_that_cannot_vary_alone():
+    """With `total` fixed by the rest there is nothing to compare, so nobody can be wrong about it."""
+    source = "fn f(part: i64, total: i64, kind: u32) -> i64 requires { part >= 0; part <= 9; total == part * 2; kind <= 3; } ensures { result == 1; };"
+    explorer = Explorer(contract_items(load(source)))
+    told = {name: [explorer.influence.agrees("f", (name,), says) for says in ("result", "valid", "nothing")] for name in ("total", "kind")}
+    assert told == {"total": [True, True, True], "kind": [False, True, True]}
+
+
+def test_a_doubt_about_differences_stays_a_doubt(monkeypatch):
+    explorer = Explorer(contract_items(load(BOX.replace("CLAUSES", "result == (x <= b.limit);"))))
+    monkeypatch.setattr(Explorer, "_attempts", lambda *a: z3.unknown)
+    assert {explorer.influence.agrees("f", path, says) for path in (("x",), ("b", "limit")) for says in ("result", "valid", "nothing")} == {None}
+
+
+def test_functions_with_one_input_are_not_asked_about():
+    one = Explorer(contract_items(load("fn f(x: i64) -> i64 ensures { result == x; };")))
+    two = Explorer(contract_items(load("fn f(x: i64, y: i64) -> i64 ensures { result == x; };")))
+    asked = scenes.Matters("f", [("x",)])
+    assert one.unasked("f", []) == [] and two.unasked("f", [asked]) == [("y",)]

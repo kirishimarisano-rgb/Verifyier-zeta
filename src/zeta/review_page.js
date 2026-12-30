@@ -11,6 +11,8 @@ const T = {
     after: "處理之後", result: "回覆的結果", before: "原本", same: "沒有改變", allsame: "全部沒有改變", other: "其他值", any: "這一項不重要，什麼值都可以", vague: "我只知道應該接受，說不出確切的結果", need: "還沒填",
     choice: "下面每一種結果分別是對還是不對？可能不只一種是對的。", right: "對", wrong: "不對", option: "結果",
     limit: "其他都不變，這一項最小和最大可以是多少，資料才算合理？", limit_yes: "有合理的範圍", limit_no: "填什麼都不合理", low: "最小的合理值", high: "最大的合理值", nolow: "沒有下限", nohigh: "沒有上限", storable: "（系統存得下就可以）", varies: "可以變動的是這一項",
+    matters: "下面的資料，如果只有這一項不一樣，結果會不同嗎？", mattersnote: "「結果」包含成功或失敗，也包含處理之後變成什麼樣子。只是照原樣記下來或帶過去，不算不同。",
+    effects: { result: "結果可能不同", valid: "有些值不能用，除此之外沒差", nothing: "沒差" },
     reach: "這一項有可能出現哪些值？", possible: "會出現", never: "不會出現", back: "上一題", next: "下一題", overview: "全部題目", note: "想補充的話（可以不填）",
     finish: "檢查並匯出", left: n => `還有 ${n} 題沒有回答。`, all: "全部回答完了。匯出之後，把檔案交給請你審計的人。", export: "匯出答案", sign: "用我的金鑰簽名後匯出", make: "幫我建立一把金鑰",
     signing: "簽名可以證明這些答案真的是你給的，而且事後沒有人改過。", keynote: "已下載你的私鑰。請自己收好，不要交給任何人。請把下面這串公鑰交給專案負責人：", nokey: "這個瀏覽器不支援這種簽名。請先匯出，再請人用 zeta review sign 簽名。", badkey: "這個檔案不是可以使用的金鑰。",
@@ -26,6 +28,8 @@ const T = {
     after: "Afterwards", result: "Result", before: "before", same: "unchanged", allsame: "Nothing changed here", other: "Another value", any: "This does not matter, any value is fine", vague: "I only know that it is acceptable, not exactly what comes out", need: "not filled in",
     choice: "Is each of these results right or wrong? More than one can be right.", right: "Right", wrong: "Wrong", option: "Outcome",
     limit: "Everything else stays the same. What is the smallest and the largest valid value of this one?", limit_yes: "There is a valid range", limit_no: "No value is valid", low: "Smallest valid value", high: "Largest valid value", nolow: "No lower limit", nohigh: "No upper limit", storable: " (as far as the system can store it)", varies: "this is the one that varies",
+    matters: "If only this one item were different, could something else come out?", mattersnote: "What comes out includes success or failure, and how things are afterwards. Being stored or passed along unchanged does not count.",
+    effects: { result: "The result can differ", valid: "Some values are invalid, otherwise no difference", nothing: "No difference" },
     reach: "Which values can occur here at all?", possible: "Can occur", never: "Never", back: "Back", next: "Next", overview: "All questions", note: "Anything to add? (optional)",
     finish: "Check and export", left: n => `${n} question(s) are still open.`, all: "All questions are answered. Export the file and give it to the person who asked you.", export: "Export answers", sign: "Sign with my key and export", make: "Create a key for me",
     signing: "A signature proves that these answers are yours and that nobody changed them afterwards.", keynote: "Your private key was downloaded. Keep it to yourself. Give this public key to the project owner:", nokey: "This browser cannot make such signatures. Export the file and have it signed with zeta review sign.", badkey: "This file is not a usable key.",
@@ -151,6 +155,7 @@ function complete(i) {
   if (!a) return false;
   if (a.unsure) return true;
   if (q.kind === "reach") return q.values.every(v => a.codes && typeof a.codes[v] === "boolean");
+  if (q.kind === "matters") return q.paths.every(p => a.matters && t("effects")[a.matters[p.join(".")]]);
   if (a.allowed === false) return true;
   if (a.allowed !== true) return false;
   if (q.kind === "case" && a.vague) return true;
@@ -158,10 +163,10 @@ function complete(i) {
   if (q.kind === "choice") return q.options.every((_, k) => a.right && typeof a.right[k] === "boolean");
   return parts(q).every(p => { const s = (a.parts || {})[p.path.join(".")]; return s && (s.open || !problem(s.value, p.type)); });
 }
-function limitWords(q) {
-  let type = Object.fromEntries(D.functions[q.function].params)[q.path[0]], w = words(words(D.words.functions, q.function).inputs, q.path[0]);
-  const names = [label(w, q.path[0])];
-  for (const n of q.path.slice(1)) { w = words(words(D.words.structs, type.name).fields, n); names.push(label(w, n)); type = Object.fromEntries(type.fields)[n]; }
+function limitWords(q, path = q.path) {
+  let type = Object.fromEntries(D.functions[q.function].params)[path[0]], w = words(words(D.words.functions, q.function).inputs, path[0]);
+  const names = [label(w, path[0])];
+  for (const n of path.slice(1)) { w = words(words(D.words.structs, type.name).fields, n); names.push(label(w, n)); type = Object.fromEntries(type.fields)[n]; }
   return [w, names.join(t("of")), type];
 }
 function limitProblem(q, a) {
@@ -199,6 +204,15 @@ function body(q, a, redraw) {
     return [h("h3", {}, `${name}: ${t("reach")}`), h("div", { class: "codes" }, q.values.map(v => h("div", { class: "code" }, show(v, { t: "int" }, w), h("div", { class: "row" },
       choose(t("possible"), !a.unsure && a.codes[v] === true, () => { a.unsure = false; a.codes[v] = true; redraw(); }), choose(t("never"), !a.unsure && a.codes[v] === false, () => { a.unsure = false; a.codes[v] = false; redraw(); }))))),
       h("p", {}, choose(t("unsure"), !!a.unsure, () => { a.unsure = !a.unsure; redraw(); }))];
+  }
+  if (q.kind === "matters") {
+    a.matters = a.matters || {};
+    const pick = (id, v) => () => { a.unsure = false; a.matters[id] = v; redraw(); };
+    return [h("h3", {}, t("matters")), h("p", { class: "soft" }, t("mattersnote")), h("div", { class: "codes" }, q.paths.map(p => {
+      const [w, name] = limitWords(q, p), id = p.join(".");
+      return h("div", { class: "code" }, h("span", {}, name, w.text ? h("div", { class: "hint" }, w.text) : null), h("div", { class: "row" },
+        Object.entries(t("effects")).map(([k, text]) => choose(text, !a.unsure && a.matters[id] === k, pick(id, k)))));
+    })), h("p", {}, choose(t("unsure"), !!a.unsure, () => { a.unsure = !a.unsure; redraw(); }))];
   }
   if (q.kind === "limit") {
     const [w, name, type] = limitWords(q), vast = end => end && (BigInt(end) > 10n ** 15n || BigInt(end) < -(10n ** 15n)) ? t("storable") : "", end = (key, none, title, noneText) => h("div", { class: "leaf" }, h("span", { class: "name" }, title),
@@ -270,6 +284,10 @@ function filler(type) { return type.t === "bool" ? false : type.t === "int" ? "0
 function answerText(q, a) {
   if (a.unsure) return '{"unsure":true}';
   if (q.kind === "reach") return `{"values":[${q.values.filter(v => a.codes[v]).join(",")}]}`;
+  if (q.kind === "matters") {
+    const [matters, limited] = ["result", "valid"].map(k => JSON.stringify(q.paths.filter(p => a.matters[p.join(".")] === k)));
+    return `{"matters":${matters},"limited":${limited}}`;
+  }
   if (!a.allowed) return '{"allowed":false}';
   if (q.kind === "limit") return `{"allowed":true,"low":${a.nolow ? "null" : BigInt(a.low)},"high":${a.nohigh ? "null" : BigInt(a.high)}}`;
   if (q.kind === "choice") return `{"allowed":true,"right":[${q.options.map((_, k) => k).filter(k => a.right[k]).join(",")}]}`;

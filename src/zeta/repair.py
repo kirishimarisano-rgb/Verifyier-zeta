@@ -49,6 +49,7 @@ from zeta.typecheck import typecheck_program
 
 MAX_CHANGES = 3
 _BEAM = 6
+_GENERAL = ("reach", "matters")  # facts about all situations at once: the quick search leaves them to Z3
 _COMPARISONS = ("<", "<=", "==", "!=", ">=", ">")
 
 
@@ -185,7 +186,7 @@ def _promises(items: list[Item]) -> Iterator[Mutant]:
 def _candidates(items: list[Item], wrong: list[Fact]) -> Iterator[Mutant]:
     said = set()
     for f in wrong:
-        near = numbers({"o": f.outcome or {}, **({} if f.path else f.inputs)}) if f.kind != "reach" else set()
+        near = numbers({"o": f.outcome or {}, **({} if f.path else f.inputs)}) if f.kind not in _GENERAL else set()
         ends = {v for v in (f.says or []) if v is not None} if f.kind in ("limit", "reach") else set()
         example = {get(f.inputs, f.path)} if f.kind == "limit" else set()
         said |= near | {v + d for v in ends for d in (-1, 0, 1)} | example
@@ -240,7 +241,7 @@ def propose(program: Program, record: Record, *, limit_s: float = 120.0, most: i
                 facts.append(new)
 
     def failing(contract: Contract, changes: tuple[Mutant, ...] = ()) -> set[int]:
-        return {i for i, f in enumerate(facts) if f.kind != "reach" and not depends(f, changes) and contract.agrees(f) is False}
+        return {i for i, f in enumerate(facts) if f.kind not in _GENERAL and not depends(f, changes) and contract.agrees(f) is False}
 
     learn(explorer, wrong)
     codes = [f for f in facts if f.kind == "reach" and explorer.agrees(f) is False]
@@ -252,7 +253,7 @@ def propose(program: Program, record: Record, *, limit_s: float = 120.0, most: i
         touched = {id(f) for f in affected(mutant, facts)}
         for i in [*sorted(before), *(i for i in range(len(facts)) if i not in before)]:
             f = facts[i]
-            if f.kind == "reach" or depends(f, changes):
+            if f.kind in _GENERAL or depends(f, changes):
                 bad = False  # a statement about all inputs, for confirmed()
             else:  # what a change cannot influence still agrees
                 bad = (i in before or id(f) in touched) and contract.agrees(f) is False

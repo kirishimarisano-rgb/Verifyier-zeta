@@ -1,0 +1,269 @@
+"""Which inputs can make a difference at all?
+
+Near misses are made from what a contract says, so they are weakest where it says nothing. If nobody thought of the rule
+"no sales to people under 18", then no clause mentions `age`, every question shows some harmless age, and the page looks
+fine. The question that helps does not need a lucky number: "Can the age make a difference?" The person says yes, and it is
+certain that this contract never looks at the age. For each input there are three answers:
+
+  RESULT  if only this input were different, something else could come out,
+  VALID   some values are not acceptable, but that is all,
+  NOTHING it makes no difference.
+
+RESULT and VALID are kept apart because a contract can check that an action is one of the known ones and then ignore it.
+An input that only keeps its own value afterwards (`a.age == old(a.age)`), or is overwritten whatever it was, makes no
+difference. Where people cannot be expected to see it the way the contract does, more than one answer is right:
+  - the input is only copied somewhere else (`result.id == id`): RESULT is as good as the others,
+  - a clause looks at it, but whenever it is different some other input has to be different as well: RESULT is right,
+    since the clause says so, and the others are not wrong. An order that is not paid can have no captured amount,
+  - all other inputs together leave one acceptable value, so that nothing can be compared: RESULT is as good as VALID,
+  - it only has to be valid: NOTHING is as good as VALID. Which values are valid is what other questions ask.
+
+Whatever the solver cannot settle is reported as undecided, never as agreement.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Iterable, Optional
+
+import z3
+
+from zeta.ast_nodes import BinOp, CallExpr, Expr, FieldExpr, FnDecl, IndexExpr, OldExpr, QuantifierExpr, SpecFnDecl, VarExpr
+from zeta.contract_checks import ContractModel, Leaf, Outcome, Typed, differ
+from zeta.mutate import children
+
+if TYPE_CHECKING:
+    from zeta.scenes import Explorer
+
+RESULT, VALID, NOTHING = "result", "valid", "nothing"
+Path = tuple[str, ...]
+Place = tuple[str, Path]  # ("in" or "out", path): the value before the call, or after it
+_LENGTH, _ELEMENT = "#", "[]"  # further steps of a path into an array: its length says nothing about its elements
+
+
+# ---------------------------------------------------------------------------
+# What the clauses look at
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class Mentions:
+    """Inputs by how the clauses use them. What is in none of these sets has no influence, whatever the solver thinks."""
+
+    requires: set[Path] = field(default_factory=set)
+    ensures: set[Path] = field(default_factory=set)
+    copied: set[Path] = field(default_factory=set)  # stands on one side of `==`, with a part of the outcome on the other
+
+
+class _Reader:
+    def __init__(self, fn: FnDecl, spec_fns: dict[str, SpecFnDecl], leaves: list[Path]) -> None:
+        self.spec_fns, self.leaves, self.found = spec_fns, leaves, Mentions()
+        self.afterwards: set[Path] = set()  # parts of the outcome that a clause looks at
+        self.copies: list[tuple[Path, Path]] = []  # (input, part of the outcome that is equal to it)
+        before: dict[str, Optional[Place]] = {p.name: ("in", (p.name,)) for p in fn.params}
+        after: dict[str, Optional[Place]] = {**before, **{p.name: ("out", (p.name,)) for p in fn.params if p.mutable}, "result": ("out", ("result",))}
+        self.into, self.before = self.found.requires, before
+        for clause in fn.requires:
+            self.visit(clause, before)
+        self.into = self.found.ensures
+        for clause in fn.ensures:
+            self.visit(clause, after)
+        # `a.limit == old(a.limit); result == (x <= a.limit)` looks at the limit after the call, and so at the one before.
+        # `a.role == old(a.role); a.role == b.role` says something about the input, although each half only passes a value along.
+        for source, target in self.copies:
+            if self._overlaps(target, self.afterwards) or source == target and any(self._conflict((source, target), c) for c in self.copies):
+                self.found.ensures |= self._under(source)
+
+    @staticmethod
+    def _conflict(one: tuple[Path, Path], two: tuple[Path, Path]) -> bool:
+        """Do two copies give different sources for the same part of the outcome?"""
+        (_, short), (_, long) = one, two = sorted((one, two), key=lambda c: len(c[1]))
+        return long[:len(short)] == short and (*one[0], *long[len(short):]) != two[0]
+
+    @staticmethod
+    def _overlaps(path: Path, others: Iterable[Path]) -> bool:
+        return any(path[:len(other)] == other or other[:len(path)] == path for other in others)
+
+    def _under(self, path: Path) -> set[Path]:
+        """All inputs that are part of `path`, or the one that `path` is a part of."""
+        return {leaf for leaf in self.leaves if leaf[:len(path)] == path or path[:len(leaf)] == leaf}
+
+    def place(self, e: Expr, env: dict[str, Optional[Place]]) -> Optional[Place]:
+        """The value that `e` names, if it is nothing but the name of a value."""
+        if isinstance(e, OldExpr):
+            return self.place(e.expr, {**env, **self.before})
+        if isinstance(e, VarExpr):
+            return env.get(e.name)
+        if isinstance(e, FieldExpr) and (base := self.place(e.target, env)) is not None:
+            return base[0], (*base[1], e.field)
+        return None
+
+    def part(self, e: Expr, env: dict[str, Optional[Place]]) -> Optional[tuple[Place, list[tuple[Expr, dict[str, Optional[Place]]]]]]:
+        """Like place(), but also for elements and lengths of arrays, together with the index expressions on the way."""
+        if isinstance(e, OldExpr):
+            return self.part(e.expr, {**env, **self.before})
+        if isinstance(e, CallExpr) and e.callee == "len":
+            base, step, index = e.args[0], _LENGTH, []
+        elif isinstance(e, IndexExpr):
+            base, step, index = e.target, _ELEMENT, [(e.index, env)]
+        elif isinstance(e, FieldExpr):
+            base, step, index = e.target, e.field, []
+        else:
+            place = self.place(e, env)
+            return None if place is None else (place, [])
+        inner = self.part(base, env)
+        return None if inner is None else ((inner[0][0], (*inner[0][1], step)), [*inner[1], *index])
+
+    def visit(self, e: Expr, env: dict[str, Optional[Place]], inside: frozenset[str] = frozenset()) -> None:
+        found = self.part(e, env)
+        if found is not None:
+            (when, path), indexes = found
+            if when == "in":
+                self.into |= self._under(path)
+            else:
+                self.afterwards.add(path)
+            for index, scope in indexes:
+                self.visit(index, scope, inside)
+            return
+        if isinstance(e, OldExpr):
+            return self.visit(e.expr, {**env, **self.before}, inside)
+        if isinstance(e, BinOp) and e.op == "==":
+            left, right = self.part(e.left, env), self.part(e.right, env)
+            if left is not None and right is not None and {left[0][0], right[0][0]} == {"in", "out"}:
+                (_, source), (_, target) = (left[0], right[0]) if left[0][0] == "in" else (right[0], left[0])
+                self.copies.append((source, target))
+                if source != target or left[1] or right[1]:
+                    self.found.copied |= self._under(source)
+                for index, scope in (*left[1], *right[1]):
+                    self.visit(index, scope, inside)
+                return
+        if isinstance(e, CallExpr) and e.callee in self.spec_fns:
+            callee = self.spec_fns[e.callee]
+            if e.callee not in inside:
+                scope = {p.name: self.place(arg, env) for p, arg in zip(callee.params, e.args)}
+                for arg, p in zip(e.args, callee.params):
+                    if scope[p.name] is None:
+                        self.visit(arg, env, inside)
+                for clause in (callee.body, *callee.requires, *callee.ensures):
+                    self.visit(clause, scope, inside | {e.callee})
+                return
+            # a call of itself: whatever it is given may matter
+        scope = {**env, **{name: None for name, _ in e.binders}} if isinstance(e, QuantifierExpr) else env
+        for _, child in children(e):
+            self.visit(child, scope, inside)
+
+
+# ---------------------------------------------------------------------------
+# What makes a difference
+# ---------------------------------------------------------------------------
+
+
+def _not(answer: Optional[bool]) -> Optional[bool]:
+    return None if answer is None else not answer
+
+
+def _any(answers: Iterable[Optional[bool]]) -> Optional[bool]:
+    """True as soon as one is. None if none is, but one is unknown."""
+    result: Optional[bool] = False
+    for answer in answers:
+        if answer:
+            return True
+        result = None if answer is None else result
+    return result
+
+
+class Influence:
+    """Answers for one contract, remembered per input."""
+
+    def __init__(self, explorer: Explorer) -> None:
+        self.explorer = explorer
+        self._mentions: dict[str, Mentions] = {}
+        self._known: dict[tuple[str, Path, str | int], Optional[bool]] = {}
+
+    def mentions(self, function: str) -> Mentions:
+        if function not in self._mentions:
+            model = self.explorer.models[function]
+            self._mentions[function] = _Reader(model.fn, model.spec_fns, [path for path, _ in self.explorer._leaves(model)]).found
+        return self._mentions[function]
+
+    def agrees(self, function: str, path: Path, says: str) -> Optional[bool]:
+        """Is this answer true of the contract? None if that could not be determined."""
+        seen = self.mentions(function)
+        if says == RESULT:
+            ways = [lambda: self.changes(function, path)]
+            if path in seen.requires:  # a value that cannot vary alone
+                ways.append(lambda: _not(self.exists("both", function, path)))
+            return _any(way() for way in ways)
+        changes = self.exists("outcome", function, path) if path in seen.ensures else False
+        if changes is not False:
+            return None if changes is None else False
+        return True if says == NOTHING else path in seen.requires and self.exists("valid", function, path)
+
+    def changes(self, function: str, path: Path) -> Optional[bool]:
+        """Can something else come out, or does at least one clause say so when it is read alone?"""
+        seen = self.mentions(function)
+        if path not in seen.ensures | seen.copied:
+            return False
+        return _any(self.exists(what, function, path) for what in (*range(len(self.explorer.models[function].fn.ensures)), "outcome"))
+
+    def expected(self, function: str, path: Path) -> str:
+        """What somebody would say who wants exactly this contract."""
+        seen = self.mentions(function)
+        if path in seen.ensures and self.changes(function, path) is not False:
+            return RESULT
+        return VALID if path in seen.requires and self.exists("valid", function, path) is not False else NOTHING
+
+    def exists(self, what: str | int, function: str, path: Path) -> Optional[bool]:
+        """Are there two such situations that differ only at `path`? See pairs()."""
+        key = (function, path, what)
+        if key not in self._known:
+            model = self.explorer.models[function]
+            self._known[key] = self._exists(model, *self.pairs(model, path, what))
+        return self._known[key]
+
+    def pairs(self, model: ContractModel, path: Path, what: str | int) -> tuple[Typed, list[z3.BoolRef]]:
+        """Pairs of situations that differ only at `path`, as variables and claims.
+
+        "both": both are acceptable. "valid": only one is. "outcome": both are, but something may come out in the first
+        one that may not in the second, and this is still so if the two values are exchanged in what comes out.
+        Otherwise the input only keeps its value. A number: the same for this ensures clause alone, in any situations.
+        """
+        reg, t = self.explorer.reg, dict(self.explorer._leaves(model))[path]
+        leaf = Leaf(path[0], path[1:], t)
+        one, two = model.get(model.inputs, leaf), reg.fresh_const(reg.fresh_name("else"), t)
+        changed = model.replace(model.inputs, leaf, two)
+        accepted = z3.And(*[model.clause(r, changed, changed) for r in model.fn.requires])
+        apart, both = differ(reg, one, two, t), [*model.typed(model.inputs), (two, t)]
+        if what == "both":
+            return both, [apart, model.requires, accepted]
+        if what == "valid":
+            return both, [apart, z3.Xor(model.requires, accepted)]
+        clauses = model.fn.ensures if what == "outcome" else [model.fn.ensures[int(what)]]
+
+        def permits(outcome: Outcome, inputs: Outcome) -> z3.BoolRef:
+            return z3.And(*[model.clause(e, {**inputs, **outcome}, inputs) for e in clauses])
+
+        post = model.outcome("y")
+        variables, claims = [*both, *model.typed(post)], [apart, permits(post, model.inputs), z3.Not(permits(post, changed))]
+        if what == "outcome":
+            claims += [model.requires, accepted]
+        if path[0] in post:
+            other = model.outcome("z")
+            own = model.get(other, leaf)
+            moved = model.replace(other, leaf, z3.If(own == one, two, z3.If(own == two, one, own)))
+            variables += model.typed(other)
+            claims += [z3.Or(own == one, own == two, z3.And(differ(reg, own, one, t), differ(reg, own, two, t))),
+                       z3.Xor(permits(other, model.inputs), permits(moved, changed))]
+        return variables, claims
+
+    def _exists(self, model: ContractModel, variables: Typed, claims: list[z3.BoolRef]) -> Optional[bool]:
+        # Around a concrete situation the question is much easier. A difference found there is as good as any.
+        for inputs in self._situations(model):
+            here = [(model.inputs[name], term) for name, term in self.explorer.constants(model, inputs).items()]
+            if self.explorer._attempts(variables[len(here):], [z3.simplify(z3.substitute(c, *here)) for c in claims], [(0, 200)]) == z3.sat:
+                return True
+        return _not(self.explorer._never(variables, *claims))
+
+    def _situations(self, model: ContractModel) -> Iterable[dict]:
+        example = self.explorer.examples[model.fn.name]
+        return [*([example] if example is not None else []), *self.explorer._corners(model)]

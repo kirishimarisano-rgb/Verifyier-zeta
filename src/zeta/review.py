@@ -25,13 +25,14 @@ from typing import Any, Iterable, Optional
 from zeta.anticheat import extract_contract_surface, sha256_canonical
 from zeta.ast_nodes import ArrayType, Program, is_bool_type
 from zeta.cases import strict_json
+from zeta.influence import NOTHING, RESULT, VALID
 from zeta.interp import Env, Undecided, conforms
 from zeta.keys import REVIEW_DOMAIN, Signer, Signers, load_signers, person, valid
 from zeta.mutate import Mutant, contract_items
 from zeta.plugins import Budget, Finding, PluginContext, PluginOutput
 from zeta.registry import ReviewError
 from zeta.scenes import (
-    Answer, Case, Choice, Coverage, Explorer, Fact, Limit, Path, Question, Reach, facts_of, flat, near_misses, scalar_paths,
+    Answer, Case, Choice, Coverage, Explorer, Fact, Limit, Matters, Path, Question, Reach, facts_of, flat, near_misses, scalar_paths,
 )
 
 RECORD_VERSION = "zeta-review-v0.3"
@@ -120,7 +121,7 @@ def _outcome(raw: Any, where: str) -> Env:
 def read_question(raw: Any, where: str = "question") -> Question:
     _expect(isinstance(raw, dict) and isinstance(raw.get("function"), str), f"{where} must be an object with a function name")
     kind, function = raw.get("kind"), raw["function"]
-    keys = {"case": {"inputs"}, "choice": {"inputs", "options"}, "limit": {"inputs", "path"}, "reach": {"path", "values"}}
+    keys = {"case": {"inputs"}, "choice": {"inputs", "options"}, "limit": {"inputs", "path"}, "reach": {"path", "values"}, "matters": {"paths"}}
     _expect(isinstance(kind, str) and kind in keys, f"{where} has an unknown kind")
     _keys(raw, {"kind", "function"} | keys[kind], set(), where)
     _expect(isinstance(raw.get("inputs", {}), dict), f"{where}: inputs must be an object")
@@ -131,6 +132,11 @@ def read_question(raw: Any, where: str = "question") -> Question:
         return Choice(function, raw["inputs"], [_outcome(o, f"{where}: option") for o in raw["options"]])
     if kind == "limit":
         return Limit(function, raw["inputs"], _path(raw["path"], f"{where}: path"))
+    if kind == "matters":
+        _expect(isinstance(raw["paths"], list) and bool(raw["paths"]), f"{where}: paths must be a non-empty list")
+        paths = [_path(p, f"{where}: path") for p in raw["paths"]]
+        _expect(len(set(paths)) == len(paths), f"{where}: a path appears twice")
+        return Matters(function, paths)
     values = raw["values"]
     _expect(isinstance(values, list) and bool(values) and all(map(_is_int, values)), f"{where}: values must be a list of integers")
     return Reach(function, _path(raw["path"], f"{where}: path"), values)
@@ -148,6 +154,13 @@ def read_answer(question: Question, raw: Any, where: str = "answer") -> Optional
         _expect(isinstance(values, list) and all(map(_is_int, values)) and set(values) <= set(question.values)
                 and len(set(values)) == len(values), f"{where}: values must be some of the values in the question")
         return Answer(True, values=frozenset(values))
+    if isinstance(question, Matters):
+        both = _keys(raw, {"matters", "limited"}, set(), where)
+        _expect(all(isinstance(v, list) for v in both.values()), f"{where}: matters and limited must be lists of paths")
+        matters, limited = ([_path(p, f"{where}: {k}") for p in both[k]] for k in ("matters", "limited"))
+        listed = [*matters, *limited]
+        _expect(set(listed) <= set(question.paths) and len(set(listed)) == len(listed), f"{where}: matters and limited must list some of the paths in the question, each one once")
+        return Answer(True, matters=frozenset(matters), limited=frozenset(limited))
     _expect(isinstance(raw.get("allowed"), bool), f"{where} must say whether the call is allowed")
     if not raw["allowed"]:
         _keys(raw, {"allowed"}, set(), where)
@@ -177,6 +190,8 @@ def answer_to_dict(question: Question, answer: Optional[Answer]) -> dict[str, An
         return {"unsure": True}
     if isinstance(question, Reach):
         return {"values": sorted(answer.values)}
+    if isinstance(question, Matters):
+        return {"matters": sorted(map(list, answer.matters)), "limited": sorted(map(list, answer.limited))}
     if not answer.allowed:
         return {"allowed": False}
     if isinstance(question, Limit):
@@ -347,7 +362,13 @@ def _short(value: Any) -> str:
     return text if len(text) <= 400 else text[:400] + "..."
 
 
+def _names(paths: Iterable[Path]) -> str:
+    return ", ".join(sorted(".".join(p) for p in paths)) or "nothing"
+
+
 def describe(question: Question) -> str:
+    if isinstance(question, Matters):
+        return f"what makes a difference in {question.function}"
     call = f"{question.function}({', '.join(f'{n}={_short(v)}' for n, v in question.inputs.items())})"
     if isinstance(question, Limit):
         return f"limits of {'.'.join(question.path)} in {call}"
@@ -361,6 +382,9 @@ def says(question: Question, answer: Optional[Answer]) -> str:
         return "does not know"
     if isinstance(question, Reach):
         return f"only {_short(sorted(answer.values))} can occur"
+    if isinstance(question, Matters):
+        return (f"{_names(answer.matters)} can change what comes out, {_names(answer.limited)} only has to be valid, "
+                f"{_names(set(question.paths) - answer.matters - answer.limited)} makes no difference")
     if not answer.allowed:
         return "must be refused"
     if isinstance(question, Limit):
@@ -386,6 +410,8 @@ def fits(explorer: Explorer, question: Question, answer: Optional[Answer]) -> bo
             return False
     if isinstance(question, Reach):
         return True
+    if isinstance(question, Matters):
+        return set(question.paths) <= leaves.keys()
     if question.inputs.keys() != model.param_types.keys() or not all(
             conforms(question.inputs[n], t, explorer.structs) for n, t in model.param_types.items()):
         return False
@@ -443,6 +469,8 @@ def open_ends(explorer: Explorer, usable: list[Given]) -> list[str]:
         if not any(isinstance(g.question, (Case, Choice)) and g.answer is not None and g.answer.allowed for g in about):
             missing.append(f"{name}: no call that should be accepted")
         answered = {g.question.path for g in about if isinstance(g.question, Reach)}
+        if left := explorer.unasked(name, [g.question for g in about]):
+            missing.append(f"{name}: whether these make a difference: {_names(left)}")
         missing += [f"{name}: which values of {'.'.join(path)} are possible" for path in explorer.codes(name) if path not in answered]
     return missing
 
@@ -555,10 +583,19 @@ def _judge(explorer: Explorer, mutants: list[Mutant], opinion: Opinion, harmless
         note = f" (note: {given.note[:200]})" if given.note else ""
         return Finding("ERROR", rule, f"{name}: {describe(given.question)}: {text}{note}", function=given.question.function)
 
+    def against(given: Given) -> str:
+        if isinstance(given.question, Matters) and given.answer is not None:
+            wrong = [f for f in facts_of(given.question, given.answer) if explorer.agrees(f) is False]
+            used = [f for f in wrong if explorer.influence.agrees(f.function, f.path, NOTHING) is False]
+            texts = [("the reviewer says that {} can change what comes out, but in this contract it never does", [f for f in wrong if f.says == RESULT]),
+                     ("the reviewer says that some values of {} are not valid, but this contract accepts all of them", [f for f in wrong if f.says == VALID and f not in used]),
+                     ("the reviewer says that {} cannot change what comes out, but in this contract it does", used)]
+            return "; ".join(text.format(_names(f.path for f in facts)) for text, facts in texts if facts)
+        it = "" if isinstance(given.question, (Limit, Reach)) else "it "
+        return f"the reviewer says {it}{says(given.question, given.answer)}; the contract does not agree"
+
     findings = list(now.problems)
-    findings += _limited([about("REVIEW_DISAGREES", g, f"the reviewer says it {says(g.question, g.answer)}; the contract does not agree"
-                                if not isinstance(g.question, (Limit, Reach)) else f"the reviewer says {says(g.question, g.answer)}; the contract does not agree")
-                          for g in opinion.against], "answers do not agree with the contract")
+    findings += _limited([about("REVIEW_DISAGREES", g, against(g)) for g in opinion.against], "answers do not agree with the contract")
     findings += _limited([about("REVIEW_UNSURE", g, "the reviewer does not know, so the requirement is not settled") for g in opinion.unsure],
                          "questions were left open")
     findings += _limited([about("REVIEW_UNDECIDED", g, "it could not be determined whether the contract agrees") for g in opinion.unclear],
@@ -610,6 +647,8 @@ def _disagreements(explorer: Explorer, opinions: list[Opinion]) -> list[Finding]
     said: dict[str, list[tuple[str, Given]]] = {}
     for opinion in opinions:
         for given in opinion.standing.given:
+            if isinstance(given.question, Matters):
+                continue  # for inputs that are only copied both answers are right, and any other difference contradicts the contract
             said.setdefault(given.id, []).append((opinion.standing.name, given))
     findings = []
     for entries in said.values():
@@ -682,9 +721,9 @@ def deck(program: Program, record: Optional[Record] = None, reviewer: str = "", 
 
     decoys = {}
     if asked:
-        old = sorted((g for g in kept if not isinstance(g.question, Reach)), key=lambda g: mixed(g.question))
+        old = sorted((g for g in kept if not isinstance(g.question, (Reach, Matters))), key=lambda g: mixed(g.question))
         decoys = {g.id: g.question for g in old[:max(2, len(asked))]}
-    kinds = {Case: 0, Choice: 0, Limit: 1, Reach: 2}
+    kinds = {Matters: 0, Case: 1, Choice: 1, Limit: 2, Reach: 3}
     questions = sorted({**decoys, **asked, **fresh}.values(), key=lambda q: (names[q.function], kinds[type(q)], mixed(q)))
     by_id = {m.id: m for m in mutants}
     return Deck(questions, digest, standing(sessions).latest if sessions else [], len(fresh.keys() - asked.keys()), len(asked), len(decoys),

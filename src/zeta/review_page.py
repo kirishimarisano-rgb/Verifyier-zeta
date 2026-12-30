@@ -124,7 +124,7 @@ def render(program: Program, deck: Deck, *, title: str, reviewer: str = "", word
         "functions": {it.name: {
             "params": [[p.name, _type(p.type_ann, structs)] for p in it.params], "mutable": [p.name for p in it.params if p.mutable],
             "result": None if _void(it.return_type) else _type(it.return_type, structs)} for it in program.items if isinstance(it, FnDecl)},
-        "questions": [{**{k: v if k in ("kind", "function", "path") else _exact(v) for k, v in q.to_dict().items()},
+        "questions": [{**{k: v if k in ("kind", "function", "path", "paths") else _exact(v) for k, v in q.to_dict().items()},
                        "id": question_id(q), "raw": json.dumps(q.to_dict(), ensure_ascii=False)} for q in deck.questions],
     }
     here = Path(__file__).parent

@@ -165,3 +165,14 @@ def test_the_proposal_passes_the_complete_review():
     left = deck(better, record, "Ming").questions
     record = Record((*record.sessions, *([ideal(SPEC, left, follows=[record.sessions[-1].digest])] if left else [])))
     assert check(better, Record(tuple(read_record(record_text(record.sessions).encode(), "test")))).findings == []
+
+
+def test_a_rule_that_only_a_person_knows_is_not_made_up(tmp_path, capsys):
+    """The contract never looks at the age. No small change of what it says can be the missing rule, so say what is missing."""
+    source = """fn sell(age: u32, country: u32, amount: i64) -> bool requires { amount >= 0; } ensures { result == (amount <= 500RULE); };"""
+    wrong, right = load(source.replace("RULE", "")), load(source.replace("RULE", " && (country != 7 || age >= 21)"))
+    spec, answers = tmp_path / "sell.zeta.spec", tmp_path / "answers.json"
+    spec.write_text(source.replace("RULE", ""), encoding="utf-8")
+    answers.write_text(record_text(answered(wrong, right).sessions), encoding="utf-8")
+    code, document = run(capsys, "review", "repair", spec, "--review", answers)
+    assert code == 1 and not document["proposals"] and document["unused"] == ["sell: age", "sell: country"]
