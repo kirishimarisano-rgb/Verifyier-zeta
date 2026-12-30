@@ -1,0 +1,175 @@
+"""Does the test suite notice when a defence is taken away?
+
+Every entry removes one check of v0.3 from a copy of the source and runs the tests that are meant to protect it. All of
+them have to fail. An entry that survives is a defence that nobody would miss, so either the test or the check is wrong.
+Before that, the tests run with nothing taken away. They have to pass, or a failure would mean nothing.
+
+    python benchmarks/defences.py [--jobs 4] [--only TEXT]
+"""
+
+from __future__ import annotations
+
+import argparse
+import shutil
+import subprocess
+import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from queue import Queue
+
+ROOT = Path(__file__).resolve().parent.parent
+
+# test file: [(what is removed, source file, before, after)]
+DEFENCES: dict[str, list[tuple[str, str, str, str]]] = {
+    "review": [
+        ("a contradicting answer blocks", "review.py", "False: result.against, None: result.unclear}", "False: result.usable, None: result.unclear}"),
+        ("an answer that cannot be compared blocks", "review.py", "None: result.unclear}", "None: result.usable}"),
+        ("an open answer blocks", "review.py", "            result.unsure.append(given)", "            pass"),
+        ("near misses nobody ruled out block", "review.py", "    if coverage.undecided:\n        by_id", "    if False:\n        by_id"),
+        ("no time left is not a proof", "review.py", 'late, verdict = True, "undecided"', 'late, verdict = True, "equivalent"'),
+        ("basic points have to be answered", "review.py", "        if missing:\n            findings.append(Finding(\"ERROR\", \"REVIEW_INCOMPLETE\"", "        if False:\n            findings.append(Finding(\"ERROR\", \"REVIEW_INCOMPLETE\""),
+        ("enough reviewers", "review.py", "    if complete < reviewers:", "    if False:"),
+        ("one spelling per person", "keys.py", 'return " ".join(unicodedata.normalize("NFKC", visible.casefold()).split())', "return name"),
+        ("two people, two answers", "review.py", "        if len(set(answers.values())) > 1:", "        if False:"),
+        ("one person, two answers", "review.py", "        if len(said) > 1:", "        if False:"),
+        ("a missing earlier session", "review.py", "    for digest in sorted(set().union(*before.values()) - by_digest.keys()):", "    for digest in ():"),
+        ("what was said about the input of an unusable answer", "review.py", "(result.against if disagrees else result.obsolete)", "result.obsolete"),
+        ("unsigned answers", "review.py", "            if signers is not None:\n                problem(\"REVIEW_UNSIGNED\"", "            if False:\n                problem(\"REVIEW_UNSIGNED\""),
+        ("wrong signatures", "review.py", "        if not good:", "        if False:"),
+        ("one key, two names", "review.py", "elif owners.setdefault(session.key, session.person) != session.person:", "elif False:"),
+        ("keys of strangers", "review.py", "elif signers is not None and session.key not in signers.auditors.get(session.person, ()):", "elif False:"),
+        ("no library, no signature", "review.py", '            problem("REVIEW_SIGNATURE_INVALID", session, str(exc))\n', ""),
+        ("a signature serves one purpose", "keys.py", 'RECEIPT_DOMAIN = b"zeta-receipt-v0.3\\n"', "RECEIPT_DOMAIN = REVIEW_DOMAIN"),
+        ("keys are not overwritten", "keys.py", 'open(path, "xb"', 'open(path, "wb"'),
+        ("nobody is auditor and builder", "keys.py", "and not seen & set(keys)", ""),
+        ("the fingerprint of the signers file", "keys.py", "expect(expected_sha256 is None or sha256 == expected_sha256.strip().lower()", "expect(True"),
+        ("the lockfile remembers the answers", "review.py", 'if any(mine[k] != entry[k] for k in ("sha256", "sessions", "reviewers")):', "if False:"),
+        ("the lockfile remembers the signers file", "review.py", '    if mine["signers_sha256"] != entry["signers_sha256"]:', "    if False:"),
+        ("the lockfile remembers how many reviewers", "review.py", '    if mine["required"] < entry["required"]:', "    if False:"),
+        ("a review that was never locked", "review.py", '        return [("REVIEW_NOT_LOCKED", "The lockfile records no review; run zeta lock --review first")]', "        return []"),
+        ("unknown keys in a session", "review.py", "    _expect(required <= raw.keys() <= required | optional,", "    _expect(True,"),
+        ("the order of the options", "review.py", "    options = sorted(question.options,", "    options = list(question.options) or sorted(question.options,"),
+    ],
+    "questions": [
+        ("a limit of the contract is not a matter of storage", "scenes.py", "possible(last + sign, roomy=True) != z3.sat or possible(end, roomy=True) != z3.sat:", "False:"),
+        ("people should know about limits within reach", "scenes.py", "        if abs(last) < _VAST or", "        if"),
+        ("nothing fits beyond the last value that fits", "scenes.py", "        return last if self._never([(x, t), *terms], beyond, model.ensures(post, env)) else None", "        return last"),
+        ("amounts below zero are not a matter of storage", "scenes.py", 'return [v >= 0] if t.name == "u64" else []', "return []"),
+    ],
+    "chain": [
+        ("a receipt signed by a stranger", "chain.py", "    if builder is None:\n        findings", "    if False:\n        findings"),
+        ("a changed receipt", "chain.py", "    if not isinstance(key, str) or not isinstance(value, str) or not valid(key, value, RECEIPT_DOMAIN, data):", "    if False:"),
+        ("a receipt that does not say VERIFIED", "chain.py", '    if receipt.get("status") != "VERIFIED":', "    if False:"),
+        ("files that are not the ones in the receipt", "chain.py", '        if actual != receipt.get(f"{label}_sha256"):', "        if False:"),
+        ("a build without a review", "chain.py", "    if not review:\n", "    if False:\n"),
+        ("a review checked with other signers", "chain.py", '    elif review.get("signers_sha256") != signers.sha256:', "    elif False:"),
+        ("a review of another contract", "chain.py", '    elif review.get("contract_sha256") != receipt.get("contract_sha256"):', "    elif False:"),
+        ("too few reviewers in the receipt", "chain.py", "    elif len(complete) < signers.min_reviewers:", "    elif False:"),
+        ("answers that are not the ones in the receipt", "chain.py", '        if record.sha256 != review.get("record_sha256"):', "        if False:"),
+        ("going back to an old contract", "chain.py", "        if missing := remembered.keys() - _answers_in(review).keys():", "        if missing := set():"),
+        ("an older receipt without a review", "chain.py", "        if not problems and not remembered:", "        if False:"),
+        ("an older receipt that is not genuine", "chain.py", "        findings += problems\n", ""),
+        ("the build refuses a key that is not a builder's", "chain.py", "    if signers is None or signers.builder_of(signer.public) is not None:", "    if True:"),
+    ],
+    "cross_check": [
+        ("a counterexample from cvc5", "cross_check.py", '    if reply["answer"] == "sat":\n        return Finding(', '    if reply["answer"] == "sat":\n        return None and Finding('),
+        ("no answer from cvc5", "cross_check.py", '    return Finding("ERROR", "CROSS_CHECK_UNDECIDED", f"cvc5 could not confirm', '    return None and Finding("ERROR", "CROSS_CHECK_UNDECIDED", f"cvc5 could not confirm'),
+        ("requires clauses that nothing satisfies", "cross_check.py", '        if reply["answer"] == "unsat":\n            return Finding(', '        if reply["answer"] == "unsat":\n            return None and Finding('),
+        ("answers to another question", "cross_check.py", '            if reply["query"] != i or reply["sha256"] !=', '            if False and reply["sha256"] !='),
+        ("missing answers", "cross_check.py", "        if code != 0 or len(replies) != len(found):", "        if False:"),
+        ("only unsat, sat and unknown are answers", "cross_check.py", '            if reply["answer"] not in ("unsat", "sat", "unknown"):', "            if False:"),
+        ("a missing solver", "cross_check.py", '        return PluginOutput([Finding("ERROR", "CROSS_CHECK_UNAVAILABLE", str(exc))], details)', "        return PluginOutput([], details)"),
+        ("only the complete question can be refuted", "smt_worker.py", '(answer == "sat" and i == last)', 'answer == "sat"'),
+        ("a program that never reached the proofs", "smt2.py", "    if not report.passed or not collector.queries:", "    if False:"),
+        ("operators outside the list", "smt2.py", '            raise NotPrintable(f"operator {e.decl().name()}")', '            name = "true"'),
+    ],
+    "translation": [
+        ("a different result", "translation_check.py", '    rule = "TRANSLATION_MISMATCH" if c.kind == "verified" else "GUARD_CHANGES_RESULT"\n', '    return None\n    rule = ""\n'),
+        ("a guard that lets something through", "translation_check.py", "        return None if refused else (", "        return None if True else ("),
+        ("a proof that does not hold in a run", "translation_check.py", "        for inputs, fault in found.faults[:1]:", "        for inputs, fault in ():"),
+        ("a function that never ran", "translation_check.py", "        if not accepted:\n            trial.findings.append(", "        if not accepted:\n            (lambda *_: None)("),
+        ("code that stops half-way", "translation_check.py", '    except CannotRun as exc:\n        return [Finding("ERROR", exc.rule, str(exc))]', "    except CannotRun as exc:\n        return []"),
+        ("runs without an answer", "translation_check.py", '    if len(replies) != trial.details["runs"]:', "    if False:"),
+        ("branches without a run are named", "translation_check.py", "        for line, col, way in missing:", "        for line, col, way in ():"),
+        ("a tuple is not a list", "generated_runner.py", "        if type(value) is not list:", "        if False:"),
+    ],
+    "proved_rust": [
+        ("every path has to fit", "proved_rust.py", "for node, answers in walk.asked.items() if None not in answers}", "for node, answers in walk.asked.items()}"),
+        ("both solvers have to say so", "proved_rust.py", '    lost = {node for (node, _), reply in zip(flat, replies) if reply["answer"] != "unsat"}', "    lost = set()"),
+        ("int is not wider than 64 bits", "proved_rust.py", '                if name != "int" or id(expr) in self.fits:', "                if True:"),
+        ("copies where the callee can write", "proved_rust.py", "elif isinstance(arg, (VarExpr, FieldExpr, IndexExpr)) and not writes:", "elif isinstance(arg, (VarExpr, FieldExpr, IndexExpr)):"),
+        ("it brings its company", "registry.py", 'COMPANIONS = {"proved-rust": ("cross-check", "boundary-guard", "translation-check")}', "COMPANIONS = {}"),
+        ("name collisions", "proved_rust.py", "    if findings:\n        return PluginOutput(findings)", "    if False:\n        return PluginOutput(findings)"),
+        ("unsafe is part of the name", "proved_rust.py", 'return f"pub unsafe fn {self.prefix}', 'return f"pub fn {self.prefix}'),
+    ],
+    "diff": [
+        ("not knowing is not agreement", "contract_diff.py", "return not self.situations and not self.interface and not self.undecided", "return not self.situations and not self.interface"),
+        ("another interface", "contract_diff.py", "return not self.situations and not self.interface and not self.undecided", "return not self.situations and not self.undecided"),
+        ("contracts without a meaning", "contract_diff.py", "        if explorer._undefined(explorer.models):", "        if False:"),
+    ],
+    "repair": [
+        ("the proposal is what was tested", "repair.py", "    if contract_sha256(program) != contract_sha256(Program(repair.items)):", "    if False:"),
+    ],
+    "suggest": [
+        ("the verifier has the last word", "suggest.py", "result.verified = report.passed", "result.verified = True"),
+        ("hints cannot change the contract", "suggest.py", "contract_sha256(program) != contract or ", ""),
+        ("the finished file is verified", "suggest.py", " or not verify_program(program).passed", ""),
+    ],
+}
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--jobs", type=int, default=4)
+    parser.add_argument("--only", default="", help="only entries whose text or test file contains this")
+    parser.add_argument("--folder", type=Path, default=None, help="work in this folder, for systems that do not start programs in the temporary one")
+    args = parser.parse_args()
+    work = [(test, *entry) for test, entries in DEFENCES.items() for entry in entries if args.only in f"{test} {entry[0]}"]
+    controls = [(test, "", "__init__.py", "", "") for test in dict.fromkeys(w[0] for w in work)]
+    for _, what, file, before, _ in work:
+        if (count := (ROOT / "src/zeta" / file).read_text(encoding="utf-8").count(before)) != 1:
+            sys.exit(f"'{what}': the text to remove occurs {count} times in {file}")
+    with tempfile.TemporaryDirectory(prefix="defences-", dir=args.folder, ignore_cleanup_errors=True) as td:
+        copies: Queue[Path] = Queue()
+        for i in range(args.jobs):
+            copy = Path(td).resolve() / str(i)
+            for name in ("src", "tests", "examples", "prompts", "docs", "benchmarks"):
+                shutil.copytree(ROOT / name, copy / name, ignore=shutil.ignore_patterns("__pycache__"))
+            for name in ("pyproject.toml", "README.md", "AGENTS.md", "HANDOFF.md"):
+                shutil.copy(ROOT / name, copy / name)
+            copies.put(copy)
+
+        def attempt(entry: tuple[str, str, str, str, str]) -> tuple[str, str, str]:
+            test, what, file, before, after = entry
+            copy = copies.get()
+            path = copy / "src/zeta" / file
+            original = path.read_bytes()
+            try:
+                path.write_text(original.decode("utf-8").replace("\r\n", "\n").replace(before, after), encoding="utf-8", newline="\n")
+                done = subprocess.run([sys.executable, "-m", "pytest", "-x", "-q", "-p", "no:cacheprovider", "--basetemp", str(copy / "temp"),
+                                       f"tests/test_v03_{test}.py"], cwd=copy, capture_output=True, encoding="utf-8", errors="replace")
+                failed = [line for line in done.stdout.splitlines() if line.startswith(("FAILED", "ERROR"))]
+                if done.returncode == 0:
+                    return "SURVIVED", what, ""
+                return ("noticed" if done.returncode == 1 and failed else "BROKEN"), what, failed[0].split("::")[-1].split(" - ")[0] if failed else done.stdout[-300:]
+            finally:
+                path.write_bytes(original)
+                copies.put(copy)
+
+        results = []
+        with ThreadPoolExecutor(args.jobs) as pool:
+            for (test, *_), (verdict, _, by) in zip(controls, pool.map(attempt, controls)):
+                if verdict != "SURVIVED":
+                    sys.exit(f"{test}: the tests fail although nothing was taken away: {by}")
+            print(f"{len(controls)} test files pass with nothing taken away", flush=True)
+            for (test, *_), (verdict, what, by) in zip(work, pool.map(attempt, work)):
+                results.append(verdict)
+                print(f"{verdict:8}  {test}: {what}  <- {by}", flush=True)
+    print(f"\n{results.count('noticed')} of {len(results)} noticed")
+    return 0 if set(results) <= {"noticed"} else 1
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.exit(main())

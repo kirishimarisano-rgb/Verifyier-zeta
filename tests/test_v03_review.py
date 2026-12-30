@@ -16,7 +16,7 @@ import pytest
 import z3
 
 from v03_shared import ACCOUNT, BODY, SPEC, all_rules, ideal, load, pems, project, questions, rules, run, session, write_signers  # noqa: F401
-from zeta import review, review_page
+from zeta import keys, review, review_page
 from zeta.ast_nodes import Program
 from zeta.keys import RECEIPT_DOMAIN, REVIEW_DOMAIN, load_signers, new_key, valid
 from zeta.mutate import contract_items, edit_mutants
@@ -113,6 +113,18 @@ def test_an_answer_without_an_outcome_is_not_ignored(session):
         assert rules(check(SPEC, Record((session, more)))) == rule
 
 
+def test_what_was_said_about_the_input_survives_another_result_type(session):
+    """The function now returns a number. "Yes" as an outcome says nothing about that, but 500 still has to be accepted."""
+    changed = ACCOUNT.replace("-> bool", "-> int").replace("result ==>", "result == 1 ==>").replace("!result == 1", "result != 1").replace(
+        "result == (old(a.open) && amount <= old(a.balance));", "result == 1 || result == 0; (result == 1) == (old(a.open) && amount <= old(a.balance));")
+    same, stricter = load(changed + ";"), load(changed.replace("amount <= 500", "amount <= 499") + ";")
+    said = [(g.question, g.answer) for g in session.given if isinstance(g.question, Case)]
+    said.append((Case("withdraw", {"a": {"balance": 900, "open": True}, "amount": 500}), Answer(True, {"result": True, "mut": {"a": {"balance": 400, "open": True}}})))
+    record = Record((make_session("Ming", session.contract_sha256, said),))
+    assert "REVIEW_DISAGREES" not in rules(check(same, record))
+    assert "REVIEW_DISAGREES" in rules(check(stricter, record))
+
+
 def test_an_undecided_solver_never_passes(session, monkeypatch):
     monkeypatch.setattr(Explorer, "_attempts", lambda *a: z3.unknown)
     monkeypatch.setattr("zeta.scenes.find", lambda *a: z3.unknown)
@@ -143,6 +155,29 @@ def test_several_right_outcomes():
     assert "REVIEW_DISAGREES" in rules(check(strict, Record((full,))))
 
 
+def everyday(answer: Answer) -> Answer:
+    """What people say who do not know where a 64-bit number ends."""
+    return replace(answer, high=None) if answer.high is not None and answer.high > 10**15 else answer
+
+
+def test_nobody_has_to_know_how_large_a_number_can_get():
+    """The transfer of the examples: whoever says "no upper limit" must be able to approve it, and to refuse a wrong one."""
+    source = (ROOT / "examples/bank_transfer.zeta.spec").read_text(encoding="utf-8")
+    good, bad = load(source), load(source.replace("to + amount <= 9223372036854775807", "to + amount < 9223372036854775807"))
+    explorer, asked = Explorer(contract_items(good)), deck(good).questions
+    given = [(q, everyday(explorer.reply(q))) for q in asked]
+    assert any(isinstance(q, Limit) and a.high is None for q, a in given)
+    ming = make_session("Ming", review.contract_sha256(good), given)
+    assert not check(good, Record((ming,))).findings
+    assert "REVIEW_DISAGREES" in rules(check(bad, Record((ming,))))
+    # Lan worked it out. The two agree.
+    lan = make_session("Lan", review.contract_sha256(good), [(q, explorer.reply(q)) for q in asked])
+    assert not check(good, Record((ming, lan)), reviewers=2).findings
+    # Kim knows of a limit. The two do not agree.
+    kim = make_session("Kim", review.contract_sha256(good), [(q, replace(a, high=10**9) if isinstance(q, Limit) and a.high is None else a) for q, a in given])
+    assert "REVIEWERS_DISAGREE" in rules(check(good, Record((ming, kim)), reviewers=2))
+
+
 # ---------------------------------------------------------------------------
 # Several people, several sessions
 # ---------------------------------------------------------------------------
@@ -154,6 +189,18 @@ def test_reviewers_are_counted_as_people(session, questions):
     assert "REVIEW_TOO_FEW" in rules(check(SPEC, Record((session,)), reviewers=2))
     assert "REVIEW_TOO_FEW" in rules(check(SPEC, Record((session, again)), reviewers=2))
     assert not check(SPEC, Record((session, second)), reviewers=2).findings
+
+
+@pytest.mark.parametrize("name", ["LAN", " Lan ", "Lan\u200b", "\uff2can", "L\u00adan"])
+def test_another_spelling_is_not_another_person(session, questions, name):
+    twice = Record((session, ideal(SPEC, questions, "Lan"), ideal(SPEC, questions, name)))
+    assert len(twice.people()) == 2 and "REVIEW_TOO_FEW" in rules(check(SPEC, twice, reviewers=3))
+
+
+def test_accents_in_two_encodings_are_one_name_and_nothing_is_no_name(questions):
+    assert keys.person("Ren\u00e9") == keys.person("Rene\u0301") != keys.person("Rene")
+    with pytest.raises(ReviewError):
+        ideal(SPEC, questions, "\u200b ")
 
 
 def test_every_reviewer_counts_even_if_enough_others_agree(session):
@@ -301,6 +348,16 @@ def test_malformed_trust_files_are_refused(pems, tmp_path, changes):
         load_signers(write_signers(tmp_path / "signers.json", pems, **changes))
 
 
+def test_the_signers_file_of_the_manual_is_valid(pems, tmp_path):
+    manual = (ROOT / "docs/zeta-lang.md").read_text(encoding="utf-8")
+    (example,) = re.findall(r'```text\n(\{\n  "schema_version": "zeta-signers.*?)```', manual, re.S)
+    for name in ("ming", "lan", "ci"):
+        example = example.replace("<公鑰>", pems[name].public, 1)
+    (tmp_path / "signers.json").write_text(example, encoding="utf-8")
+    signers = load_signers(tmp_path / "signers.json")
+    assert signers.min_reviewers == 2 and len(signers.auditors) == 2 and signers.builder_of(pems["ci"].public) == "ci"
+
+
 def test_the_trust_file_can_be_pinned(pems, tmp_path):
     path = write_signers(tmp_path / "signers.json", pems)
     fingerprint = load_signers(path).sha256
@@ -368,6 +425,18 @@ def test_monitor_notices_every_change_of_the_review(project, session, pems, caps
     for bad in ({}, None, {**lock["review"], "required": 0}, {**lock["review"], "required": 2}, {**lock["review"], "sha256": "x"}, {**lock["review"], "more": 1}):
         p["lock"].write_text(json.dumps({**lock, "review": bad}), encoding="utf-8")
         assert "LOCK_TAMPERED" in all_rules(run(capsys, "monitor", *three)[1])
+
+
+def test_two_reviewers_cannot_become_one_after_locking(project, session, questions, tmp_path, capsys):
+    p, lan = project, tmp_path / "lan.json"
+    lan.write_text(record_text([ideal(SPEC, questions, "Lan")]), encoding="utf-8")
+    p["review"].write_text(record_text([session]), encoding="utf-8")
+    both = ("--review", p["review"], "--review", lan)
+    three = ("--spec", p["spec"], "--lock", p["lock"], "--impl", p["impl"])
+    assert run(capsys, "lock", p["spec"], *both, "--reviewers", "2")[0] == 0
+    assert run(capsys, "monitor", *three, *both, "--reviewers", "2")[0] == 0
+    code, out = run(capsys, "monitor", *three, *both)
+    assert code == 1 and all_rules(out) == {"REVIEW_LOCK_MISMATCH"}
 
 
 def test_requests_that_cannot_be_met_fail(project, capsys):
@@ -441,6 +510,15 @@ def test_the_page_is_closed_and_gives_nothing_away(questions):
     data = page_data(page)
     assert "requires" not in page and "ensures" not in page and "old(" not in page
     assert data["questions"][0].keys() <= {"kind", "function", "inputs", "options", "path", "values", "id", "raw"}
+
+
+def test_the_order_of_the_options_does_not_depend_on_the_contract():
+    """Whoever builds a question knows which outcomes the contract permits. The reviewer must not learn it from the order."""
+    options = [{"result": n, "mut": {}} for n in range(6)]
+    orders = {json.dumps(review.unhinted(Choice("pick", {"x": 5}, some)).options) for some in (options, options[::-1], options[3:] + options[:3])}
+    assert len(orders) == 1
+    first = {json.dumps(review.unhinted(Choice("pick", {"x": x}, options)).options[0]) for x in range(40)}
+    assert len(first) == 6  # no outcome is always at the same place either
 
 
 def test_words_must_belong_to_the_contract(tmp_path):

@@ -5,6 +5,10 @@
 
 `zeta receipt verify` starts at the other end. It needs the artifact, the receipt, its signature and a signers file
 that came from somewhere safe. Nothing in the repository can stand in for a missing link.
+
+One attack leaves every signature intact: putting an old contract back, together with its old answers. Only somebody who
+remembers something can notice that. `--after` compares with the last receipt that was accepted: answers are never deleted,
+so everything that was signed then must still be there.
 """
 
 from __future__ import annotations
@@ -58,34 +62,49 @@ def _document(data: bytes, path: Path, version: str) -> dict[str, Any]:
     return document
 
 
-def verify_receipt(receipt_path: Path, sig_path: Path, signers: Signers, files: dict[str, Path], record: Optional[Record] = None) -> tuple[list[Finding], dict[str, Any]]:
+def _authentic(path: Path, sig_path: Path, signers: Signers) -> tuple[list[Finding], dict[str, Any], Optional[str]]:
+    """What the receipt says and who signed it, or the reasons not to read it."""
+    data = _read(path)
+    signature = _document(_read(sig_path), sig_path, SIGNATURE_VERSION)
+    findings = []
+    key, value = signature.get("key"), signature.get("signature")
+    builder = signers.builder_of(key) if isinstance(key, str) else None
+    if builder is None:
+        findings.append(Finding("ERROR", "RECEIPT_UNKNOWN_KEY", f"{path.name} is not signed with the key of a builder in the signers file"))
+    if not isinstance(key, str) or not isinstance(value, str) or not valid(key, value, RECEIPT_DOMAIN, data):
+        findings.append(Finding("ERROR", "RECEIPT_SIGNATURE_INVALID", f"The signature does not belong to {path.name}"))
+    return findings, {} if findings else _document(data, path, RECEIPT_SCHEMA_VERSION), builder
+
+
+def _review_in(receipt: dict[str, Any]) -> dict[str, Any]:
+    """The one successful review that the build checked, or nothing."""
+    reviews = [p for p in receipt.get("plugins", []) if isinstance(p, dict) and p.get("name") == "human-review" and p.get("status") == "PASS"]
+    return reviews[0].get("details", {}) if len(reviews) == 1 else {}
+
+
+def _answers_in(review: dict[str, Any]) -> dict[str, str]:
+    """Fingerprint of every session of answers -> who gave them."""
+    return {digest: str(r.get("name")) for r in review.get("reviewers", []) for digest in r.get("sessions", [])}
+
+
+def verify_receipt(receipt_path: Path, sig_path: Path, signers: Signers, files: dict[str, Path], record: Optional[Record] = None,
+                   after: Optional[Path] = None) -> tuple[list[Finding], dict[str, Any]]:
     """`files` maps artifact, spec, lock and impl to the files to compare. The artifact has to be there."""
     assert "artifact" in files
-    data = _read(receipt_path)
-    signature = _document(_read(sig_path), sig_path, SIGNATURE_VERSION)
-    findings: list[Finding] = []
+    findings, receipt, builder = _authentic(receipt_path, sig_path, signers)
+    if findings:
+        return findings, {}  # nothing the receipt says is worth reading
 
     def fail(rule: str, message: str) -> None:
         findings.append(Finding("ERROR", rule, message))
 
-    key, value = signature.get("key"), signature.get("signature")
-    builder = signers.builder_of(key) if isinstance(key, str) else None
-    if builder is None:
-        fail("RECEIPT_UNKNOWN_KEY", "The receipt is not signed with the key of a builder in the signers file")
-    if not isinstance(key, str) or not isinstance(value, str) or not valid(key, value, RECEIPT_DOMAIN, data):
-        fail("RECEIPT_SIGNATURE_INVALID", "The signature does not belong to this receipt")
-    if findings:
-        return findings, {}  # nothing the receipt says is worth reading
-
-    receipt = _document(data, receipt_path, RECEIPT_SCHEMA_VERSION)
     if receipt.get("status") != "VERIFIED":
         fail("RECEIPT_NOT_VERIFIED", f"The receipt says {receipt.get('status')!r}")
     for label, path in files.items():
         actual = hashlib.sha256(_read(path)).hexdigest()
         if actual != receipt.get(f"{label}_sha256"):
             fail("RECEIPT_FILE_MISMATCH", f"{label}: {path.name} is not the file the receipt is about")
-    reviews = [p for p in receipt.get("plugins", []) if isinstance(p, dict) and p.get("name") == "human-review" and p.get("status") == "PASS"]
-    review = reviews[0].get("details", {}) if len(reviews) == 1 else {}
+    review = _review_in(receipt)
     complete = [r for r in review.get("reviewers", []) if r.get("complete") is True]
     if not review:
         fail("RECEIPT_NOT_REVIEWED", "The build did not check a review of the contract")
@@ -99,5 +118,14 @@ def verify_receipt(receipt_path: Path, sig_path: Path, signers: Signers, files: 
         if record.sha256 != review.get("record_sha256"):
             fail("RECEIPT_FILE_MISMATCH", "review: these are not the answers the receipt is about")
         findings += authenticate(record, signers)
+    if after is not None:
+        problems, older, _ = _authentic(after, signature_path(after), signers)
+        findings += problems
+        remembered = _answers_in(_review_in(older))
+        if not problems and not remembered:
+            fail("RECEIPT_ROLLBACK", f"{after.name} names no review, so nothing can be compared with it")
+        if missing := remembered.keys() - _answers_in(review).keys():
+            people = ", ".join(sorted({remembered[digest] for digest in missing}))
+            fail("RECEIPT_ROLLBACK", f"{len(missing)} signed session(s) of answers by {people} were there in {after.name} and are gone. This may be an older contract")
     return findings, {"builder": builder, "target": receipt.get("target"), "contract_sha256": receipt.get("contract_sha256"),
                       "artifact_sha256": receipt.get("artifact_sha256"), "reviewers": [r.get("name") for r in complete]}

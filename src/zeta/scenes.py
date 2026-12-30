@@ -19,7 +19,7 @@ from __future__ import annotations
 import copy
 import json
 import random
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
 from typing import Any, Callable, Iterable, Iterator, Optional
 
@@ -51,6 +51,7 @@ from zeta.verifier import Z3TypeRegistry
 MAX_OPTIONS = 4
 MAX_CODES = 12  # a number that can only take this many values is treated as a code, such as the state of an order
 _FUEL = 200_000
+_VAST = 10**15  # nobody expects a limit up here; where a 64-bit number ends is a matter for the system, not for a reviewer
 _FAR = 10**30  # stands for "any size" when a value has no limit and its type has none either
 _NICE = (100, 200, 500, 1000, 2000, 5000, 10_000)
 _SMALL = (2, 1, 3, 0, 4, 5)
@@ -117,7 +118,7 @@ class Answer:
     outcome: Optional[Env] = None  # Case: what comes out; the values at `open` are only examples
     open: frozenset[Path] = frozenset()  # Case: parts of the outcome that do not matter
     right: frozenset[int] = frozenset()  # Choice: indices of the options that are right
-    low: Optional[int] = None  # Limit: None is "no limit apart from the type"
+    low: Optional[int] = None  # Limit: None is "no limit, as far as the system can store the result"; see Explorer.settled
     high: Optional[int] = None
     values: frozenset[int] = frozenset()  # Reach
 
@@ -338,6 +339,7 @@ class Explorer:
         self._outcomes_near: dict[str, list[tuple[Env, frozenset[int]]]] = {}
         self._touched: dict[str, dict[str, frozenset[int]]] = {}
         self._answers: dict[str, Optional[tuple[Question, Answer]]] = {}
+        self._storable: dict[str, Optional[int]] = {}
         self.examples = {name: self._example(model, (examples or {}).get(name)) for name, model in self.models.items()}
 
     # ------------------------------------------------------------------
@@ -1084,6 +1086,64 @@ class Explorer:
         env = model.replace(self.constants(model, limit.inputs), Leaf(limit.path[0], limit.path[1:], PrimitiveType("int", None)), x)  # type: ignore[arg-type]
         found = self._find([(x, dict(self._leaves(model))[limit.path])], z3.simplify(z3.And(*[model.clause(r, env, env) for r in model.fn.requires])))
         return found if isinstance(found, list) else []
+
+    def settled(self, question: Question, answer: Answer) -> Answer:
+        """The answer with a number in place of "no limit" where a 64-bit result has no room for more.
+
+        A person who says that an account can receive any amount does not mean that 9223372036854775807 + 1 has to
+        work, and cannot be asked to work out where that happens. The number comes from the outcomes the contract
+        promises, never from what it accepts, so a limit that somebody wrote into `requires` is still contradicted.
+        """
+        if not isinstance(question, Limit) or not answer.allowed:
+            return answer
+        low = answer.low if answer.low is not None else self._last_storable(question, up=False)
+        high = answer.high if answer.high is not None else self._last_storable(question, up=True)
+        return replace(answer, low=low, high=high)
+
+    def _last_storable(self, limit: Limit, up: bool) -> Optional[int]:
+        key = json.dumps([limit.to_dict(), up], sort_keys=True)
+        if key not in self._storable:
+            self._storable[key] = self._find_last_storable(limit, up)
+        return self._storable[key]
+
+    def _find_last_storable(self, limit: Limit, up: bool) -> Optional[int]:
+        """The last value with an outcome that fits. None if the type is the only limit, or if it is not proved to be one of storage."""
+        model = self.models[limit.function]
+        t = next(t for path, t in self._leaves(model) if path == limit.path)
+        end, start = type_range(t)[up], get(limit.inputs, limit.path)
+        if end is None or abs(end) < 2**63 - 1 or not model.output_types:
+            return None
+        post, sign = model.outcome("y"), 1 if up else -1
+        terms = model.typed(post)
+        wide = [b for v, vt in terms for b in self._roomy(v, vt)]
+
+        def possible(value: int, *, roomy: bool = False) -> z3.CheckSatResult:
+            env = self.constants(model, put(limit.inputs, limit.path, value))
+            claims = [z3.simplify(model.ensures(post, env)), *(wide if roomy else [])]
+            return self._attempts([] if roomy else terms, claims, [(0, 200), (1, 200), (2, 200)])
+
+        if possible(end) != z3.unsat or possible(start) != z3.sat:
+            return None
+        good, bad = 0, abs(end - start)
+        while bad - good > 1:
+            middle = (good + bad) // 2
+            good, bad = (middle, bad) if possible(start + sign * middle) == z3.sat else (good, middle)
+        last = start + sign * good
+        if abs(last) < _VAST or possible(last + sign, roomy=True) != z3.sat or possible(end, roomy=True) != z3.sat:
+            return None  # something else ends here: a limit that people know about, or an outcome that is wrong at any size
+        x = z3.Int(self.reg.fresh_name("open"))
+        env = model.replace(self.constants(model, limit.inputs), Leaf(limit.path[0], limit.path[1:], PrimitiveType("int", None)), x)  # type: ignore[arg-type]
+        beyond = x > last if up else x < last
+        return last if self._never([(x, t), *terms], beyond, model.ensures(post, env)) else None
+
+    def _roomy(self, v: z3.ExprRef, t: TypeNode) -> list[z3.BoolRef]:
+        """The bounds of a type, without the size of 64-bit numbers. That an amount cannot be negative stays: it says something."""
+        if isinstance(t, StructType):
+            info = self.reg.struct_sort_info(t.name)
+            return [b for f in info.decl.fields for b in self._roomy(info.accessors[f.name](v), f.type_ann)]
+        if isinstance(t, PrimitiveType) and t.name in ("i64", "u64"):
+            return [v >= 0] if t.name == "u64" else []
+        return self.reg.type_bounds(v, t)
 
     def _reaches(self, function: str) -> Iterator[tuple[Reach, Answer]]:
         try:

@@ -7,8 +7,9 @@ import shutil
 
 import pytest
 
-from v03_shared import ACCOUNT, BODY, all_rules, pems, project, questions, run, session, write_signers  # noqa: F401
+from v03_shared import ACCOUNT, BODY, SPEC, all_rules, ideal, pems, project, questions, run, session, write_signers  # noqa: F401
 from zeta.keys import RECEIPT_DOMAIN, load_signers
+from zeta.review import record_text, sign
 
 
 @pytest.fixture
@@ -82,6 +83,12 @@ def test_a_builder_cannot_vouch_for_a_missing_review(built, pems, capsys, change
     assert code == 1 and all_rules(out) == {"RECEIPT_NOT_REVIEWED"}
 
 
+def test_a_build_without_a_review_is_called_that(built, pems, capsys):
+    """The reason has to be the real one, not a complaint about the signers file."""
+    resign(built, pems, change=lambda d: d.update(plugins=[]))
+    assert ["did not check a review" in e["message"] for e in verify(capsys, built)[1]["errors"]] == [True]
+
+
 def test_a_receipt_must_say_verified(built, pems, capsys):
     resign(built, pems, change=lambda d: d.update(status="PASS"))
     assert all_rules(verify(capsys, built)[1]) == {"RECEIPT_NOT_VERIFIED"}
@@ -89,9 +96,13 @@ def test_a_receipt_must_say_verified(built, pems, capsys):
     assert all_rules(verify(capsys, built)[1]) == {"REVIEW_INVALID"}
 
 
-def test_a_review_from_elsewhere_is_noticed(built, tmp_path, session, capsys):
-    from zeta.review import record_text
+def test_other_answers_are_noticed_although_they_are_signed(built, tmp_path, questions, pems, capsys):
+    other = tmp_path / "other.zeta.review.json"
+    other.write_text(record_text([sign(ideal(SPEC, questions, "Lan"), pems["lan"])]), encoding="utf-8")
+    assert all_rules(verify(capsys, built, "--review", other)[1]) == {"RECEIPT_FILE_MISMATCH"}
 
+
+def test_a_review_from_elsewhere_is_noticed(built, tmp_path, session, capsys):
     other = tmp_path / "other.zeta.review.json"
     other.write_text(record_text([session]), encoding="utf-8")  # the same answers, without the signature
     assert all_rules(verify(capsys, built, "--review", other)[1]) == {"REVIEW_UNSIGNED"}
@@ -142,3 +153,38 @@ def test_the_private_key_never_shows_up(built, tmp_path):
     for path in tmp_path.iterdir():
         if path.suffix != ".pem":
             assert secret not in path.read_text(encoding="utf-8") and "ci.pem" not in path.read_text(encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# Putting an old contract back, with its old and genuine signatures
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def releases(built, tmp_path, questions, pems, capsys):
+    """Release 1 was reviewed by Ming. For release 2, Lan answered too."""
+    lan = tmp_path / "lan.json"
+    lan.write_text(record_text([sign(ideal(SPEC, questions, "Lan"), pems["lan"])]), encoding="utf-8")
+    p = {**built, "artifact": tmp_path / "second.py", "receipt": tmp_path / "second.receipt.json", "sig": tmp_path / "second.receipt.json.sig.json"}
+    assert run(capsys, "lock", p["spec"], "--review", p["review"], "--review", lan, "--signers", p["signers"])[0] == 0
+    assert run(capsys, *build(p, "--review", lan), "--sign-key", tmp_path / "ci.pem")[0] == 0
+    return built, p
+
+
+def test_going_forward_is_fine_and_going_back_is_not(releases, capsys):
+    first, second = releases
+    assert verify(capsys, first)[0] == verify(capsys, second)[0] == 0  # both are genuine
+    assert verify(capsys, second, "--after", first["receipt"])[0] == 0
+    assert verify(capsys, second, "--after", second["receipt"])[0] == 0
+    code, out = verify(capsys, first, "--after", second["receipt"])
+    assert code == 1 and all_rules(out) == {"RECEIPT_ROLLBACK"} and "Lan" in out["errors"][0]["message"]
+
+
+def test_the_older_receipt_has_to_be_genuine_too(releases, pems, capsys):
+    first, second = releases
+    resign(first, pems, change=lambda d: next(p for p in d["plugins"] if p["name"] == "human-review")["details"]["reviewers"].clear())
+    assert all_rules(verify(capsys, second, "--after", first["receipt"])[1]) == {"RECEIPT_ROLLBACK"}  # nothing to compare with
+    resign(first, pems, name="ming")
+    assert "RECEIPT_UNKNOWN_KEY" in all_rules(verify(capsys, second, "--after", first["receipt"])[1])
+    first["receipt"].write_bytes(first["receipt"].read_bytes() + b" ")
+    assert "RECEIPT_SIGNATURE_INVALID" in all_rules(verify(capsys, second, "--after", first["receipt"])[1])

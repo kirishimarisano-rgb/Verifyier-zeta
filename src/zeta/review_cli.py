@@ -207,11 +207,13 @@ def receipt_verify(args: argparse.Namespace) -> Reply:
     signers = load_signers(Path(args.signers), args.signers_sha256)
     files = {label: Path(value) for label in ("artifact", "spec", "lock", "impl") if (value := getattr(args, label)) is not None}
     record = load_record([Path(p) for p in args.review]) if args.review else None
-    findings, facts = verify_receipt(path, Path(args.sig) if args.sig else signature_path(path), signers, files, record)
+    findings, facts = verify_receipt(path, Path(args.sig) if args.sig else signature_path(path), signers, files, record,
+                                     Path(args.after) if args.after else None)
     lines = [f"  ERROR [{f.rule}]: {f.message}" for f in findings]
     if not findings:
         lines = [f"  artifact: {files['artifact']} ({facts['target']}, sha256 {facts['artifact_sha256']})", f"  built and signed by: {facts['builder']}",
                  f"  contract reviewed by: {', '.join(facts['reviewers'])}"]
+        lines += [f"  nothing that was signed for {args.after} is missing"] if args.after else []
         lines += ["  WARNING: the signers file is only as good as its source; pin it with --signers-sha256"] if args.signers_sha256 is None else []
     return {"receipt_file": str(path), "signers_sha256": signers.sha256, "checked_files": sorted(files), **facts, "errors": [f.to_dict() for f in findings]}, lines, not findings
 

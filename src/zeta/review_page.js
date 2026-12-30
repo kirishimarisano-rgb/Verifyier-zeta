@@ -10,7 +10,7 @@ const T = {
     situation: "情況", ask: "送進來的資料合理嗎？", yes: "合理，系統要給出結果", no: "不合理，不該送進來", unsure: "我不確定", outcome: "系統應該給出什麼結果？",
     after: "處理之後", result: "回覆的結果", before: "原本", same: "沒有改變", allsame: "全部沒有改變", other: "其他值", any: "這一項不重要，什麼值都可以", vague: "我只知道應該接受，說不出確切的結果", need: "還沒填",
     choice: "下面每一種結果分別是對還是不對？可能不只一種是對的。", right: "對", wrong: "不對", option: "結果",
-    limit: "其他都不變，這一項最小和最大可以是多少，資料才算合理？", limit_yes: "有合理的範圍", limit_no: "填什麼都不合理", low: "最小的合理值", high: "最大的合理值", nolow: "沒有下限", nohigh: "沒有上限", varies: "可以變動的是這一項",
+    limit: "其他都不變，這一項最小和最大可以是多少，資料才算合理？", limit_yes: "有合理的範圍", limit_no: "填什麼都不合理", low: "最小的合理值", high: "最大的合理值", nolow: "沒有下限", nohigh: "沒有上限", storable: "（系統存得下就可以）", varies: "可以變動的是這一項",
     reach: "這一項有可能出現哪些值？", possible: "會出現", never: "不會出現", back: "上一題", next: "下一題", overview: "全部題目", note: "想補充的話（可以不填）",
     finish: "檢查並匯出", left: n => `還有 ${n} 題沒有回答。`, all: "全部回答完了。匯出之後，把檔案交給請你審計的人。", export: "匯出答案", sign: "用我的金鑰簽名後匯出", make: "幫我建立一把金鑰",
     signing: "簽名可以證明這些答案真的是你給的，而且事後沒有人改過。", keynote: "已下載你的私鑰。請自己收好，不要交給任何人。請把下面這串公鑰交給專案負責人：", nokey: "這個瀏覽器不支援這種簽名。請先匯出，再請人用 zeta review sign 簽名。", badkey: "這個檔案不是可以使用的金鑰。",
@@ -25,7 +25,7 @@ const T = {
     situation: "Situation", ask: "Is this data valid?", yes: "Valid, the system has to give a result", no: "Invalid, it must never be sent in", unsure: "I am not sure", outcome: "What result should the system give?",
     after: "Afterwards", result: "Result", before: "before", same: "unchanged", allsame: "Nothing changed here", other: "Another value", any: "This does not matter, any value is fine", vague: "I only know that it is acceptable, not exactly what comes out", need: "not filled in",
     choice: "Is each of these results right or wrong? More than one can be right.", right: "Right", wrong: "Wrong", option: "Outcome",
-    limit: "Everything else stays the same. What is the smallest and the largest valid value of this one?", limit_yes: "There is a valid range", limit_no: "No value is valid", low: "Smallest valid value", high: "Largest valid value", nolow: "No lower limit", nohigh: "No upper limit", varies: "this is the one that varies",
+    limit: "Everything else stays the same. What is the smallest and the largest valid value of this one?", limit_yes: "There is a valid range", limit_no: "No value is valid", low: "Smallest valid value", high: "Largest valid value", nolow: "No lower limit", nohigh: "No upper limit", storable: " (as far as the system can store it)", varies: "this is the one that varies",
     reach: "Which values can occur here at all?", possible: "Can occur", never: "Never", back: "Back", next: "Next", overview: "All questions", note: "Anything to add? (optional)",
     finish: "Check and export", left: n => `${n} question(s) are still open.`, all: "All questions are answered. Export the file and give it to the person who asked you.", export: "Export answers", sign: "Sign with my key and export", make: "Create a key for me",
     signing: "A signature proves that these answers are yours and that nobody changed them afterwards.", keynote: "Your private key was downloaded. Keep it to yourself. Give this public key to the project owner:", nokey: "This browser cannot make such signatures. Export the file and have it signed with zeta review sign.", badkey: "This file is not a usable key.",
@@ -162,7 +162,7 @@ function limitWords(q) {
   let type = Object.fromEntries(D.functions[q.function].params)[q.path[0]], w = words(words(D.words.functions, q.function).inputs, q.path[0]);
   const names = [label(w, q.path[0])];
   for (const n of q.path.slice(1)) { w = words(words(D.words.structs, type.name).fields, n); names.push(label(w, n)); type = Object.fromEntries(type.fields)[n]; }
-  return [w, names.join(t("of"))];
+  return [w, names.join(t("of")), type];
 }
 function limitProblem(q, a) {
   const wide = { t: "int", min: null, max: null };
@@ -201,10 +201,10 @@ function body(q, a, redraw) {
       h("p", {}, choose(t("unsure"), !!a.unsure, () => { a.unsure = !a.unsure; redraw(); }))];
   }
   if (q.kind === "limit") {
-    const [w, name] = limitWords(q), end = (key, none, title, noneText) => h("div", { class: "leaf" }, h("span", { class: "name" }, title),
+    const [w, name, type] = limitWords(q), vast = end => end && (BigInt(end) > 10n ** 15n || BigInt(end) < -(10n ** 15n)) ? t("storable") : "", end = (key, none, title, noneText) => h("div", { class: "leaf" }, h("span", { class: "name" }, title),
       a[none] ? null : numberInput(a[key], { t: "int", min: null, max: null }, w, v => { a[key] = v; save(); progress(); }, title), h("label", { class: "soft" }, box(!!a[none], v => { a[none] = v; redraw(); }), " " + noneText));
     return [situation(q, q.path.join(".")), h("h3", {}, `${name}: ${t("limit")}`), verdict(a, redraw, t("limit_yes"), t("limit_no")),
-      a.allowed && !a.unsure ? [end("low", "nolow", t("low"), t("nolow")), end("high", "nohigh", t("high"), t("nohigh"))] : null];
+      a.allowed && !a.unsure ? [end("low", "nolow", t("low"), t("nolow") + vast(type.min)), end("high", "nohigh", t("high"), t("nohigh") + vast(type.max))] : null];
   }
   const ask = [situation(q), h("h3", {}, t("ask")), verdict(a, redraw)];
   if (!a.allowed || a.unsure) return ask;

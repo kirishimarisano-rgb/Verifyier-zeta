@@ -14,6 +14,7 @@ has to be verified again, and the review has to be completed for it like for any
 
 from __future__ import annotations
 
+import json
 import time
 from dataclasses import dataclass, field
 from typing import Callable, Iterable, Iterator, Optional
@@ -42,8 +43,8 @@ from zeta.lexer import _normalize, tokenize
 from zeta.mutate import Mutant, _edits, _finish, _output_gaps, _Scope, _type_of, contract_items, edit_mutants, gap_mutants, inner_gap_mutants, leaves
 from zeta.parser import parse_source
 from zeta.registry import ReviewError
-from zeta.review import Given, Record, contract_sha256, opinion_of, says, standing
-from zeta.scenes import Choice, Contract, Explorer, Fact, Question, affected, facts_of, get, numbers
+from zeta.review import Given, Record, contract_sha256, fits, opinion_of, says, standing
+from zeta.scenes import Choice, Contract, Explorer, Fact, Limit, Question, affected, facts_of, get, numbers
 from zeta.typecheck import typecheck_program
 
 MAX_CHANGES = 3
@@ -223,7 +224,13 @@ def propose(program: Program, record: Record, *, limit_s: float = 120.0, most: i
     if not wrong:
         return result
     given = [*wrong, *(g for o in opinions for g in [*o.usable, *o.unclear])]
-    facts = [f for g in given if g.answer is not None for f in facts_of(g.question, g.answer)]
+    facts = [f for g in given if g.answer is not None for f in facts_of(g.question, explorer.settled(g.question, g.answer) if fits(explorer, g.question, g.answer) else g.answer)]
+    # "No limit" can end at another number once a contract promises something else. The quick search leaves these to confirmed().
+    unlimited = {json.dumps(g.question.to_dict(), sort_keys=True) for g in given if g.answer is not None and g.answer.allowed and None in (g.answer.low, g.answer.high)}
+
+    def depends(fact: Fact, changes: Iterable[Mutant]) -> bool:
+        return (fact.kind == "limit" and any(m.part != "requires" for m in changes)
+                and json.dumps(Limit(fact.function, fact.inputs, fact.path).to_dict(), sort_keys=True) in unlimited)
 
     def learn(there: Explorer, against: Iterable[Given]) -> None:
         """A version that permits too much looks fine in the quick search. Name one outcome that it should not permit."""
@@ -232,19 +239,20 @@ def propose(program: Program, record: Record, *, limit_s: float = 120.0, most: i
             if other is not None and (new := Fact("outcome", fact.function, fact.inputs, False, other)) not in facts:
                 facts.append(new)
 
-    def failing(contract: Contract) -> set[int]:
-        return {i for i, f in enumerate(facts) if f.kind != "reach" and contract.agrees(f) is False}
+    def failing(contract: Contract, changes: tuple[Mutant, ...] = ()) -> set[int]:
+        return {i for i, f in enumerate(facts) if f.kind != "reach" and not depends(f, changes) and contract.agrees(f) is False}
 
     learn(explorer, wrong)
     codes = [f for f in facts if f.kind == "reach" and explorer.agrees(f) is False]
 
-    def failures(mutant: Mutant, before: set[int], most_allowed: int) -> Optional[set[int]]:
+    def failures(changes: tuple[Mutant, ...], before: set[int], most_allowed: int) -> Optional[set[int]]:
         """The answers this version contradicts; None as soon as there are more than allowed."""
+        mutant = changes[-1]
         contract, now = Contract(mutant.items), set()
         touched = {id(f) for f in affected(mutant, facts)}
         for i in [*sorted(before), *(i for i in range(len(facts)) if i not in before)]:
             f = facts[i]
-            if f.kind == "reach":
+            if f.kind == "reach" or depends(f, changes):
                 bad = False  # a statement about all inputs, for confirmed()
             else:  # what a change cannot influence still agrees
                 bad = (i in before or id(f) in touched) and contract.agrees(f) is False
@@ -276,7 +284,7 @@ def propose(program: Program, record: Record, *, limit_s: float = 120.0, most: i
                     result.finished = False
                     break
                 result.tried += 1
-                now = failures(mutant, bad, len(bad) - 1 if bad else 0)
+                now = failures((*changes, mutant), bad, len(bad) - 1 if bad else 0)
                 if now is None:
                     continue
                 if now:
@@ -293,7 +301,7 @@ def propose(program: Program, record: Record, *, limit_s: float = 120.0, most: i
             if known is not None:
                 if _plain(repair) < _plain(known):
                     known.changes = repair.changes
-            elif failing(Contract(repair.items)):
+            elif failing(Contract(repair.items), repair.changes):
                 pass  # by what was learned since
             elif len(result.repairs) < most or any(m.after == "true" for m in repair.changes):
                 (result.repairs if confirmed(repair) else refused).append(repair)

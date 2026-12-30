@@ -1,4 +1,4 @@
-# Verifyier-zeta (v0.2)
+# Verifyier-zeta (v0.3)
 
 A mini Rust-like formal verification language (**Zeta**, `.zeta` / `.zeta.spec`) built on **Python 3.12 + Z3**, featuring:
 
@@ -9,6 +9,12 @@ A mini Rust-like formal verification language (**Zeta**, `.zeta` / `.zeta.spec`)
 - **Contract Auditor** (`auditor.py`): Detects contradictory `requires` (including those of a `spec fn`), infeasible `ensures` and undefined contract expressions, generates 2 valid + 2 invalid concrete inputs, and rejects overly loose specs by trying lazy implementations (`false`, `true`, `[]`, zero-struct, no-op, unchanged param) and searching for **any** constant that satisfies `ensures` on every valid input.
 - **Verified-Only Code Generator** (`codegen.py`): `zeta build --target python|rust` emits executable Python 3.12 or Rust ONLY after both `monitor` and `verify` pass (no bypass flag), with optional `--compile-check` via `rustc`. If the target compiler rejects the code, no file is written. User names may collide with anything in the target language (`struct Vec`, `struct std`, `fn drop`, a parameter named like a function).
 - **Plugin Bus** (`registry.py`, `plugins.py`): opt-in checks that can only make a verdict stricter. Contract plugins find unlocked fields, ambiguous outcomes and disagreement with hand-written golden cases. Build plugins add runtime entry guards and a verification receipt. External plugins run as subprocesses. Without plugin options nothing changes, including the speed.
+- **Contract Review by People Who Cannot Read Contracts** (`review.py`, `scenes.py`, `mutate.py`, `interp.py`, `review_page.*`): `zeta review ask` writes a self-contained page with concrete situations ("500 paid, 501 to be refunded: is that possible, and what comes out?"). The answers rule out every contract that is almost like this one, and Z3 proves the rest to mean the same. Two people can answer independently, and after a change only the difference is asked again.
+- **From Two Contracts, or From Answers, to the Right One** (`contract_diff.py`, `repair.py`): `zeta review diff` finds the situations in which two independently written contracts disagree. `zeta review repair` proposes the small change that makes a contract agree with every answer.
+- **Signed Chain** (`keys.py`, `chain.py`): Ed25519 signatures bind answers to auditors and receipts to build systems. `zeta receipt verify` walks from an artifact back to the people, and notices a return to an older contract.
+- **No Single Point of Trust** (`cross_check.py`, `smt2.py`, `translation_check.py`, `sampling.py`): cvc5 proves every obligation a second time from plain SMT-LIB2. The finished Python or Rust is run against an independent reference interpreter on hundreds of inputs.
+- **Speed From Proofs** (`proved_rust.py`): `--plugin proved-rust` appends `unsafe fn proved_*` without the run-time checks that were proved to be superfluous. The verified code in front stays as it is.
+- **Loop Invariants, Suggested** (`suggest.py`): `zeta suggest` finds invariants and measures that Z3 can prove, or an input that breaks the program.
 - **Model-Agnostic Agent Dispatch & Circuit Breaker** (`agent.py`): `zeta run-agent` orchestrates any external agent CLI with automatic trip conditions (`CHEAT_ATTEMPT_TRIP`, `REPEATED_FAILURE_SIGNATURE`, `NO_PROGRESS_DIFF`, `OSCILLATION_DETECTED`, `MAX_ITERS_EXCEEDED`, `CONTRACT_CHANGED`, `AGENT_TIMEOUT`, `AGENT_NONZERO_EXIT`, `AGENT_LAUNCH_FAILED`, `AGENT_CMD_INVALID`).
 
 ## Quickstart
@@ -81,6 +87,38 @@ zeta audit my.zeta.spec --external-plugin 'python my_check.py'
 
 Only `bank_transfer` and `order_settlement` pass `--profile deep`. The other three v0.1 examples leave real freedom in their contracts (for example, `binary_search` may return any of several equal elements), and the plugins report exactly where.
 
+### Reviews, signatures and second opinions
+
+```bash
+# Ask a person. The page works offline and never shows the contract
+zeta review ask my.zeta.spec --reviewer Ming -o ming.html
+zeta review check my.zeta.spec --review my.Ming.zeta.review.json
+
+# Two contracts for one wish: a page with the situations in which they disagree
+zeta review diff ming.zeta.spec lan.zeta.spec -o differences.html
+
+# What would the contract have to say to agree with every answer?
+zeta review repair my.zeta.spec --review my.Ming.zeta.review.json -o proposal.zeta.spec
+
+# Loop invariants for a program that does not verify yet
+zeta suggest my.zeta -o my.new.zeta
+
+# Everything: signed answers, two solvers, tested code, fast code, signed receipt
+zeta build --spec my.zeta.spec --lock my.zeta.lock.json --impl my.zeta --target rust -o build/my.rs \
+           --review my.Ming.zeta.review.json --signers signers.json \
+           --plugin proved-rust --receipt build/my.receipt.json --sign-key ci.pem
+zeta receipt verify build/my.receipt.json --artifact build/my.rs --signers signers.json --after last.receipt.json
+```
+
+| Plugin | Commands | Blocks when |
+|---|---|---|
+| `human-review` (`--review`) | audit, lock, build | An answer contradicts the contract, or a contract that is almost like it is not ruled out by the answers |
+| `cross-check` | verify, build | cvc5 does not confirm a proof of Z3. Needs `pip install "verifyier-zeta[cvc5]"` |
+| `translation-check` | build | The generated code does something else than the source, or a run breaks a rule that was proved |
+| `proved-rust` | build | Its two solvers, its guard or its tests object. Always brings `cross-check`, `boundary-guard` and `translation-check` |
+
+These four are slower (default time limit: ten minutes each) and, like all plugins, off by default. Signatures need `pip install "verifyier-zeta[sign]"`. Sections 14 to 17 of the [language cheat sheet](docs/zeta-lang.md) explain how each part works and what it cannot see. The measurements behind them, including what did not work, are in [PROGRESS_V03.md](PROGRESS_V03.md).
+
 ### The `--agent-cmd` template
 
 The template is split into arguments first; each placeholder is then filled in inside its own argument. A path with spaces, quotes or braces therefore always stays one argument, with or without quotes around the placeholder.
@@ -120,10 +158,24 @@ src/zeta/
   boundary.py    # boundary-guard: runtime requires checks for Python & Rust
   receipt.py     # receipt: JSON and Markdown verification record
   pretty.py      # Prints contract clauses back as Zeta source
+  interp.py      # Reference interpreter: a second, independent reading of the language
+  mutate.py      # Contracts that are almost right
+  scenes.py      # Situations that tell two contracts apart; questions and answers
+  review.py      # Review records, the verdict, who said what
+  review_page.*  # The page people answer (one HTML file, no network)
+  review_cli.py  # `zeta review`, `receipt`, `smt2`, `key`, `suggest`
+  contract_diff.py  # zeta review diff
+  repair.py      # zeta review repair
+  keys.py, chain.py  # Ed25519 signatures, signers file, zeta receipt verify
+  smt2.py, smt_worker.py, cross_check.py  # Proof obligations as SMT-LIB2, judged by cvc5
+  sampling.py, generated_runner.py, translation_check.py  # Generated code against the interpreter
+  proved_rust.py # Rust without the checks that were proved to be superfluous
+  suggest.py     # Loop invariants and measures
   agent.py       # Model-agnostic repair orchestrator & loop circuit breaker
   cli.py         # `zeta` CLI entry point
 docs/            # zeta-lang.md: language cheat sheet, executed by the tests
 examples/        # 5 verified specs, lockfiles, and implementations; golden cases for order_settlement
+benchmarks/      # Reproducible experiments: wrong contracts, attacks, broken tools, missing defences, speed
 prompts/         # Role prompts: spec interviewer, implementer, security auditor
 tests/           # 558 pytest tests (functional, bug-injection, rustc execution, red-team, plugins)
 ```

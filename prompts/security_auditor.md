@@ -50,3 +50,26 @@ Report only what you reproduced, with the input, the command and the observed ou
    - Is a clause ever dropped or weakened instead of failing the build with `GUARD_NOT_EXECUTABLE`?
    - Can a user-chosen name capture a guard helper, or change the verified code in front of it?
    - Does a receipt ever claim more than was checked: hashes of other bytes, a missing assumption, a skipped plugin, `compile_checked` without a compiler run?
+10. **Question Engine (`src/zeta/mutate.py`, `scenes.py`, `interp.py`)** — it claims that every near miss is ruled out by an answer or proved to mean the same:
+   - Find a wrong contract that a truthful, complete reviewer approves. `benchmarks/contract_errors.py` lists the kinds of mistakes that were tried; look for kinds that are missing there, above all things a contract never mentions.
+   - Is a near miss ever called harmless although it is not (`equivalent`, `undefined`)? That verdict rests on Z3 alone.
+   - Do the reference interpreter and Z3 ever disagree about the same clause?
+   - Does a page, a file name, the order of options or the choice of repeated questions tell the reviewer what the contract says?
+11. **Review Records (`src/zeta/review.py`, `review_page.*`, `keys.py`)**:
+   - Can any record, however malformed, turn a failing contract into a passing one: missing parts, answers about another interface, `follows` cycles, the same session in two files, names that only look different?
+   - Can one person or one key count twice? Can a key serve as auditor and builder?
+   - Can text in a contract, a words file, a note or a name run as script in the page or as an escape sequence in the terminal?
+   - Known and accepted: without a signers file, names are claims. The words file shapes what people see; its hash is recorded, its content is not judged.
+12. **Chain of Signatures (`src/zeta/chain.py`)**:
+   - Find a set of files for which `zeta receipt verify` passes although some link was replaced. Try receipts from another project, an old signers file, two `human-review` entries, and an `--after` receipt that says little.
+13. **Second Opinions (`src/zeta/smt2.py`, `smt_worker.py`, `cross_check.py`, `translation_check.py`, `sampling.py`)**:
+   - Is a script ever `unsat` although the obligation is false? Look at the printer, name reuse, triggers, and the weaker scripts.
+   - Can cvc5's answer be missing, late, reordered or made up without a failure?
+   - Which code generator mistakes survive `translation-check`? `benchmarks/broken_tools.py` counts them.
+14. **Code Without Checks (`src/zeta/proved_rust.py`)** — a mistake here is undefined behaviour:
+   - Find a verified program and legal inputs for which `proved_f` reads out of bounds, overflows in `unchecked_*`, reaches a false `assert_unchecked`, or gets two references to one object where one can write.
+   - Is an `int` operation ever unchecked on a path that `fitting` did not see?
+   - Can safe code reach `proved_f` without a passed guard?
+15. **Suggestions (`src/zeta/suggest.py`, `repair.py`, `contract_diff.py`)**:
+   - Can `zeta suggest` or `zeta review repair` write a file whose contract differs from what it reported?
+   - Can `zeta review diff` say PASS for two contracts that differ?

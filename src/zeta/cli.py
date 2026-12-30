@@ -500,6 +500,7 @@ def _add_people_parsers(sub: Any) -> None:
         p.add_argument(f"--{label}", default=None, metavar="FILE", help=f"Also compare the {label} file")
     p.add_argument("--review", action="append", default=[], metavar="FILE", help="Also check the signatures of these answers (repeatable)")
     p.add_argument("--sig", default=None, metavar="FILE", help="The signature (default: <receipt>.sig.json)")
+    p.add_argument("--after", default=None, metavar="RECEIPT", help="The last receipt you accepted (with its .sig.json): fail if signed answers have disappeared since")
 
     p = command(smt2, "export", "smt2_export", "Write every proof obligation as an SMT-LIB2 file; a solver has to answer `unsat` to each")
     p.add_argument("file", help="Path to .zeta implementation file")
@@ -514,7 +515,7 @@ def _add_people_parsers(sub: Any) -> None:
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="zeta",
-        description="Verifyier-zeta v0.2: formal verification CLI for Zeta (.zeta / .zeta.spec)",
+        description="Verifyier-zeta v0.3: formal verification CLI for Zeta (.zeta / .zeta.spec)",
     )
     parser.add_argument("--json", action="store_true", default=False, help="Emit structured JSON output")
 

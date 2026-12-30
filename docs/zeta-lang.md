@@ -267,6 +267,14 @@ fn clear(mut a: Array<i64>)
 
 常漏的三項：計數器的上下界、被改陣列的長度、「已處理的部分都正確」。`decreases` 在迴圈條件成立時不可為負，而且每一輪都要嚴格變小。
 
+不想自己想？`zeta suggest 檔案.zeta -o 新檔.zeta` 會試著補上：
+
+1. 從迴圈條件、合約和變數猜出許多可能的不變量。
+2. 實際跑程式，丟掉不成立的；也從執行紀錄找出 `left + 2 * half == n` 這類等式。
+3. 用 Z3 證明剩下的，再刪掉證明用不到的。
+
+程式本身寫錯時，它會直接給一組會出錯的輸入，而不是硬湊不變量。建議不需要被信任：寫檔之前會確認合約沒有變，並把整個新檔重新驗證一次。找不到證明就以失敗結束，不寫檔。
+
 ## 9. `zeta audit` 會擋下的合約
 
 | 規則 | 意思 | 處理 |
@@ -280,7 +288,7 @@ fn clear(mut a: Array<i64>)
 
 `WEAK_CONTRACT` 會搜尋所有常數，不只 0 與 1：`ensures { result >= 2; }` 會因為「永遠回傳 2」而被擋。沒有參數的函式，或把 `mut` 參數設成固定值的函式，如果合約已把輸出限定成唯一值，只會得到 `CONSTANT_CONTRACT` 提示，不會被擋。
 
-只跑 `zeta audit` 時，擋不住「有寫但寫錯」的業務規則，也不會逐一檢查 struct 的每個欄位是否都有約束。第 13 節的三個合約插件會補上這兩塊：漏鎖的欄位、不唯一的答案，以及和人工案例不符的條件。業務規則本身對不對，仍然要靠人確認。
+只跑 `zeta audit` 時，擋不住「有寫但寫錯」的業務規則，也不會逐一檢查 struct 的每個欄位是否都有約束。第 13 節的三個合約插件會補上這兩塊：漏鎖的欄位、不唯一的答案，以及和人工案例不符的條件。業務規則本身對不對，仍然要靠人確認，第 14 節說明怎麼讓不懂 Zeta 的人來確認。
 
 ## 10. `zeta verify` 的失敗規則
 
@@ -334,8 +342,10 @@ assert x.value == 6
 | `--profile deep` | 同上 | 一次啟用 `frame-check` 與 `ambiguity-check` |
 | `--cases 檔案` | `audit`、`lock`、`build` | 啟用 `golden-cases`；`monitor` 也接受這個選項，但只比對雜湊 |
 | `--receipt 檔案`、`--receipt-md 檔案` | `build` | 啟用 `receipt` |
+| `--review 檔案` | `audit`、`lock`、`build` | 啟用 `human-review`，可重複；`monitor` 也接受，只比對雜湊與簽章。見第 14 節 |
+| `--sign-key 檔案` | `build` | 用建置系統的私鑰簽收據。見第 15 節 |
 | `--external-plugin 指令` | `audit`、`lock`、`verify`、`build` | 執行外部檢查程式，可重複 |
-| `--plugin-timeout-ms 毫秒` | 同上 | 每個插件各自的總時間，預設等於 `--timeout-ms` |
+| `--plugin-timeout-ms 毫秒` | 同上 | 每個插件各自的總時間，預設等於 `--timeout-ms`；第 14、16、17 節的插件較慢，預設 10 分鐘 |
 
 ### 合約插件
 
@@ -432,3 +442,153 @@ assert x.value == 6
 啟用任何插件後，`--json` 會多出 `plugins`：每個插件的 `name`、`status`（`PASS`、`FAIL`、`SKIPPED`）、`findings` 與 `details`。`audit` 和 `verify` 另有 `core_status`，表示核心自己的判定。
 
 外部插件以你的帳號權限執行，不是沙箱。只使用你信任的程式。
+
+## 14. 請人審計合約，而不必讀懂合約
+
+證明只保證「程式符合合約」。合約把 `<=` 寫成 `<`，證明照樣通過。這一節讓提出需求的人找出這種錯，過程中看不到任何 Zeta 語法。
+
+```text
+zeta review ask   my.zeta.spec --reviewer 小明 -o 小明.html      # 1. 產生一個網頁，離線可開
+                                                                  # 2. 小明作答，下載 my.小明.zeta.review.json
+zeta review check my.zeta.spec --review my.小明.zeta.review.json  # 3. 回答和合約對得上嗎？
+zeta lock         my.zeta.spec --review my.小明.zeta.review.json  # 4. 鎖檔記住這份回答
+```
+
+網頁裡都是具體的情境，例如「訂單已付款 500 元，現在要退 501 元。這些資料合理嗎？之後會變成怎樣？」有四種題目：
+
+| 題型 | 問什麼 | 用途 |
+|---|---|---|
+| `case` | 這些輸入可以接受嗎？結果是什麼？請自己填 | 大部分的錯誤 |
+| `choice` | 這幾種結果，哪些是對的？ | 合約允許一種以上的結果時 |
+| `limit` | 其他條件不變，這個數字最小和最大可以是多少？ | 邊界寫錯，不論差一還是差十倍 |
+| `reach` | 這些代碼，哪些可能出現？ | 漏掉或多出狀態 |
+
+**工具怎麼選題。** 它先造出許多「幾乎一樣但寫錯一處」的合約，再找出會讓兩者答案不同的情境，最後挑出最少的題目。所以通過審計的意思很明確：每一份近似的錯誤合約，都被某個回答排除，或由 Z3 證明意思相同。
+
+**不必知道電腦的數字上限。** 「沒有上限」的意思是「系統存得下就可以」。只有在結果真的塞不進 64 位元、而且沒有別的原因時，工具才接受這個說法。合約自己寫的上限，不論寫在 `requires` 還是 `ensures`，都會和「沒有上限」衝突。上限小於一千兆，或使用 32 位元型別時，也算衝突，因為那是大家應該知道的限制。
+
+**回答是關於情境的事實，不是關於合約的意見。** 因此：
+
+- 網頁不會透露合約現在怎麼寫，也不會說答對或答錯。
+- 合約改版後，舊的回答仍然有效。`zeta review ask --review 舊回答 --reviewer 小明` 只問還缺的部分，並混入幾題問過的，讓人猜不出改了哪裡。
+- 回答只能新增，不能改寫。改變主意時會產生新的一份，並指名它取代哪一份。
+
+### 會擋下的結果
+
+| 規則 | 意思 |
+|---|---|
+| `REVIEW_DISAGREES` | 合約和某個回答不一致。訊息會列出那個情境 |
+| `REVIEW_INCOMPLETE` | 還有近似的錯誤合約沒有被任何回答排除 |
+| `REVIEW_UNSURE` | 有人回答「不確定」 |
+| `REVIEW_UNDECIDED` | Z3 無法判定，或時間不夠。不算通過 |
+| `REVIEW_TOO_FEW` | 完整作答的人數不到 `--reviewers` |
+| `REVIEWERS_DISAGREE` | 兩個人對同一題有不同答案。需求本身還沒講清楚 |
+| `REVIEW_CONTRADICTION` | 同一個人給了兩種答案，也沒說哪個取代哪個 |
+| `REVIEW_HISTORY_MISSING` | 某份回答建立在另一份之上，但那一份不見了 |
+| `REVIEW_UNSIGNED`、`REVIEW_SIGNATURE_INVALID`、`REVIEW_UNKNOWN_KEY`、`REVIEW_KEY_SHARED` | 簽章的問題，見第 15 節 |
+| `REVIEW_NOT_LOCKED`、`REVIEW_LOCK_MISMATCH` | 和鎖檔記錄的審計不同 |
+| `REVIEW_INVALID` | 檔案格式不對 |
+
+`REVIEW_OBSOLETE` 只是提示：有些回答談的是已經不存在的函式或欄位。
+
+### 讓題目更好讀
+
+`--words 檔案.zeta.words.json` 把名稱、單位和代碼換成日常用語，`--cases` 讓情境從黃金案例出發，數字比較自然。範例見 `examples/order_settlement.zeta.words.json`。詞彙表會影響人看到的意思，所以每份回答都記下詞彙表的雜湊；詞彙表本身要由懂業務的人看過。
+
+### 兩份合約互相比對
+
+讓兩個人（或兩個 AI）各自從同一份需求寫合約，互相不看：
+
+```text
+zeta review diff 甲.zeta.spec 乙.zeta.spec -o 分歧.html
+```
+
+只有 Z3 證明兩份意思相同才算通過。不同時，會列出每一個有分歧的情境，並產生一份只問這些情境的網頁。通常只要一到三題。兩份**剛好有同一個錯**時，這個方法看不出來。
+
+### 從回答找出合約該怎麼改
+
+```text
+zeta review repair my.zeta.spec --review my.小明.zeta.review.json -o 提案.zeta.spec
+```
+
+它搜尋和每一個回答都一致的改法，每次提案都由 Z3 確認。有好幾種改法時，`--ask 追問.html --reviewer 小明` 會產生能分辨它們的題目。它不會覆寫原檔，也不會鎖檔。提案仍要重新審計。
+
+### 這個方法看不到什麼
+
+- 工具沒有想到的錯誤類型。它不是從所有可能的合約裡挑，而是從「近似的錯誤」裡挑。量測結果見 `PROGRESS_V03.md`。
+- 由 AI 照著合約代填的回答。請用簽章綁定真人，不要讓寫合約的 AI 作答。
+- 使用者自己也不知道的需求。
+
+## 15. 從審計員到執行檔的簽章鏈
+
+沒有簽章時，能改檔案的人可以同時改合約、回答和鎖檔。簽章讓這件事需要別人的私鑰。
+
+```text
+zeta key new 小明.pem                       # 每個審計員、每個建置系統各一把
+zeta review sign my.小明.zeta.review.json --reviewer 小明 --key 小明.pem   # 也可以直接在網頁裡簽
+zeta build … --review my.小明.zeta.review.json --signers signers.json --receipt r.json --sign-key ci.pem
+zeta receipt verify r.json --artifact out.rs --signers signers.json --signers-sha256 <指紋> --after 上次的收據.json
+```
+
+`signers.json` 說明誰算數：
+
+```text
+{
+  "schema_version": "zeta-signers-v0.3",
+  "min_reviewers": 2,
+  "auditors": {"小明": ["<公鑰>"], "小蘭": ["<公鑰>"]},
+  "builders": {"ci": ["<公鑰>"]}
+}
+```
+
+- 審計員的鑰匙只能簽回答，建置系統的鑰匙只能簽收據，同一把不能兼任。
+- `signers.json` 和私鑰一樣重要：能換掉它的人就能決定信任誰。把它的指紋存在倉庫以外，用 `--signers-sha256` 核對。
+- 私鑰沒有密碼保護，不要放進版本控制。
+- `zeta receipt verify` 從產物往回查：產物的雜湊、收據的簽章、合約、審計人數、每個審計員。
+
+**退回舊版。** 把舊合約、舊回答和舊鎖檔一起放回去，簽章全部是真的。只有記得過去的人才看得出來。保留你上一次接受的收據，下次用 `--after` 帶入：當時簽過的回答只要少了一份就失敗。
+
+| 規則 | 意思 |
+|---|---|
+| `RECEIPT_UNKNOWN_KEY`、`RECEIPT_SIGNATURE_INVALID` | 不是名單上的建置系統簽的，或內容被改過 |
+| `RECEIPT_NOT_VERIFIED` | 收據沒有說 `VERIFIED` |
+| `RECEIPT_FILE_MISMATCH` | 檔案不是收據所說的那一個 |
+| `RECEIPT_NOT_REVIEWED` | 沒有審計、人數不足，或審計的是另一份合約 |
+| `RECEIPT_ROLLBACK` | 上次收據裡的回答不見了，可能是退回舊合約 |
+| `SIGNING_KEY_REFUSED` | 這把鑰匙不在 `signers.json` 的建置系統名單裡，建置不會簽收據 |
+
+需要套件 `cryptography`：`pip install "verifyier-zeta[sign]"`。沒有安裝時，所有簽章都算無效。
+
+## 16. 不只信任一個元件
+
+| 插件 | 用在 | 如果這個元件錯了，它會發現 |
+|---|---|---|
+| `cross-check` | `verify`、`build` | **Z3**。每一項證明都由另一個求解器 cvc5 在另一個行程重新證明 |
+| `translation-check` | `build` | **程式碼產生器、`rustc`、Python**，還有**驗證器自己**。拿幾百組輸入實跑產物，與獨立的參考直譯器逐一比對 |
+
+- cvc5 找到反例是 `SOLVERS_DISAGREE`，沒有答案是 `CROSS_CHECK_UNDECIDED`，沒有安裝或當機是 `CROSS_CHECK_UNAVAILABLE`，`requires` 沒有任何合法輸入是 `CROSS_CHECK_VACUOUS`。需要套件 `cvc5`：`pip install "verifyier-zeta[cvc5]"`。
+- 產物的結果不同是 `TRANSLATION_MISMATCH`。守衛改變了結果是 `GUARD_CHANGES_RESULT`，守衛放行了不合法的輸入是 `GUARD_ACCEPTS_VIOLATION`。實跑時違反了「已證明」的規則是 `PROOF_CONTRADICTED`。
+- 產物跑不起來是 `TRANSLATION_NOT_RUN`，某個函式找不到任何能跑的輸入是 `TRANSLATION_NOT_TESTED`。沒走到的分支只會提醒：`BRANCH_NOT_TESTED`。
+- 兩者都可能要幾十秒，所以有自己的時間上限（預設 10 分鐘），可用 `--plugin-timeout-ms` 調整。
+
+`zeta smt2 export 檔案.zeta -o 資料夾` 把每一項證明寫成標準的 SMT-LIB2 檔。任何求解器都應該對每個檔案回答 `unsat`。
+
+**仍要信任的東西。** 兩個求解器收到的問題來自同一個符號執行器。`translation-check` 用不同的程式補這一塊，但它是測試，不是證明。
+
+## 17. 證明換速度：`proved-rust`
+
+一般產生的 Rust 每次讀陣列、每次加減都檢查一次。這些檢查已經被證明用不到。
+
+```text
+zeta build … --target rust --plugin proved-rust
+```
+
+原本的程式一個位元組都不變，後面多出 `pub unsafe fn proved_<函式名>`：
+
+- 陣列存取與固定位元運算不再檢查。
+- `int` 的運算要由兩個求解器都證明塞得進 64 位元，才拿掉檢查；證不出來就保留。
+- 傳值的陣列與 struct 改用借用，不再整包複製。
+
+呼叫的人違反 `requires` 就是未定義行為，所以它是 `unsafe`。安全的入口是 `checked_<函式名>`，它會先檢查 `requires` 再呼叫快速版。這個插件一定會帶上 `cross-check`、`boundary-guard` 與 `translation-check`，少一個都不會建置。只支援 Rust（`PROVED_RUST_ONLY`），名稱已被使用時是 `PROVED_NAME_COLLISION`。
+
+老實說：大部分的加速來自不再複製陣列。拿掉檢查本身，依函式不同，可能快將近一倍，也可能完全沒差。數字見 `PROGRESS_V03.md`。

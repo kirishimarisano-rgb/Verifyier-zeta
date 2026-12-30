@@ -210,7 +210,7 @@ def read_session(raw: Any, where: str) -> Session:
         raise ReviewError(f"{where}: the payload is not valid JSON: {exc}") from exc
     _keys(body, {"schema_version", "reviewer", "date", "contract_sha256", "words_sha256", "follows", "answers"}, set(), f"{where}: payload")
     _expect(body["schema_version"] == SESSION_VERSION, f"{where}: unsupported schema_version {body['schema_version']!r}; expected {SESSION_VERSION!r}")
-    _expect(isinstance(body["reviewer"], str) and bool(body["reviewer"].strip()), f"{where}: reviewer must be a name")
+    _expect(isinstance(body["reviewer"], str) and bool(person(body["reviewer"])), f"{where}: reviewer must be a name")
     _expect(isinstance(body["date"], str), f"{where}: date must be a string")
     _expect(_is_sha256(body["contract_sha256"]), f"{where}: contract_sha256 must be a SHA-256 value")
     _expect(body["words_sha256"] is None or _is_sha256(body["words_sha256"]), f"{where}: words_sha256 must be a SHA-256 value or null")
@@ -364,7 +364,8 @@ def says(question: Question, answer: Optional[Answer]) -> str:
     if not answer.allowed:
         return "must be refused"
     if isinstance(question, Limit):
-        return f"from {'any' if answer.low is None else answer.low} to {'any' if answer.high is None else answer.high}"
+        low, high = ("without a limit" if end is None else str(end) for end in (answer.low, answer.high))
+        return f"downwards {low}, upwards {high}" if None in (answer.low, answer.high) else f"from {low} to {high}"
     if isinstance(question, Choice):
         return f"right outcomes: {_short([question.options[i] for i in sorted(answer.right)])}"
     if answer.outcome is None:
@@ -428,7 +429,7 @@ def opinion_of(explorer: Explorer, now: Standing, known: Optional[dict[str, Opti
         else:
             key = json.dumps([given.id, answer_to_dict(given.question, given.answer)], sort_keys=True)
             if key not in known:
-                verdicts = [explorer.agrees(f) for f in facts_of(given.question, given.answer)]
+                verdicts = [explorer.agrees(f) for f in facts_of(given.question, explorer.settled(given.question, given.answer))]
                 known[key] = False if False in verdicts else None if None in verdicts else True
             {True: result.usable, False: result.against, None: result.unclear}[known[key]].append(given)
     return result
@@ -540,7 +541,7 @@ def check(program: Program, record: Record, *, reviewers: int = 1, signers: Opti
         report["contract_seen"] = any(s.contract_sha256 == details["contract_sha256"] for s in opinion.standing.sessions)
         details["reviewers"].append(report)
         findings += problems
-    findings += _disagreements(opinions)
+    findings += _disagreements(explorer, opinions)
     complete = sum(1 for report in details["reviewers"] if report["complete"])
     if complete < reviewers:
         findings.append(Finding("ERROR", "REVIEW_TOO_FEW", f"{complete} complete review(s), {reviewers} required"))
@@ -566,7 +567,7 @@ def _judge(explorer: Explorer, mutants: list[Mutant], opinion: Opinion, harmless
         findings.append(Finding("INFO", "REVIEW_OBSOLETE", f"{name}: {len(opinion.obsolete)} answer(s) are about another interface and were not used"))
 
     explorer.questions = [g.question for g in opinion.usable]
-    explorer.facts = [facts_of(g.question, g.answer) for g in opinion.usable if g.answer is not None]
+    explorer.facts = [facts_of(g.question, explorer.settled(g.question, g.answer)) for g in opinion.usable if g.answer is not None]
     coverage, late = Coverage(), False
     for mutant in mutants:
         verdict = harmless.get(mutant.id)
@@ -604,7 +605,7 @@ def _judge(explorer: Explorer, mutants: list[Mutant], opinion: Opinion, harmless
     return report, findings
 
 
-def _disagreements(opinions: list[Opinion]) -> list[Finding]:
+def _disagreements(explorer: Explorer, opinions: list[Opinion]) -> list[Finding]:
     """The same question, two people, two answers. Then the requirement is unclear, whatever the contract says."""
     said: dict[str, list[tuple[str, Given]]] = {}
     for opinion in opinions:
@@ -613,7 +614,9 @@ def _disagreements(opinions: list[Opinion]) -> list[Finding]:
     findings = []
     for entries in said.values():
         answers = {name: says(g.question, g.answer) for name, g in entries if g.answer is not None}
-        if len(set(answers.values())) > 1:
+        meant = {says(g.question, explorer.settled(g.question, g.answer) if fits(explorer, g.question, g.answer) else g.answer)
+                 for _, g in entries if g.answer is not None}
+        if len(meant) > 1:
             question = entries[0][1].question
             findings.append(Finding("ERROR", "REVIEWERS_DISAGREE", f"{describe(question)}: " + "; ".join(f"{n}: {t}" for n, t in answers.items()),
                                     function=question.function))
@@ -662,7 +665,7 @@ def deck(program: Program, record: Optional[Record] = None, reviewer: str = "", 
     again = [*opinion.against, *opinion.unsure, *opinion.unclear] if opinion is not None else []
     for given in kept:
         assert given.answer is not None
-        explorer.add(given.question, given.answer)
+        explorer.add(given.question, explorer.settled(given.question, given.answer))
     explorer.answered = len(kept)
     explorer.start()
     coverage = explorer.explore(mutants)

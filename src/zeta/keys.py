@@ -17,6 +17,7 @@ The `cryptography` package is only needed here. Without it every signature count
 from __future__ import annotations
 
 import os
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -88,8 +89,9 @@ def valid(public: str, signature: str, domain: bytes, data: bytes) -> bool:
 
 
 def person(name: str) -> str:
-    """Names that look alike to a reader are the same name."""
-    return " ".join(name.split()).casefold()
+    """Names that look alike to a reader are the same name: one person must not count twice because of another keyboard."""
+    visible = "".join(c for c in unicodedata.normalize("NFKC", name) if unicodedata.category(c) != "Cf")
+    return " ".join(unicodedata.normalize("NFKC", visible.casefold()).split())
 
 
 @dataclass(frozen=True)
@@ -129,7 +131,7 @@ def load_signers(path: Path, expected_sha256: str | None = None) -> Signers:
         expect(isinstance(names, dict), f"{role} must be an object")
         roles[role] = {}
         for name, keys in names.items():
-            expect(bool(name.strip()) and person(name) not in roles[role], f"{role}: {name!r} is empty or appears twice")
+            expect(bool(person(name)) and person(name) not in roles[role], f"{role}: {name!r} is empty or appears twice")
             expect(isinstance(keys, list) and bool(keys) and all(
                 isinstance(k, str) and len(k) == 64 and set(k) <= set("0123456789abcdef") for k in keys),
                 f"{role}: {name!r} needs a list of public keys (64 lower-case hexadecimal digits each)")

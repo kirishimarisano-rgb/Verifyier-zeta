@@ -347,3 +347,90 @@ def test_a_number_without_any_limit():
     assert [explorer.agrees(f) for f in scenes.facts_of(limit, answer)] == [True]
     for wrong in (scenes.Answer(True, low=0, high=10**30), scenes.Answer(True, low=None, high=None), scenes.Answer(True, low=1, high=None)):
         assert [explorer.agrees(f) for f in scenes.facts_of(limit, wrong)] == [False]
+
+
+# ---------------------------------------------------------------------------
+# "No limit" means "as far as the system can store the result"
+# ---------------------------------------------------------------------------
+
+PAY = """
+struct Purse { gold: i64, silver: u64 }
+fn pay(mut p: Purse, amount: i64) -> i64
+    requires { p.gold >= 0; amount >= 0; p.gold + amount <= 9223372036854775807; }
+    ensures { p.gold == old(p.gold) + amount; p.silver == old(p.silver); result == p.gold; };"""
+LAST = 2**63 - 1 - 100
+
+
+def pay(*changes: tuple[str, str]) -> Explorer:
+    text = PAY
+    for old, new in changes:
+        assert old in text
+        text = text.replace(old, new)
+    return Explorer(contract_items(load(text)))
+
+
+def unlimited(explorer: Explorer, low=0, gold: int = 100) -> tuple:
+    limit = Limit("pay", {"p": {"gold": gold, "silver": 5}, "amount": 3}, ("amount",))
+    answer = explorer.settled(limit, scenes.Answer(True, low=low, high=None))
+    return answer.high, [explorer.agrees(f) for f in scenes.facts_of(limit, answer)]
+
+
+def test_no_limit_ends_where_the_result_cannot_be_stored():
+    explorer = pay()
+    assert unlimited(explorer) == (LAST, [True])
+    limit = Limit("pay", {"p": {"gold": 100, "silver": 5}, "amount": 3}, ("amount",))
+    assert explorer.reply(limit).high == LAST  # whoever works it out says the same
+    # A limit that is off by one is still noticed, whichever way.
+    assert unlimited(pay(("<= 9223372036854775807", "< 9223372036854775807"))) == (LAST, [False])
+    assert unlimited(pay(("p.gold + amount <= 9223372036854775807; ", ""))) == (LAST, [False])
+
+
+@pytest.mark.parametrize("changes", [
+    [("amount >= 0;", "amount >= 0; amount <= 1000;")],  # a limit of the contract
+    [("amount >= 0;", "amount >= 0; amount <= 2000000000000000;")],
+    # a limit that is repeated in the result: it would be there for numbers of any size
+    [("<= 9223372036854775807", "<= 1000"), ("result == p.gold;", "result == p.gold; p.gold <= 1000;")],
+    [("<= 9223372036854775807", "<= 2000000000000000"), ("result == p.gold;", "result == p.gold; p.gold <= 2000000000000000;")],
+])
+def test_a_limit_with_a_reason_of_its_own_contradicts_no_limit(changes):
+    high, verdict = unlimited(pay(*changes))
+    assert verdict == [False]
+
+
+def test_paying_from_an_empty_purse_is_not_a_matter_of_storage():
+    """`u64` cannot be negative. That is no storage limit: nobody can spend more than there is."""
+    text = """fn spend(silver: u64, amount: u64) -> u64 requires { amount <= silver; } ensures { result == silver - amount; };"""
+    explorer, huge = Explorer(contract_items(load(text))), 3 * 10**15
+    limit = Limit("spend", {"silver": huge, "amount": 3}, ("amount",))
+    answer = explorer.settled(limit, scenes.Answer(True, low=0))
+    assert answer.high is None and [explorer.agrees(f) for f in scenes.facts_of(limit, answer)] == [False]
+
+
+def test_small_types_have_limits_that_people_should_know():
+    text = """fn add(a: u32, b: u32) -> u32 requires { a + b <= 4294967295; } ensures { result == a + b; };"""
+    explorer, limit = Explorer(contract_items(load(text))), Limit("add", {"a": 5, "b": 7}, ("a",))
+    answer = explorer.settled(limit, scenes.Answer(True, low=0))
+    assert answer.high is None and [explorer.agrees(f) for f in scenes.facts_of(limit, answer)] == [False]
+
+
+def test_downwards_too():
+    text = """fn owe(debt: i64, more: i64) -> i64 requires { debt <= 0; more <= 0; debt + more >= -9223372036854775808; } ensures { result == debt + more; };"""
+    explorer, limit = Explorer(contract_items(load(text))), Limit("owe", {"debt": -100, "more": -3}, ("more",))
+    answer = explorer.settled(limit, scenes.Answer(True, high=0))
+    assert answer.low == -(2**63) + 100 and [explorer.agrees(f) for f in scenes.facts_of(limit, answer)] == [True]
+
+
+@pytest.mark.parametrize("text", [
+    # The product overflows, but at an amount that people do pay. They should hear about that limit.
+    """fn micros(n: i64) -> i64 requires { n >= 0; n <= 9223372036854; } ensures { result == n * 1000000; };""",
+    # One value far out has a result again. The contract refuses it without a reason.
+    """fn odd(n: i64) -> i64 requires { n >= 0; n <= 9223372036854775707; }
+       ensures { n != 9223372036854775800 ==> result == n + 100; n == 9223372036854775800 ==> result == 0; };""",
+])
+def test_storage_is_an_excuse_only_where_it_is_the_whole_reason(text):
+    program = load(text)
+    explorer, limit = Explorer(contract_items(program)), Limit(program.items[0].name, {"n": 5}, ("n",))
+    answer = explorer.settled(limit, scenes.Answer(True, low=0))
+    assert answer.high is None and [explorer.agrees(f) for f in scenes.facts_of(limit, answer)] == [False]
+    honest = explorer.reply(limit)
+    assert [explorer.agrees(f) for f in scenes.facts_of(limit, honest)] == [True]

@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "verifyier-zeta"
-version = "0.2.0"
-description = "Zeta v0.1: Mini Rust-like formal verification language frontend, contract auditor, AST anticheat monitor, and Z3 verifier"
+version = "0.3.0"
+description = "Zeta: a small Rust-like verified language whose contracts are reviewed by people who need not read them"
 readme = "HANDOFF.md"
 requires-python = ">=3.12"
 dependencies = [

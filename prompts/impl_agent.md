@@ -57,6 +57,7 @@
 - `/` **向零截斷**，`%` 與被除數同號：`-7 / 2 == -3`，`-7 % 2 == -1`。
 - 可執行程式不會自動轉型：`(x as i64) + y`。窄化要能證明放得下。沒註記的整數 `let` 是 `int`。
 - 比較不能連寫；`==>`、`forall`、`exists` 與 `spec fn` 只能用在合約、`invariant`、`assert`。
+- 卡在 `loop_invariant_…`、`loop_decreases_…`，或迴圈之後的 `postcondition` 時，先執行 `zeta suggest <實作檔> -o <新檔>`。它會補上能證明的不變量，或給你一組讓程式出錯的輸入。後者代表程式寫錯了，不是缺不變量。
 - 每個 `while` 都要有 `decreases`。迴圈裡改過的東西，離開後只剩 `invariant` 記得，**包括陣列長度**。
 - 呼叫函式後只知道它的 `ensures`；輔助函式沒寫 `ensures` 就等於什麼都沒說。
 - 參數與 `let mut` 變數不能遮蔽。陣列沒有 `push`。
