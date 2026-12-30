@@ -43,7 +43,7 @@ def _printable(text: object, limit: int = 2000) -> str:
 def _plugin_config(args: argparse.Namespace) -> PluginConfig | None:
     """The requested plugins, or None for a plain run. Raises PluginConfigError if a request cannot be met."""
     paths = {name: Path(value) if (value := getattr(args, option, None)) is not None else None
-             for name, option in (("cases_path", "cases"), ("receipt_path", "receipt"), ("receipt_md_path", "receipt_md"))}
+             for name, option in (("cases_path", "cases"), ("receipt_path", "receipt"), ("receipt_md_path", "receipt_md"), ("sign_key_path", "sign_key"))}
     reviews = tuple(map(Path, getattr(args, "review", [])))
     review = {"review_paths": reviews, "reviewers": getattr(args, "reviewers", None), "signers_sha256": getattr(args, "signers_sha256", None),
               "signers_path": Path(args.signers) if getattr(args, "signers", None) else None}
@@ -265,6 +265,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     payload = {"command": "verify", "file": str(path), **report.to_dict()}
     if session is not None and report.passed:
         session.run_contract_plugins(prog)
+        session.run_implementation_plugins(prog)
         session.run_external_plugins(prog, {"verify": report.to_dict(), "plugins": session.to_list()})
     elif session is not None:
         session.skip("Not run: zeta verify already failed")
@@ -320,7 +321,7 @@ def _cmd_monitor(args: argparse.Namespace) -> int:
 
 
 def _cmd_people(args: argparse.Namespace) -> int:
-    """`zeta review ...` and `zeta key ...`"""
+    """`zeta review ...`, `zeta receipt ...`, `zeta smt2 ...` and `zeta key ...`"""
     from zeta import review_cli
 
     command = f"{args.subcommand} {args.action}"
@@ -435,6 +436,8 @@ def _add_review_options(group: Any, required: bool = False) -> None:
 
 def _add_people_parsers(sub: Any) -> None:
     review = sub.add_parser("review", help="Let people check a contract without reading it").add_subparsers(dest="action", required=True)
+    receipt = sub.add_parser("receipt", help="Check a signed receipt and the files it is about").add_subparsers(dest="action", required=True)
+    smt2 = sub.add_parser("smt2", help="Proofs in a form that any SMT solver can check").add_subparsers(dest="action", required=True)
     key = sub.add_parser("key", help="Ed25519 keys for reviewers and build systems").add_subparsers(dest="action", required=True)
 
     def command(group: Any, name: str, function: str, text: str) -> argparse.ArgumentParser:
@@ -464,6 +467,20 @@ def _add_people_parsers(sub: Any) -> None:
 
     p = command(review, "show", "show", "Print review records in plain text")
     p.add_argument("files", nargs="+", help="Path to .zeta.review.json files")
+
+    p = command(receipt, "verify", "receipt_verify", "Follow the chain from an artifact back to the people who reviewed its contract")
+    p.add_argument("file", help="Path to the JSON receipt")
+    p.add_argument("--signers", required=True, metavar="FILE", help="Who may review and who may build; get it from somewhere safe")
+    p.add_argument("--signers-sha256", default=None, metavar="HEX", help="Expected fingerprint of the signers file")
+    p.add_argument("--artifact", required=True, metavar="FILE", help="The generated code that is about to be used")
+    for label in ("spec", "lock", "impl"):
+        p.add_argument(f"--{label}", default=None, metavar="FILE", help=f"Also compare the {label} file")
+    p.add_argument("--review", action="append", default=[], metavar="FILE", help="Also check the signatures of these answers (repeatable)")
+    p.add_argument("--sig", default=None, metavar="FILE", help="The signature (default: <receipt>.sig.json)")
+
+    p = command(smt2, "export", "smt2_export", "Write every proof obligation as an SMT-LIB2 file; a solver has to answer `unsat` to each")
+    p.add_argument("file", help="Path to .zeta implementation file")
+    p.add_argument("-o", "--out", required=True, metavar="DIR", help="A directory that does not exist yet or is empty")
 
     p = command(key, "new", "key_new", "Create a private key")
     p.add_argument("file", help="Where to write the private key; never overwrites a file")
@@ -528,6 +545,7 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_plugin_options(p_build, "build")
     p_build.add_argument("--receipt", default=None, metavar="FILE", help="Write a JSON verification receipt here (enables the receipt plugin)")
     p_build.add_argument("--receipt-md", default=None, metavar="FILE", help="Also write the receipt as Markdown")
+    p_build.add_argument("--sign-key", default=None, metavar="FILE", help="Sign the receipt with the build system's private key (<receipt>.sig.json)")
     p_build.set_defaults(func=_cmd_build)
 
     # run-agent (model-agnostic agent dispatch with circuit breaker)

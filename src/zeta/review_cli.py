@@ -1,4 +1,4 @@
-"""`zeta review` and `zeta key`: get answers from people, sign them, and hold them against a contract."""
+"""`zeta review`, `zeta receipt` and `zeta key`: the commands that connect people, contracts and builds."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from typing import Any
 from zeta.anticheat import check_forbidden
 from zeta.ast_nodes import FnDecl, Program
 from zeta.cases import load_cases
-from zeta.keys import Signer, new_key
+from zeta.keys import Signer, load_signers, new_key
 from zeta.parser import parse_source, read_source
 from zeta.registry import PluginConfigError, ReviewError
 from zeta.review import Record, deck, describe, load_record, person, record_text, says, sign
@@ -18,7 +18,7 @@ from zeta.typecheck import typecheck_program
 Reply = tuple[dict[str, Any], list[str], bool]  # payload, lines, passed
 
 
-def _contract(path: Path) -> tuple[Program, str]:
+def _read(path: Path) -> tuple[Program, str]:
     try:
         text = read_source(path)
     except OSError as exc:
@@ -27,6 +27,11 @@ def _contract(path: Path) -> tuple[Program, str]:
     typecheck_program(program)
     if forbidden := check_forbidden(program):
         raise ReviewError(f"{path} contains a forbidden construct: {forbidden[0].message}")
+    return program, text
+
+
+def _contract(path: Path) -> tuple[Program, str]:
+    program, text = _read(path)
     if not any(isinstance(item, FnDecl) for item in program.items):
         raise ReviewError(f"{path} declares no fn, so there is nothing to review")
     return program, text
@@ -117,6 +122,50 @@ def sign_record(args: argparse.Namespace) -> Reply:
         _write(out, record_text([sign(s, signer) if s in unsigned else s for s in record.sessions]), [Path(args.key), *([path] if args.out else [])])
     lines = [f"  signed {len(unsigned)} session(s) of {args.reviewer} with {signer.public}", f"  record: {out}" if unsigned else "  Nothing was left to sign"]
     return {"signed": [s.digest for s in unsigned], "key": signer.public, "out_file": str(out)}, lines, True
+
+
+def receipt_verify(args: argparse.Namespace) -> Reply:
+    from zeta.chain import signature_path, verify_receipt
+
+    path = Path(args.file)
+    signers = load_signers(Path(args.signers), args.signers_sha256)
+    files = {label: Path(value) for label in ("artifact", "spec", "lock", "impl") if (value := getattr(args, label)) is not None}
+    record = load_record([Path(p) for p in args.review]) if args.review else None
+    findings, facts = verify_receipt(path, Path(args.sig) if args.sig else signature_path(path), signers, files, record)
+    lines = [f"  ERROR [{f.rule}]: {f.message}" for f in findings]
+    if not findings:
+        lines = [f"  artifact: {files['artifact']} ({facts['target']}, sha256 {facts['artifact_sha256']})", f"  built and signed by: {facts['builder']}",
+                 f"  contract reviewed by: {', '.join(facts['reviewers'])}"]
+        lines += ["  WARNING: the signers file is only as good as its source; pin it with --signers-sha256"] if args.signers_sha256 is None else []
+    return {"receipt_file": str(path), "signers_sha256": signers.sha256, "checked_files": sorted(files), **facts, "errors": [f.to_dict() for f in findings]}, lines, not findings
+
+
+def smt2_export(args: argparse.Namespace) -> Reply:
+    from zeta.smt2 import NotPrintable, digest, queries
+
+    path, out = Path(args.file), Path(args.out)
+    program, _ = _read(path)
+    if out.exists() and (not out.is_dir() or any(out.iterdir())):
+        raise ReviewError(f"{out} exists and is not an empty directory")
+    try:
+        found = [q for q in queries(program) if q.rule != "requires"]
+    except NotPrintable as exc:
+        raise ReviewError(f"{path}: {exc}") from exc
+    files = []
+    for i, q in enumerate(found, 1):
+        name = f"{i:04d}_{q.fn_name}_{q.rule}_line{q.line}.smt2"
+        # The last script is the complete question. The others are easier variants of it.
+        text = f"; {q.fn_name}, line {q.line}: {q.rule}\n; The proof holds exactly if the answer is unsat.\n(set-info :status unsat)\n{q.scripts[-1]}"
+        files.append((out / name, text))
+    try:
+        out.mkdir(parents=True, exist_ok=True)
+        for target, text in files:
+            target.write_text(text, encoding="utf-8", newline="\n")
+    except OSError as exc:
+        raise ReviewError(f"Cannot write {out}: {exc.strerror or exc}") from exc
+    note = "Nothing is proved by writing these files: every one of them still needs the answer unsat"
+    return ({"file": str(path), "directory": str(out), "obligations": len(files), "smt2_sha256": digest(found), "note": note},
+            [f"  {len(files)} obligation(s) written to {out}", f"  {note}"], True)
 
 
 def key_new(args: argparse.Namespace) -> Reply:

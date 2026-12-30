@@ -38,11 +38,13 @@ BUILTIN_PLUGINS: dict[str, BuiltinPlugin] = {
 # Added in v0.3: they bring in someone or something other than Z3 and the code generator.
 ASSURANCE_PLUGINS: dict[str, BuiltinPlugin] = {
     "human-review": BuiltinPlugin(("audit", "lock", "build"), "zeta.review:human_review", slow=True),
+    "cross-check": BuiltinPlugin(("verify", "build"), "zeta.cross_check:cross_check", slow=True),
 }
 # Execution order, whatever order the command line used. `receipt` has to stay last: it reports the results of all others.
 PLUGINS: dict[str, BuiltinPlugin] = {name: {**BUILTIN_PLUGINS, **ASSURANCE_PLUGINS}[name] for name in (
-    "golden-cases", "frame-check", "ambiguity-check", "human-review", "boundary-guard", "receipt")}
+    "golden-cases", "frame-check", "ambiguity-check", "human-review", "cross-check", "boundary-guard", "receipt")}
 CONTRACT_PLUGINS = ("golden-cases", "frame-check", "ambiguity-check", "human-review")
+IMPLEMENTATION_PLUGINS = ("cross-check",)  # these look at the verified implementation instead of the contract
 PROFILES = ("fast", "deep")
 
 

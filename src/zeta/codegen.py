@@ -738,6 +738,7 @@ def build_verified(
     inputs = [spec_path, lock_path, impl_path]
     outputs = [out_path]
     receipt_path: Optional[Path] = None
+    receipt_signer: Any = None  # keys.Signer
     cases = review = None
     if plugins is not None:
         from zeta.cases import load_cases
@@ -752,6 +753,16 @@ def build_verified(
         if "receipt" in names:
             receipt_path = plugins.receipt_path or out_path.with_name(out_path.name + ".receipt.json")
             outputs += [receipt_path, *([plugins.receipt_md_path] if plugins.receipt_md_path is not None else [])]
+        if plugins.sign_key_path is not None:
+            from zeta.chain import builder_problem, signature_path
+            from zeta.keys import Signer
+
+            assert receipt_path is not None  # guaranteed by PluginConfig.names()
+            receipt_signer = Signer(plugins.sign_key_path)
+            if problem := builder_problem(receipt_signer, review.signers if review is not None else None):
+                return BuildReport(passed=False, target=target, errors=[{"rule": "SIGNING_KEY_REFUSED", "message": problem}])
+            inputs.append(plugins.sign_key_path)
+            outputs.append(signature_path(receipt_path))
     for i, output in enumerate(outputs):
         for source in inputs:
             if _same_file(output, source):
@@ -806,6 +817,7 @@ def build_verified(
         assert mon.specification is not None
         locked_functions = [it.name for it in mon.specification.items if isinstance(it, FnDecl)]
         session.run_contract_plugins(mon.specification)
+        session.run_implementation_plugins(prog)
         if "boundary-guard" in session.names:
             guard = session.run_builtin("boundary-guard", prog, target=target, locked_functions=locked_functions)
             guards = guard.details.get("guards", {})
@@ -848,7 +860,13 @@ def build_verified(
                 verify_report=ver.to_dict(), timeout_ms=timeout_ms)
             if result.passed:
                 document = result.details.pop("receipt")
-                files += [(path, render(document)) for path, render in zip(outputs[1:], (to_json, to_markdown))]
+                files.append((receipt_path, to_json(document)))
+                if plugins is not None and plugins.receipt_md_path is not None:
+                    files.append((plugins.receipt_md_path, to_markdown(document)))
+                if receipt_signer is not None:
+                    from zeta.chain import signature_path, signature_text
+
+                    files.append((signature_path(receipt_path), signature_text(files[1][1], receipt_signer)))
         session.check_inputs()
         if not session.passed:
             return report([_blocked_by_plugin(session)], **results)

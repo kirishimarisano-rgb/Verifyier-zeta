@@ -34,7 +34,7 @@ from zeta.agent import AgentCommandError, build_agent_argv, resolve_program
 from zeta.anticheat import extract_contract_surface
 from zeta.ast_nodes import Program
 from zeta.cases import GoldenCases, load_cases, strict_json
-from zeta.registry import CONTRACT_PLUGINS, PLUGINS, PROFILES, PluginConfigError, plugins_for
+from zeta.registry import CONTRACT_PLUGINS, IMPLEMENTATION_PLUGINS, PLUGINS, PROFILES, PluginConfigError, plugins_for
 from zeta.typecheck import typecheck_program
 
 if TYPE_CHECKING:
@@ -129,6 +129,7 @@ class PluginConfig:
     reviewers: Optional[int] = None
     signers_path: Optional[Path] = None
     signers_sha256: Optional[str] = None
+    sign_key_path: Optional[Path] = None  # signs the receipt
     slow_timeout_ms: int = 600_000  # for plugins that are marked as slow
 
     def limit_ms(self, name: str) -> int:
@@ -166,6 +167,8 @@ class PluginConfig:
             raise PluginConfigError("--reviewers and --signers need the answers of a reviewer: --review <file.zeta.review.json>")
         if self.signers_sha256 is not None and self.signers_path is None:
             raise PluginConfigError("--signers-sha256 needs a signers file: --signers <file>")
+        if self.sign_key_path is not None and "receipt" not in wanted:
+            raise PluginConfigError("--sign-key signs a receipt: add --receipt <file>")
         return [name for name in PLUGINS if name in wanted]
 
     def active(self, command: str) -> bool:
@@ -422,6 +425,11 @@ class PluginSession:
 
     def run_contract_plugins(self, program: Program) -> None:
         for name in CONTRACT_PLUGINS:
+            if name in self.names:
+                self.run_builtin(name, program)
+
+    def run_implementation_plugins(self, program: Program) -> None:
+        for name in IMPLEMENTATION_PLUGINS:
             if name in self.names:
                 self.run_builtin(name, program)
 
