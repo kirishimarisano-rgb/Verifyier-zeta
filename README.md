@@ -175,7 +175,7 @@ src/zeta/
   cli.py         # `zeta` CLI entry point
 docs/            # zeta-lang.md: language cheat sheet, executed by the tests
 examples/        # 5 verified specs, lockfiles, and implementations; golden cases for order_settlement
-benchmarks/      # Reproducible experiments: wrong contracts, attacks, broken tools, missing defences, speed
+benchmarks/      # Reproducible experiments: wrong contracts, attacks, random programs, broken tools, missing defences, speed
 prompts/         # Role prompts: spec interviewer, implementer, security auditor
 tests/           # 558 pytest tests (functional, bug-injection, rustc execution, red-team, plugins)
 ```

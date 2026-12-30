@@ -4,7 +4,7 @@ A copy of each example contract is broken in one place. The original plays the p
 what is wanted. The question is who notices:
 
   v0.2    zeta audit, the deep plugins, the golden cases, and the existing implementation failing to verify
-  review  the questions that zeta review derives from the BROKEN contract, answered as the ORIGINAL demands
+  review  zeta review ask for the BROKEN contract, answered as the ORIGINAL demands, and then zeta review check
 
 Three sets of errors are used, because a tool that only finds the errors it was built for proves little:
 
@@ -12,8 +12,8 @@ Three sets of errors are used, because a tool that only finds the errors it was 
   heldout   random errors from operators that zeta.mutate does not have, one third of them at two places at once
   business  misunderstandings written by hand (business_errors.json)
 
-The simulated person is as lenient as possible: they object only if an answer is definitely wrong for them, not
-if the contract merely promises something else that they could live with.
+The simulated person knows what is wanted and nothing else. "Harmless" are contracts that are stricter than the original:
+whoever keeps them also keeps the original.
 
     python benchmarks/contract_errors.py                    a sample, about one minute
     python benchmarks/contract_errors.py --full -o out.json everything (about an hour on 12 cores)
@@ -29,7 +29,6 @@ import os
 import random
 import sys
 import time
-from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Iterator, Optional
@@ -47,7 +46,8 @@ from zeta.mutate import _finish, contract_items, edit_mutants, gap_mutants, inne
 from zeta.parser import parse_source  # noqa: E402
 from zeta.plugins import Budget, PluginContext  # noqa: E402
 from zeta.pretty import format_expr  # noqa: E402
-from zeta.scenes import Explorer, near_misses  # noqa: E402
+from zeta.review import Record, check, deck, make_session  # noqa: E402
+from zeta.scenes import Explorer  # noqa: E402
 from zeta.typecheck import TypeCheckError, typecheck_program  # noqa: E402
 from zeta.verifier import verify_program  # noqa: E402
 
@@ -175,14 +175,12 @@ def transplant(name: str, broken: list[Item]) -> Program:
 
 
 def review(original: list[Item], broken: list[Item]) -> dict[str, Any]:
-    explorer = Explorer(broken)
-    explorer.start()
-    mutants = near_misses(broken)
-    coverage = explorer.explore(mutants)
-    chosen = explorer.smallest_set(mutants, coverage)
-    person = Explorer(original)
-    objections = [explorer.questions[i].to_dict()["kind"] for i in chosen if any(person.agrees(f) is False for f in explorer.facts[i])]
-    return {"questions": len(chosen), "objections": Counter(objections), "undecided": len(coverage.undecided)}
+    """What happens in real life: a page is made for the broken contract, a person fills it in, the answers are checked."""
+    program, person = Program(list(broken)), Explorer(original)
+    asked = deck(program)
+    session = make_session("Ideal", asked.contract_sha256, [(q, person.reply(q)) for q in asked.questions])
+    errors = {f.rule for f in check(program, Record((session,))).findings if f.severity == "ERROR"}
+    return {"questions": len(asked.questions), "rules": sorted(errors)}
 
 
 def relation(original: list[Item], broken: list[Item]) -> str:
@@ -215,7 +213,7 @@ def examine(job: tuple[str, str, str, list[Item], frozenset[str]]) -> dict[str, 
         try:
             row["review"] = review(original, broken)
         except TypeCheckError as exc:
-            row["review"] = {"questions": 0, "objections": {"typecheck": 1}, "undecided": 0, "note": str(exc)[:200]}
+            row["review"] = {"questions": 0, "rules": ["TYPE_ERROR"], "note": str(exc)[:200]}
     row["seconds"] = round(time.monotonic() - start, 1)
     return row
 
@@ -224,7 +222,7 @@ def _child(job: Any, pipe: Any) -> None:
     pipe.send(examine(job))
 
 
-def isolated(job: tuple[str, str, str, list[Item], frozenset[str]], limit_s: int = 600) -> dict[str, Any]:
+def isolated(job: tuple[str, str, str, list[Item], frozenset[str]], limit_s: int = 1200) -> dict[str, Any]:
     """One process per contract: a crash or a hang inside a solver must not take other results with it."""
     receive, send = multiprocessing.Pipe(duplex=False)
     process = multiprocessing.Process(target=_child, args=(job, send), daemon=True)
@@ -245,24 +243,21 @@ def isolated(job: tuple[str, str, str, list[Item], frozenset[str]], limit_s: int
 
 
 def summary(rows: list[dict[str, Any]]) -> str:
-    lines = ["| set | contract | wrong contracts | noticed by v0.2 | noticed only by the old implementation | silent in v0.2 | silent with review | of these harmless | questions (median) |",
-             "|---|---|---|---|---|---|---|---|---|"]
+    lines = ["| set | contract | wrong contracts | noticed by v0.2 | noticed only by the old implementation | silent in v0.2 | an answer contradicts it | only left open | silent with review | of these harmless | questions (median) |",
+             "|---|---|---|---|---|---|---|---|---|---|---|"]
     groups = sorted({(r["set"], r["example"]) for r in rows}, key=lambda g: (("near", "heldout", "business").index(g[0]), EXAMPLES.index(g[1])))
     for group in [*groups, *((s, "all") for s in dict.fromkeys(g[0] for g in groups))]:
         mine = [r for r in rows if r["set"] == group[0] and group[1] in ("all", r["example"]) and r["relation"] in ("wrong", "safe")]
         early = [r for r in mine if set(r["v02"]) - {"old implementation"}]
         late = [r for r in mine if r["v02"] == ["old implementation"]]
         silent = [r for r in mine if not r["v02"]]
-        contract_checks_silent = [r for r in mine if not set(r["v02"]) - {"old implementation"}]
-        missed = [r for r in contract_checks_silent if not noticed(r)]
+        missed = [r for r in mine if not r["review"]["rules"] and not set(r["v02"]) - {"old implementation"}]
+        objected = [r for r in mine if set(r["review"]["rules"]) & {"REVIEW_DISAGREES", "TYPE_ERROR"}]
+        open_ = [r for r in mine if r["review"]["rules"] and r not in objected]
         counts = sorted(r["review"]["questions"] for r in mine)
-        lines.append(f"| {group[0]} | {group[1]} | {len(mine)} | {len(early)} | {len(late)} | {len(silent)} | {len(missed)} | "
+        lines.append(f"| {group[0]} | {group[1]} | {len(mine)} | {len(early)} | {len(late)} | {len(silent)} | {len(objected)} | {len(open_)} | {len(missed)} | "
                      f"{sum(r['relation'] == 'safe' for r in missed)} | {counts[len(counts) // 2] if counts else 0} |")
     return "\n".join(lines)
-
-
-def noticed(row: dict[str, Any]) -> bool:
-    return bool(row["review"]["objections"]) or row["review"]["undecided"] > 0
 
 
 def main() -> int:
@@ -304,7 +299,7 @@ def main() -> int:
     for r in rows:
         if "failed" in r:
             print(f"NO RESULT ({r['failed']}) {r['example']} [{r['set']}] {r['error'][:300]}")
-        elif r["relation"] != "same" and not set(r["v02"]) - {"old implementation"} and not noticed(r):
+        elif r["relation"] != "same" and not set(r["v02"]) - {"old implementation"} and not r["review"]["rules"]:
             print(f"MISSED ({r['relation']}) {r['example']} [{r['set']}] {r['error'][:400]}")
     print(f"{time.monotonic() - start:.0f}s")
     return 0

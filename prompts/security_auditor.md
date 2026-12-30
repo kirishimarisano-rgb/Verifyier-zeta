@@ -53,7 +53,7 @@ Report only what you reproduced, with the input, the command and the observed ou
 10. **Question Engine (`src/zeta/mutate.py`, `scenes.py`, `interp.py`)** — it claims that every near miss is ruled out by an answer or proved to mean the same:
    - Find a wrong contract that a truthful, complete reviewer approves. `benchmarks/contract_errors.py` lists the kinds of mistakes that were tried; look for kinds that are missing there, above all things a contract never mentions.
    - Is a near miss ever called harmless although it is not (`equivalent`, `undefined`)? That verdict rests on Z3 alone.
-   - Do the reference interpreter and Z3 ever disagree about the same clause?
+   - Do the reference interpreter and Z3 ever disagree about the same clause? `benchmarks/fuzz_same_meaning.py` and `fuzz_prover.py` look for this in small random programs. Which language features, large numbers or long arrays do they never produce?
    - Does a page, a file name, the order of options or the choice of repeated questions tell the reviewer what the contract says?
 11. **Review Records (`src/zeta/review.py`, `review_page.*`, `keys.py`)**:
    - Can any record, however malformed, turn a failing contract into a passing one: missing parts, answers about another interface, `follows` cycles, the same session in two files, names that only look different?
