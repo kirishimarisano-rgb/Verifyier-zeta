@@ -321,10 +321,10 @@ def _cmd_monitor(args: argparse.Namespace) -> int:
 
 
 def _cmd_people(args: argparse.Namespace) -> int:
-    """`zeta review ...`, `zeta receipt ...`, `zeta smt2 ...` and `zeta key ...`"""
+    """`zeta review ...`, `zeta receipt ...`, `zeta smt2 ...`, `zeta key ...` and `zeta suggest`"""
     from zeta import review_cli
 
-    command = f"{args.subcommand} {args.action}"
+    command = " ".join((args.subcommand, *([args.action] if "action" in args else [])))
     try:
         payload, lines, passed = getattr(review_cli, args.reply)(args)
     except (LexError, ParseError, TypeCheckError) as exc:
@@ -445,6 +445,12 @@ def _add_people_parsers(sub: Any) -> None:
         parser.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit structured JSON output")
         parser.set_defaults(func=_cmd_people, reply=function)
         return parser
+
+    p = command(sub, "suggest", "suggest", "Guess loop invariants and measures, and keep those that Z3 can prove")
+    p.add_argument("file", help="Path to .zeta file")
+    p.add_argument("-o", "--out", default=None, help="Write the program with the suggestions to this new file, if it verifies")
+    p.add_argument("--timeout-ms", type=_positive_int, default=5000, help="Per-obligation Z3 timeout in ms")
+    p.add_argument("--limit-ms", type=_positive_int, default=120_000, help="Time limit for the whole search in ms (default: 2 minutes)")
 
     p = command(review, "ask", "ask", "Write a page with the questions one reviewer has to answer")
     p.add_argument("file", help="Path to .zeta.spec file")

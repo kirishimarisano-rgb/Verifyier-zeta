@@ -1,4 +1,4 @@
-"""`zeta review`, `zeta receipt` and `zeta key`: the commands that connect people, contracts and builds."""
+"""`zeta review`, `zeta receipt`, `zeta smt2`, `zeta key` and `zeta suggest`: everything around the proof itself."""
 
 from __future__ import annotations
 
@@ -252,3 +252,42 @@ def key_new(args: argparse.Namespace) -> Reply:
 def key_show(args: argparse.Namespace) -> Reply:
     public = Signer(Path(args.file)).public
     return {"key": public}, [f"  public key: {public}"], True
+
+
+def suggest(args: argparse.Namespace) -> Reply:
+    from zeta.suggest import SuggestionError, insert
+    from zeta.suggest import suggest as search
+
+    path = Path(args.file)
+    program, text = _read(path)
+    result = search(program, limit_s=args.limit_ms / 1000, timeout_ms=args.timeout_ms)
+    payload: dict[str, Any] = {
+        "file": str(path), "guesses": result.guesses, "verified": result.verified,
+        "loops": [{"function": h.function, "line": h.line, "invariants": h.invariants, "decreases": h.decreases} for h in result.loops],
+        "bugs": [{"function": name, "input": inputs, "rule": fault.rule, "message": str(fault)} for name, inputs, fault in result.bugs],
+        "unproved": [f.to_dict() for f in result.failures]}
+    lines = []
+    for name, inputs, fault in result.bugs:
+        lines.append(f"  fn {name} is wrong, no invariant can help: {fault.rule}: {fault}")
+        lines.append(f"    for example with {', '.join(f'{k} = {_short(v)}' for k, v in inputs.items()) or 'no input'}")
+    for h in result.loops:
+        lines.append(f"  fn {h.function}, loop on line {h.line}:")
+        lines += [f"    invariant {{ {text}; }}" for text in h.invariants]
+        lines += [f"    decreases {{ {h.decreases} }}"] if h.decreases else []
+    for f in [f for f in result.failures if f.fn_name not in {name for name, _, _ in result.bugs}][:5]:
+        lines.append(f"  still not proved: fn {f.fn_name}, {f.rule}" + (f" at line {f.line}" if f.line > 0 else ""))
+    if result.verified and not result.loops:
+        lines.append("  Nothing is missing: the program verifies as it is")
+    elif result.verified:
+        lines.append("  With these lines, the program verifies")
+        if args.out:
+            try:
+                changed = insert(text, result)
+            except SuggestionError as exc:
+                return payload, [*lines, f"  {exc}"], False
+            _write(Path(args.out), changed, [path])
+            payload["out_file"] = str(args.out)
+            lines.append(f"  program: {args.out}")
+    elif not result.bugs:
+        lines.append("  No proof was found. The lines above hold, but more is needed, or the program is wrong in a rare case")
+    return payload, lines, result.verified

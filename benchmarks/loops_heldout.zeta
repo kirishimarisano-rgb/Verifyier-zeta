@@ -1,0 +1,154 @@
+// More correct programs without loop invariants. Written after `zeta suggest` was finished and never used to improve it.
+
+struct Item { price: int, count: int, sold: bool }
+struct Queue { slots: Array<i64>, used: int, dropped: int }
+
+fn count_equal_neighbours(a: Array<i64>) -> int
+    ensures { result >= 0; len(a) > 0 ==> result < len(a); len(a) == 0 ==> result == 0; }
+{
+    let mut i: int = 1;
+    let mut n: int = 0;
+    while i < len(a) { if a[i] == a[i - 1] { n = n + 1; } i = i + 1; }
+    return n;
+}
+
+fn power(base: int, n: int) -> int
+    requires { base >= 1; n >= 0; }
+    ensures { result >= 1; }
+{
+    let mut left: int = n;
+    let mut p: int = 1;
+    while left > 0 { p = p * base; left = left - 1; }
+    return p;
+}
+
+fn divide(n: int, d: int, mut rest: int) -> int
+    requires { n >= 0; d > 0; }
+    ensures { n == d * result + rest; 0 <= rest; rest < d; }
+{
+    let mut q: int = 0;
+    rest = n;
+    while rest >= d { rest = rest - d; q = q + 1; }
+    return q;
+}
+
+fn is_palindrome(a: Array<i64>) -> bool
+    ensures { result ==> forall |k: int| 0 <= k && k < len(a) ==> a[k] == a[len(a) - 1 - k]; }
+{
+    let mut lo: int = 0;
+    let mut hi: int = len(a) - 1;
+    while lo < hi { if a[lo] != a[hi] { return false; } lo = lo + 1; hi = hi - 1; }
+    return true;
+}
+
+fn shift_left(mut a: Array<i64>)
+    requires { len(a) > 0; }
+    ensures { len(a) == len(old(a)); forall |k: int| 0 <= k && k < len(a) - 1 ==> a[k] == old(a)[k + 1]; }
+{
+    let mut i: int = 0;
+    while i < len(a) - 1 { a[i] = a[i + 1]; i = i + 1; }
+}
+
+fn merge_max(a: Array<i64>, b: Array<i64>, mut out: Array<i64>)
+    requires { len(a) == len(b); len(b) == len(out); }
+    ensures { len(out) == len(old(out)); forall |k: int| 0 <= k && k < len(out) ==> out[k] >= a[k] && out[k] >= b[k]; }
+{
+    let mut i: int = 0;
+    while i < len(out) { if a[i] > b[i] { out[i] = a[i]; } else { out[i] = b[i]; } i = i + 1; }
+}
+
+fn total_count(items: Array<Item>) -> int
+    requires { forall |k: int| 0 <= k && k < len(items) ==> items[k].count >= 0; }
+    ensures { result >= 0; }
+{
+    let mut sum: int = 0;
+    let mut i: int = 0;
+    while i < len(items) { sum = sum + items[i].count; i = i + 1; }
+    return sum;
+}
+
+fn sell_all(mut items: Array<Item>)
+    ensures { len(items) == len(old(items)); forall |k: int| 0 <= k && k < len(items) ==> items[k].sold && items[k].price == old(items)[k].price; }
+{
+    let mut i: int = len(items);
+    while i > 0 { i = i - 1; items[i].sold = true; }
+}
+
+fn drain(mut q: Queue, n: int)
+    requires { 0 <= q.used; q.used <= len(q.slots); 0 <= n; q.dropped >= 0; }
+    ensures { 0 <= q.used; q.used + q.dropped == old(q.used) + old(q.dropped); q.used == 0 || q.dropped == old(q.dropped) + n; }
+{
+    let mut i: int = 0;
+    while i < n && q.used > 0 { q.used = q.used - 1; q.dropped = q.dropped + 1; i = i + 1; }
+}
+
+fn last_index_of(a: Array<i64>, x: i64) -> int
+    ensures { result >= -1; result < len(a); result >= 0 ==> a[result] == x; forall |k: int| result < k && k < len(a) ==> a[k] != x; }
+{
+    let mut found: int = -1;
+    let mut i: int = 0;
+    while i < len(a) { if a[i] == x { found = i; } i = i + 1; }
+    return found;
+}
+
+fn has_duplicate_of_first(a: Array<i64>) -> bool
+    requires { len(a) > 0; }
+    ensures { result == (exists |k: int| 1 <= k && k < len(a) && a[k] == a[0]); }
+{
+    let mut found: bool = false;
+    let mut i: int = 1;
+    while i < len(a) { if a[i] == a[0] { found = true; } i = i + 1; }
+    return found;
+}
+
+fn zeros_to(mut a: Array<i64>, stop: int)
+    requires { 0 <= stop; stop <= len(a); }
+    ensures {
+        len(a) == len(old(a));
+        forall |k: int| 0 <= k && k < stop ==> a[k] == 0;
+        forall |k: int| stop <= k && k < len(a) ==> a[k] == old(a)[k];
+    }
+{
+    let mut i: int = stop;
+    while i > 0 { i = i - 1; a[i] = 0; }
+}
+
+fn round_up(n: int, step: int) -> int
+    requires { n >= 0; step > 0; }
+    ensures { result >= n; result < n + step; result % step == 0; }
+{
+    let mut r: int = 0;
+    while r < n { r = r + step; }
+    return r;
+}
+
+fn selection_sort(mut a: Array<i64>)
+    ensures { len(a) == len(old(a)); forall |i: int, j: int| 0 <= i && i <= j && j < len(a) ==> a[i] <= a[j]; }
+{
+    let mut x: int = 0;
+    while x < len(a) {
+        let mut best: int = x;
+        let mut y: int = x + 1;
+        while y < len(a) { if a[y] < a[best] { best = y; } y = y + 1; }
+        let t: i64 = a[x];
+        a[x] = a[best];
+        a[best] = t;
+        x = x + 1;
+    }
+}
+
+fn split_by(mut a: Array<i64>, pivot: i64) -> int
+    ensures {
+        len(a) == len(old(a)); 0 <= result; result <= len(a);
+        forall |k: int| 0 <= k && k < result ==> a[k] < pivot;
+        forall |k: int| result <= k && k < len(a) ==> a[k] >= pivot;
+    }
+{
+    let mut lo: int = 0;
+    let mut i: int = 0;
+    while i < len(a) {
+        if a[i] < pivot { let t: i64 = a[i]; a[i] = a[lo]; a[lo] = t; lo = lo + 1; }
+        i = i + 1;
+    }
+    return lo;
+}

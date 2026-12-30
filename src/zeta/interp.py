@@ -138,6 +138,7 @@ class Interpreter:
     """Evaluates one typechecked program. `fuel` bounds the number of steps of each public call."""
 
     def __init__(self, items: Iterable[object], fuel: int = DEFAULT_FUEL) -> None:
+        self.at_loop: Any = None  # called as at_loop(statement, frame, first) each time a loop condition is about to be tested
         items = list(items)
         self.structs = {it.name: it for it in items if isinstance(it, StructDecl)}
         self.spec_fns = {it.name: it for it in items if isinstance(it, SpecFnDecl)}
@@ -400,7 +401,13 @@ class _Frame:
     def loop(self, s: WhileStmt) -> None:
         if self.check:
             self.owner._clauses(s.invariants, self.env, self.old, "loop_invariant_entry")
-        while self.branch(s):
+        first = True
+        while True:
+            if self.owner.at_loop is not None:
+                self.owner.at_loop(s, self, first)
+            first = False
+            if not self.branch(s):
+                break
             before = self.measure(s)
             self.block(s.body)
             if self.check:

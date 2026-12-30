@@ -1,0 +1,328 @@
+// Correct programs without loop invariants, for benchmarks/invariants.py. Each has a contract that needs some.
+// `zeta suggest` was improved until it could do all of these. For numbers about new code see loops_heldout.zeta.
+
+struct Stack { items: Array<i64>, top: int }
+
+fn count_above(a: Array<i64>, limit: i64) -> int
+    ensures { result >= 0; result <= len(a); }
+{
+    let mut i: int = 0;
+    let mut n: int = 0;
+    while i < len(a) { if a[i] > limit { n = n + 1; } i = i + 1; }
+    return n;
+}
+
+fn largest(a: Array<i64>) -> i64
+    requires { len(a) > 0; }
+    ensures { forall |k: int| 0 <= k && k < len(a) ==> a[k] <= result; }
+{
+    let mut best: i64 = a[0];
+    let mut i: int = 1;
+    while i < len(a) { if a[i] > best { best = a[i]; } i = i + 1; }
+    return best;
+}
+
+fn index_of_largest(a: Array<i64>) -> int
+    requires { len(a) > 0; }
+    ensures { 0 <= result; result < len(a); forall |k: int| 0 <= k && k < len(a) ==> a[k] <= a[result]; }
+{
+    let mut best: int = 0;
+    let mut i: int = 1;
+    while i < len(a) { if a[i] > a[best] { best = i; } i = i + 1; }
+    return best;
+}
+
+fn cap_all(mut a: Array<i64>, limit: i64)
+    ensures { len(a) == len(old(a)); forall |k: int| 0 <= k && k < len(a) ==> a[k] <= limit; }
+{
+    let mut i: int = 0;
+    while i < len(a) { if a[i] > limit { a[i] = limit; } i = i + 1; }
+}
+
+fn fill(mut a: Array<i64>, from: int, value: i64)
+    requires { 0 <= from; from <= len(a); }
+    ensures {
+        len(a) == len(old(a));
+        forall |k: int| from <= k && k < len(a) ==> a[k] == value;
+        forall |k: int| 0 <= k && k < from ==> a[k] == old(a)[k];
+    }
+{
+    let mut i: int = from;
+    while i < len(a) { a[i] = value; i = i + 1; }
+}
+
+fn negate_all(mut a: Array<i64>)
+    requires { forall |k: int| 0 <= k && k < len(a) ==> a[k] > -1000; }
+    ensures { len(a) == len(old(a)); forall |k: int| 0 <= k && k < len(a) ==> a[k] == 0 - old(a)[k]; }
+{
+    let mut i: int = 0;
+    while i < len(a) { a[i] = 0 - a[i]; i = i + 1; }
+}
+
+fn contains(a: Array<i64>, x: i64) -> bool
+    ensures { result == (exists |k: int| 0 <= k && k < len(a) && a[k] == x); }
+{
+    let mut i: int = 0;
+    while i < len(a) { if a[i] == x { return true; } i = i + 1; }
+    return false;
+}
+
+fn find_from_the_end(a: Array<i64>, x: i64) -> int
+    ensures { result >= -1; result < len(a); result >= 0 ==> a[result] == x; forall |k: int| result < k && k < len(a) ==> a[k] != x; }
+{
+    let mut i: int = len(a) - 1;
+    while i >= 0 { if a[i] == x { return i; } i = i - 1; }
+    return -1;
+}
+
+fn is_ascending(a: Array<i64>) -> bool
+    ensures { result ==> forall |k: int| 1 <= k && k < len(a) ==> a[k - 1] <= a[k]; }
+{
+    let mut i: int = 1;
+    while i < len(a) { if a[i - 1] > a[i] { return false; } i = i + 1; }
+    return true;
+}
+
+fn same_items(a: Array<i64>, b: Array<i64>) -> bool
+    ensures { result == (len(a) == len(b) && (forall |k: int| 0 <= k && k < len(a) ==> a[k] == b[k])); }
+{
+    if len(a) != len(b) { return false; }
+    let mut i: int = 0;
+    while i < len(a) { if a[i] != b[i] { return false; } i = i + 1; }
+    return true;
+}
+
+fn halve(n: int) -> int
+    requires { n >= 0; }
+    ensures { 2 * result <= n; n < 2 * result + 2; }
+{
+    let mut left: int = n;
+    let mut half: int = 0;
+    while left >= 2 { left = left - 2; half = half + 1; }
+    return half;
+}
+
+fn multiply(a: int, b: int) -> int
+    requires { b >= 0; }
+    ensures { result == a * b; }
+{
+    let mut i: int = 0;
+    let mut sum: int = 0;
+    while i < b { sum = sum + a; i = i + 1; }
+    return sum;
+}
+
+fn move_over(mut source: int, mut target: int)
+    requires { source >= 0; target >= 0; }
+    ensures { source == 0; target == old(source) + old(target); }
+{
+    while source > 0 { source = source - 1; target = target + 1; }
+}
+
+fn pop_all(mut s: Stack)
+    requires { 0 <= s.top; s.top <= len(s.items); }
+    ensures { s.top == 0; len(s.items) == len(old(s.items)); }
+{
+    while s.top > 0 { s.top = s.top - 1; }
+}
+
+fn lower_bound(a: Array<i64>, x: i64) -> int
+    requires { forall |i: int, j: int| 0 <= i && i <= j && j < len(a) ==> a[i] <= a[j]; }
+    ensures {
+        0 <= result; result <= len(a);
+        forall |k: int| 0 <= k && k < result ==> a[k] < x;
+        forall |k: int| result <= k && k < len(a) ==> x <= a[k];
+    }
+{
+    let mut lo: int = 0;
+    let mut hi: int = len(a);
+    while lo < hi { let mid: int = lo + (hi - lo) / 2; if a[mid] < x { lo = mid + 1; } else { hi = mid; } }
+    return lo;
+}
+
+fn any_pair_equal(a: Array<i64>) -> bool
+    ensures { !result ==> forall |i: int, j: int| 0 <= i && i < j && j < len(a) ==> a[i] != a[j]; }
+{
+    let mut x: int = 0;
+    while x < len(a) {
+        let mut y: int = x + 1;
+        while y < len(a) { if a[x] == a[y] { return true; } y = y + 1; }
+        x = x + 1;
+    }
+    return false;
+}
+
+struct Account { id: i64, balance: int, frozen: bool }
+
+fn clamp_all(mut a: Array<i64>, low: i64, high: i64)
+    requires { low <= high; }
+    ensures { len(a) == len(old(a)); forall |k: int| 0 <= k && k < len(a) ==> low <= a[k] && a[k] <= high; }
+{
+    let mut i: int = 0;
+    while i < len(a) {
+        if a[i] < low { a[i] = low; }
+        if a[i] > high { a[i] = high; }
+        i = i + 1;
+    }
+}
+
+fn reverse(mut a: Array<i64>)
+    ensures { len(a) == len(old(a)); forall |k: int| 0 <= k && k < len(a) ==> a[k] == old(a)[len(a) - 1 - k]; }
+{
+    let mut i: int = 0;
+    while i < len(a) / 2 {
+        let t: i64 = a[i];
+        a[i] = a[len(a) - 1 - i];
+        a[len(a) - 1 - i] = t;
+        i = i + 1;
+    }
+}
+
+fn root(n: int) -> int
+    requires { n >= 0; }
+    ensures { 0 <= result; result * result <= n; n < (result + 1) * (result + 1); }
+{
+    let mut r: int = 0;
+    while (r + 1) * (r + 1) <= n { r = r + 1; }
+    return r;
+}
+
+fn remainder(n: int, d: int) -> int
+    requires { n >= 0; d > 0; }
+    ensures { 0 <= result; result < d; }
+{
+    let mut r: int = n;
+    while r >= d { r = r - d; }
+    return r;
+}
+
+fn find_account(accounts: Array<Account>, id: i64) -> int
+    ensures {
+        result >= -1; result < len(accounts);
+        result >= 0 ==> accounts[result].id == id;
+        result == -1 ==> forall |k: int| 0 <= k && k < len(accounts) ==> accounts[k].id != id;
+    }
+{
+    let mut i: int = 0;
+    let mut found: int = -1;
+    while i < len(accounts) && found == -1 {
+        if accounts[i].id == id { found = i; }
+        i = i + 1;
+    }
+    return found;
+}
+
+fn freeze_debtors(mut accounts: Array<Account>)
+    ensures {
+        len(accounts) == len(old(accounts));
+        forall |k: int| 0 <= k && k < len(accounts) && old(accounts)[k].balance < 0 ==> accounts[k].frozen;
+        forall |k: int| 0 <= k && k < len(accounts) ==> accounts[k].balance == old(accounts)[k].balance;
+    }
+{
+    let mut i: int = 0;
+    while i < len(accounts) {
+        if accounts[i].balance < 0 { accounts[i].frozen = true; }
+        i = i + 1;
+    }
+}
+
+fn copy_into(source: Array<i64>, mut target: Array<i64>)
+    requires { len(source) <= len(target); }
+    ensures {
+        len(target) == len(old(target));
+        forall |k: int| 0 <= k && k < len(source) ==> target[k] == source[k];
+        forall |k: int| len(source) <= k && k < len(target) ==> target[k] == old(target)[k];
+    }
+{
+    let mut i: int = 0;
+    while i < len(source) { target[i] = source[i]; i = i + 1; }
+}
+
+fn all_positive(a: Array<i64>) -> bool
+    ensures { result == (forall |k: int| 0 <= k && k < len(a) ==> a[k] > 0); }
+{
+    let mut good: bool = true;
+    let mut i: int = 0;
+    while i < len(a) { if a[i] <= 0 { good = false; } i = i + 1; }
+    return good;
+}
+
+fn smallest_and_largest(a: Array<i64>, mut low: i64, mut high: i64)
+    requires { len(a) > 0; }
+    ensures { forall |k: int| 0 <= k && k < len(a) ==> low <= a[k] && a[k] <= high; }
+{
+    low = a[0];
+    high = a[0];
+    let mut i: int = 1;
+    while i < len(a) {
+        if a[i] < low { low = a[i]; }
+        if a[i] > high { high = a[i]; }
+        i = i + 1;
+    }
+}
+
+fn triangle(n: int) -> int
+    requires { n >= 0; }
+    ensures { 2 * result == n * (n + 1); }
+{
+    let mut i: int = 0;
+    let mut sum: int = 0;
+    while i < n { i = i + 1; sum = sum + i; }
+    return sum;
+}
+
+fn clear_twice(mut a: Array<i64>, mut b: Array<i64>)
+    ensures {
+        len(a) == len(old(a)); len(b) == len(old(b));
+        forall |k: int| 0 <= k && k < len(a) ==> a[k] == 0;
+        forall |k: int| 0 <= k && k < len(b) ==> b[k] == 0;
+    }
+{
+    let mut i: int = 0;
+    while i < len(a) { a[i] = 0; i = i + 1; }
+    let mut j: int = 0;
+    while j < len(b) { b[j] = 0; j = j + 1; }
+}
+
+fn first_descent(a: Array<i64>) -> int
+    requires { len(a) > 0; }
+    ensures { 1 <= result; result <= len(a); forall |k: int| 1 <= k && k < result ==> a[k - 1] <= a[k]; result < len(a) ==> a[result - 1] > a[result]; }
+{
+    let mut i: int = 1;
+    while i < len(a) && a[i - 1] <= a[i] { i = i + 1; }
+    return i;
+}
+
+fn bubble_once(mut a: Array<i64>)
+    requires { len(a) > 0; }
+    ensures { len(a) == len(old(a)); forall |k: int| 0 <= k && k < len(a) ==> a[k] <= a[len(a) - 1]; }
+{
+    let mut i: int = 1;
+    while i < len(a) {
+        if a[i - 1] > a[i] { let t: i64 = a[i]; a[i] = a[i - 1]; a[i - 1] = t; }
+        i = i + 1;
+    }
+}
+
+fn sort(mut a: Array<i64>)
+    ensures { len(a) == len(old(a)); forall |i: int, j: int| 0 <= i && i <= j && j < len(a) ==> a[i] <= a[j]; }
+{
+    let mut x: int = 0;
+    while x < len(a) {
+        let mut y: int = x + 1;
+        while y < len(a) {
+            if a[y] < a[x] { let t: i64 = a[x]; a[x] = a[y]; a[y] = t; }
+            y = y + 1;
+        }
+        x = x + 1;
+    }
+}
+
+fn pay_in_installments(mut debt: int, mut paid: int, rate: int)
+    requires { debt >= 0; paid >= 0; rate > 0; }
+    ensures { debt == 0; paid == old(paid) + old(debt); }
+{
+    while debt > 0 {
+        if debt < rate { paid = paid + debt; debt = 0; } else { paid = paid + rate; debt = debt - rate; }
+    }
+}
