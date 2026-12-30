@@ -207,6 +207,46 @@ fn clamp(x: i64, top: i64) -> i64
 """
 
 
+@pytest.mark.parametrize("right, wrong", [
+    # Found by the benchmark in contracts whose review had no objection although they were wrong.
+    ("", "requires { door.locked; }"),  # every question was about locked doors, so nobody noticed the restriction
+    ("ensures { result == (role >= 2 && action == 0); }", "ensures { result == (role >= 2); }"),  # no question changed the action
+    ("ensures { result == may(role, action); }", "ensures { result == (role >= 1 || may(role, action)); }"),
+    ("ensures { result == door.locked; }", "ensures { result == true; }"),
+    ("ensures { result == (role >= 2 || door.locked); }", "ensures { result == (role >= 2 || door.locked || action == 1); }"),
+])
+def test_a_contract_that_ignores_something_is_noticed(right, wrong):
+    head = """struct Door { locked: bool, id: i64 }
+        spec fn may(role: u32, action: u32) -> bool { action == 0 && role >= 1 || action == 1 && role >= 2 }
+        fn enter(door: Door, role: u32, action: u32) -> bool requires { role <= 3; action <= 1; } """
+    explorer = Explorer(contract_items(load(head + wrong + ";")))
+    coverage = explorer.explore(near_misses(explorer.items))
+    assert not coverage.undecided
+    chosen = explorer.smallest_set(near_misses(explorer.items), coverage)
+    person = Explorer(contract_items(load(head + right + ";")))
+    assert any(person.agrees(f) is False for i in chosen for f in explorer.facts[i])
+
+
+def test_a_contract_that_permits_no_outcome_is_shown_to_people():
+    """Nothing the person says can agree with it. Without such a question the review would only be incomplete, and nobody would know why."""
+    source = "fn buy(mut n: i64, price: i64) -> bool requires { n >= 0; n <= 9; price >= 1; price <= 9; } ensures { n == old(n); result ==> n == old(n) - price; result == (old(n) >= price); };"
+    explorer, _, coverage = explored(source)
+    impossible = [q for q, facts in zip(explorer.questions, explorer.facts) if isinstance(q, Case) and len(facts) == 1 and facts[0].says]
+    assert impossible and all(q.inputs["n"] >= q.inputs["price"] for q in impossible)
+
+
+def test_quantifiers_whose_body_does_not_depend_on_the_bound_variable():
+    clauses = {"forall |i: int| true": True, "forall |i: int| false": False, "exists |i: int| true": True, "exists |i: int| i > 0 && false": False,
+               "forall |i: int| false ==> a[i] == 0": True, "forall |i: int| false && a[i] == 0": False, "forall |i: int| i < 0 && x < 0 ==> a[i] == 0": True,
+               "forall |i: int| a[i] == 0 || x > 0": True, "exists |i: int| !(x > 0) && a[i] == 0": False}
+    for clause, value in clauses.items():
+        items = load(f"fn f(a: Array<int>, x: int) -> bool requires {{ {clause}; }};").items
+        assert Interpreter(items).accepts_input(items[0], {"a": [1, 2], "x": 5}) is value, clause
+    undecided = load("fn f(a: Array<int>, x: int) -> bool requires { forall |i: int| i < i + x; };").items
+    with pytest.raises(Undecided):
+        Interpreter(undecided).accepts_input(undecided[0], {"a": [], "x": 5})
+
+
 def test_every_near_miss_is_told_apart_or_proved_harmless():
     explorer, mutants, coverage = explored(CLAMP)
     assert not coverage.undecided and coverage.separated and coverage.equivalent
@@ -296,3 +336,14 @@ def test_benchmark_runs():
                           capture_output=True, text=True, timeout=300)
     assert done.returncode == 0, done.stderr
     assert "| business | all | 4 |" in done.stdout and "NO RESULT" not in done.stdout and "MISSED (wrong)" not in done.stdout
+
+
+def test_a_number_without_any_limit():
+    """`int` has no largest value. Saying so must agree with a contract that has no upper limit."""
+    explorer = Explorer(contract_items(load("fn half(n: int) -> int requires { n >= 0; } ensures { result == n / 2; };")))
+    limit = Limit("half", {"n": 100}, ("n",))
+    answer = explorer.reply(limit)
+    assert (answer.low, answer.high) == (0, None)
+    assert [explorer.agrees(f) for f in scenes.facts_of(limit, answer)] == [True]
+    for wrong in (scenes.Answer(True, low=0, high=10**30), scenes.Answer(True, low=None, high=None), scenes.Answer(True, low=1, high=None)):
+        assert [explorer.agrees(f) for f in scenes.facts_of(limit, wrong)] == [False]

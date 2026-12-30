@@ -391,10 +391,10 @@ def fits(explorer: Explorer, question: Question, answer: Optional[Answer]) -> bo
     if isinstance(question, Choice):
         return bool(model.output_types) and all(explorer._possible(question.function, flat(o)) for o in question.options)
     if isinstance(question, Case) and answer is not None and answer.allowed:
-        if not model.output_types:
+        if not model.output_types or answer.outcome is None:  # "it must be accepted, I cannot say what comes out"
             return answer.outcome is None
         parts = {path for path, _ in explorer._output_leaves(model)}
-        return answer.outcome is not None and explorer._possible(question.function, flat(answer.outcome)) and answer.open <= parts
+        return explorer._possible(question.function, flat(answer.outcome)) and answer.open <= parts
     return True
 
 
@@ -631,6 +631,14 @@ def human_review(ctx: PluginContext) -> PluginOutput:
 # ---------------------------------------------------------------------------
 
 
+def unhinted(question: Question) -> Question:
+    """The outcomes to choose from in an order that says nothing about which of them the contract permits."""
+    if not isinstance(question, Choice):
+        return question
+    options = sorted(question.options, key=lambda o: hashlib.sha256(json.dumps([question.function, question.inputs, o], sort_keys=True).encode()).hexdigest())
+    return Choice(question.function, question.inputs, options)
+
+
 @dataclass
 class Deck:
     questions: list[Question]
@@ -661,7 +669,7 @@ def deck(program: Program, record: Optional[Record] = None, reviewer: str = "", 
     chosen = explorer.smallest_set(mutants, coverage)
     known = {g.id for g in kept}
     asked = {question_id(q): q for g in again for q in [g.question]}
-    fresh = {question_id(q): q for q in (explorer.questions[i] for i in chosen) if question_id(q) not in known}
+    fresh = {question_id(q): q for q in (unhinted(explorer.questions[i]) for i in chosen if question_id(explorer.questions[i]) not in known)}
     names = {it: i for i, it in enumerate(explorer.models)}
     digest = contract_sha256(program)
 

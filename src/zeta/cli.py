@@ -459,6 +459,23 @@ def _add_people_parsers(sub: Any) -> None:
     _add_review_options(p, required=True)
     p.add_argument("--plugin-timeout-ms", type=_positive_int, default=None, help="Time limit in ms (default: 10 minutes)")
 
+    p = command(review, "diff", "diff", "Find the situations in which two contracts for the same functions disagree")
+    p.add_argument("file", help="Path to the first .zeta.spec file (A)")
+    p.add_argument("other", help="Path to the second .zeta.spec file (B)")
+    p.add_argument("-o", "--out", default=None, help="Also write a page that asks what is right in these situations")
+    p.add_argument("--review", action="append", default=[], metavar="FILE", help="Answers: count how many speak for each contract (repeatable)")
+    p.add_argument("--words", default=None, metavar="FILE", help="Readable names, units and codes (.zeta.words.json)")
+    p.add_argument("--cases", default=None, metavar="FILE", help="Golden cases, used as realistic starting points")
+
+    p = command(review, "repair", "repair", "Search for a version of the contract that agrees with every answer")
+    p.add_argument("file", help="Path to .zeta.spec file")
+    p.add_argument("--review", action="append", default=[], required=True, metavar="FILE", help="The answers (repeatable)")
+    p.add_argument("-o", "--out", default=None, help="Write the proposal to this new file, if there is exactly one")
+    p.add_argument("--ask", default=None, metavar="FILE", help="If several versions remain, write a page with the questions that decide between them")
+    p.add_argument("--reviewer", default=None, metavar="NAME", help="Who will answer the questions of --ask")
+    p.add_argument("--words", default=None, metavar="FILE", help="Readable names, units and codes (.zeta.words.json)")
+    p.add_argument("--timeout-ms", type=_positive_int, default=None, help="Time limit for the search in ms (default: 2 minutes)")
+
     p = command(review, "sign", "sign_record", "Sign one reviewer's answers")
     p.add_argument("file", help="Path to .zeta.review.json file")
     p.add_argument("--key", required=True, metavar="FILE", help="The reviewer's private key")

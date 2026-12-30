@@ -493,13 +493,19 @@ def test_the_page_exports_exactly_what_was_answered(program, language, tmp_path)
     asked, explorer = deck(program), Explorer(contract_items(program))
     big = Case("grow", {"b": {"size": 2**64 - 1, "label": True}, "by": [10**30, -5], "code": 3})
     asked.questions += [big] if program is BIG else []
-    answers = {review.question_id(q): draft(explorer, q, explorer.reply(q)) for q in asked.questions}
+    replies = [explorer.reply(q) for q in asked.questions]
+    answers = {review.question_id(q): draft(explorer, q, a) for q, a in zip(asked.questions, replies)}
+    vague = Case("grow", {"b": {"size": 1, "label": True}, "by": [], "code": 2})
+    if program is BIG:  # "I only know that it is acceptable": nothing is made up about the outcome, whatever was typed before
+        asked.questions.append(vague)
+        replies.append(Answer(True))
+        answers[review.question_id(vague)] = {**draft(explorer, vague, explorer.reply(vague)), "vague": True}
     for name, text in (("page.html", review_page.render(program, asked, title="t")), ("answers.json", json.dumps(answers)), ("shim.js", SHIM)):
         (tmp_path / name).write_text(text, encoding="utf-8")
     done = subprocess.run(["node", str(tmp_path / "shim.js"), str(tmp_path / "page.html"), str(tmp_path / "answers.json"), language],
                           capture_output=True, encoding="utf-8", timeout=60)
     assert done.returncode == 0, done.stderr
     session = review.read_session({"payload": done.stdout}, "page")
-    assert [(g.question, g.answer) for g in session.given] == [(q, explorer.reply(q)) for q in asked.questions]
+    assert [(g.question, g.answer) for g in session.given] == list(zip(asked.questions, replies))
     assert session.contract_sha256 == asked.contract_sha256 and session.reviewer == "Ming"
     assert not check(program, Record((session,))).findings

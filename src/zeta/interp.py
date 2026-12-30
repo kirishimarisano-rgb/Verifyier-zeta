@@ -271,11 +271,9 @@ class Interpreter:
 
     def _unbounded(self, q: QuantifierExpr, env: Env, old: Env, why: str) -> bool:
         """No finite range. One instance can still settle it: a false one for forall, a true one for exists."""
-        universal, guard = q.kind == "forall", q.body
-        while isinstance(guard, BinOp) and guard.op in ("&&", "==>"):
-            if isinstance(guard.right, BoolLit) and not guard.right.value and guard.op == "&&":
-                return universal  # `forall ... && false ==> ...` says nothing, `exists ... && false` cannot be met
-            guard = guard.left
+        universal, always = q.kind == "forall", self._whatever(q.body, {name for name, _ in q.binders}, env, old)
+        if always is not None:
+            return always
         lengths = [len(v) for v in _arrays(env)]
         near = range(-2, max(lengths, default=2) + 3)
         for values in itertools.product(*[(False, True) if is_bool_type(t) else near for _, t in q.binders]):
@@ -285,6 +283,28 @@ class Interpreter:
                     and bool(self._spec(q.body, {**env, **bound}, {**old, **bound})) != universal:
                 return not universal
         raise Undecided(why)
+
+    def _whatever(self, e: Expr, bound: set[str], env: Env, old: Env) -> Optional[bool]:
+        """The value of a condition that comes out the same for all bound values, or None."""
+        if isinstance(e, BinOp) and e.op in ("&&", "||", "==>"):
+            left = self._whatever(e.left, bound, env, old)
+            if left is not None and left != (e.op != "||"):
+                return e.op != "&&"  # the right side is not even looked at
+            right = self._whatever(e.right, bound, env, old)
+            if left is not None:
+                return right
+            return right if right is not None and right == (e.op != "&&") else None
+        if isinstance(e, UnaryOp) and e.op == "!":
+            inner = self._whatever(e.operand, bound, env, old)
+            return None if inner is None else not inner
+        from zeta.boundary import _names
+
+        if _names(e) & bound:
+            return None
+        try:
+            return bool(self._spec(e, env, old))
+        except (Undefined, Undecided):
+            return None
 
     # ------------------------------------------------------------------
     # Implementations

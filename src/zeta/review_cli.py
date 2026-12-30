@@ -12,7 +12,8 @@ from zeta.cases import load_cases
 from zeta.keys import Signer, load_signers, new_key
 from zeta.parser import parse_source, read_source
 from zeta.registry import PluginConfigError, ReviewError
-from zeta.review import Record, deck, describe, load_record, person, record_text, says, sign
+from zeta.review import Deck, Record, _short, contract_sha256, deck, describe, load_record, person, record_text, says, sign, standing
+from zeta.scenes import Case
 from zeta.typecheck import typecheck_program
 
 Reply = tuple[dict[str, Any], list[str], bool]  # payload, lines, passed
@@ -76,6 +77,81 @@ def ask(args: argparse.Namespace) -> Reply:
     page = render(program, result, title=_stem(path), reviewer=args.reviewer or "", words=words, earlier=earlier)
     _write(out, page, [path, *records, *([words.path] if words.path else []), *([Path(args.cases)] if args.cases else [])])
     return {**payload, "out_file": str(out)}, [*lines, f"  page: {out}", "  Open it in a browser, or send it to the reviewer"], True
+
+
+def diff(args: argparse.Namespace) -> Reply:
+    from zeta.contract_diff import compare_contracts
+    from zeta.review_page import NO_WORDS, load_words, render
+
+    paths = {"A": Path(args.file), "B": Path(args.other)}
+    (a, _), (b, _) = map(_contract, paths.values())
+    examples = {c.function: c.inputs for c in reversed(load_cases(Path(args.cases)).cases) if c.expect == "accept"} if args.cases else {}
+    words = load_words(Path(args.words), a) if args.words else NO_WORDS
+    result = compare_contracts(a, b, examples)
+    payload: dict[str, Any] = {**{side: str(p) for side, p in paths.items()}, "same": result.same, "interface": result.interface, "undecided": result.undecided}
+    lines = [f"  {text}" for text in result.interface] + [f"  UNDECIDED {text}" for text in result.undecided]
+    payload["situations"] = [{"function": s.function, "inputs": s.inputs, "objections": [
+        {"contract": side, "line": line, "clause": clause, "refuses": outcome} for side, line, clause, outcome in s.objections]} for s in result.situations]
+    for s in result.situations:
+        lines.append(f"  {describe(Case(s.function, s.inputs))}")
+        for side, line, clause, outcome in s.objections:
+            what = "the input" if outcome is None else ", ".join(f"{k} = {_short(v)}" for k, v in outcome.items())
+            lines.append(f"    only {side} refuses {what[:300]}: {paths[side].name}:{line} {clause[:200]}")
+    if args.review:
+        payload["answers"] = result.verdicts(load_record([Path(p) for p in args.review]))
+        lines += [f"  {side} ({paths[side]}): {v['agree']} answer(s) agree, {v['disagree']} disagree, {v['open']} open" for side, v in payload["answers"].items()]
+    if result.same:
+        lines.append("  Both contracts are proved to mean the same")
+    if args.out and result.situations:
+        questions = result.questions()
+        out = Path(args.out)
+        _write(out, render(a, Deck(questions, contract_sha256(a), [], len(questions), 0, 0, 0, []), title=f"{_stem(paths['A'])}-diff", words=words),
+               [*paths.values(), *map(Path, args.review), *(Path(p) for p in (args.words, args.cases) if p)])
+        payload["out_file"] = str(out)
+        lines.append(f"  page: {out} ({len(questions)} question(s); it does not say which contract is which)")
+    return payload, lines, result.same
+
+
+def repair(args: argparse.Namespace) -> Reply:
+    from zeta.repair import propose, rewrite
+    from zeta.review_page import NO_WORDS, load_words, render
+
+    path = Path(args.file)
+    program, text = _contract(path)
+    records = [Path(p) for p in args.review]
+    record = load_record(records)
+    if args.ask and person(args.reviewer or "") not in record.people():
+        raise PluginConfigError("--ask needs --reviewer with the name of somebody who answered before")
+    words = load_words(Path(args.words), program) if args.words else NO_WORDS
+    result = propose(program, record, limit_s=(args.timeout_ms or 120_000) / 1000)
+    lines = [f"  the contract does not agree with {len(result.disagreeing)} answer(s); {result.tried} changed versions were tried"]
+    payload: dict[str, Any] = {"spec_file": str(path), "disagreeing": [{"question": g.question.to_dict(), "says": says(g.question, g.answer)} for g in result.disagreeing],
+                               "tried": result.tried, "finished": result.finished, "settled": result.settled}
+    payload["proposals"] = [[{"function": m.owner, "part": m.part, "line": m.line, "before": m.before, "after": m.after} for m in r.changes] for r in result.repairs]
+    for i, proposal in enumerate(result.repairs, start=1):
+        lines.append(f"  version {i} agrees with every answer:")
+        lines += [f"    {m.owner}, {m.part}: " + (f"line {m.line}: {m.before}  ->  {'(remove)' if m.after == 'true' else m.after}" if m.before else f"add {m.after}")
+                  for m in proposal.changes]
+    if not result.disagreeing:
+        return payload, [*lines, "  Nothing has to be changed"], True
+    if not result.repairs:
+        lines.append("  No version with few changes agrees with every answer" + ("" if result.finished else " (the time ran out; raise --timeout-ms)")
+                     + ". Either more is wrong, or the answers contradict each other")
+    elif result.settled and args.out:
+        _write(Path(args.out), rewrite(text, result.repairs[0]), [path, *records, *([words.path] if words.path else [])])
+        payload["out_file"] = str(args.out)
+        lines.append(f"  proposal: {args.out}. It is not locked and not reviewed yet: run zeta review ask --review, zeta lock and zeta verify for it")
+    elif not result.settled:
+        lines.append("  The answers do not settle which version is meant" + ("" if args.ask else "; --ask writes a page with the missing question(s)"))
+        if args.ask:
+            questions = result.questions()
+            earlier = record.people()[person(args.reviewer)]
+            deck_ = Deck(questions, contract_sha256(program), standing(earlier).latest, len(questions), 0, 0, 0, [])
+            _write(Path(args.ask), render(program, deck_, title=_stem(path), reviewer=args.reviewer, words=words, earlier=earlier),
+                   [path, *records, *([words.path] if words.path else [])])
+            payload["ask_file"] = str(args.ask)
+            lines.append(f"  page: {args.ask} ({len(questions)} question(s) for {args.reviewer})")
+    return payload, lines, result.settled
 
 
 def check(args: argparse.Namespace) -> Reply:

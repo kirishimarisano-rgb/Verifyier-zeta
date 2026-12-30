@@ -43,7 +43,7 @@ from zeta.ast_nodes import (
 )
 from zeta.contract_checks import ContractModel, Leaf, Outcome, Typed, ValueMismatch, differ, find, from_model, to_z3
 from zeta.interp import Env, Interpreter, Undecided, Undefined, conforms, same
-from zeta.mutate import Mutant, edit_mutants, gap_mutants, walk
+from zeta.mutate import Mutant, edit_mutants, gap_mutants, inner_gap_mutants, walk
 from zeta.plugins import Budget
 from zeta.typecheck import typecheck_program
 from zeta.verifier import Z3TypeRegistry
@@ -259,7 +259,7 @@ class Contract:
                   *(end + d for end in (low_end, high_end) for d in (-2, -1, 0, 1, 2))}
         for v in sorted(probes):
             if (bottom is None or bottom <= v) and (top is None or v <= top):
-                inside = bool(fact.says) and low_end <= v <= high_end
+                inside = bool(fact.says) and (low is None or low <= v) and (high is None or v <= high)
                 if self.interp.accepts_input(fn, put(fact.inputs, fact.path, v)) != inside:
                     return False
         return True
@@ -298,7 +298,7 @@ def affected(mutant: Mutant, facts: Iterable[Fact]) -> list[Fact]:
 
 
 def near_misses(items: list[Item]) -> list[Mutant]:
-    return [*edit_mutants(items), *gap_mutants(items)]
+    return [*edit_mutants(items), *gap_mutants(items), *inner_gap_mutants(items)]
 
 
 # ---------------------------------------------------------------------------
@@ -789,9 +789,10 @@ class Explorer:
         if not model.output_types:
             return Case(function, inputs), Answer(True)
         right = self.right_outcome(model, inputs)
-        if right is None:
-            return None
         old, post = self.constants(model, inputs), model.outcome("y")
+        if right is None:
+            # A contract that accepts these inputs but permits no outcome is wrong. Whoever says what should come out proves it.
+            return (Case(function, inputs), Answer(True)) if self._impossible(model.typed(post), model.ensures(post, old)) else None
         values = flat(right)
         if self._impossible(model.typed(post), model.ensures(post, old), self._unlike(model, post, values)):
             return Case(function, inputs), Answer(True, right)
@@ -826,6 +827,9 @@ class Explorer:
         if asked is None:
             return None
         question, answer = asked
+        if answer.allowed and answer.outcome is None and isinstance(question, Case) and self.models[function].output_types:
+            # The contract accepts this but permits no outcome. Whatever people say comes out, they contradict it.
+            return self.add(question, answer)
         if isinstance(question, Choice) and twin is not None:
             question, answer = self._with_options(question, answer, twin)
         self.questions.append(question)
@@ -1032,9 +1036,10 @@ class Explorer:
         if not model.output_types:
             return None
         a, b = model.outcome("a"), model.outcome("b")
-        found = self._find(
-            model.typed(model.inputs) + model.typed(a) + model.typed(b), model.requires, model.ensures(a), model.ensures(b),
-            z3.Or(*[differ(self.reg, a[n], b[n], t) for n, t in model.output_types.items()]))
+        variables, example = model.typed(model.inputs) + model.typed(a) + model.typed(b), self.examples[model.fn.name]
+        claims = [model.requires, model.ensures(a), model.ensures(b), z3.Or(*[differ(self.reg, a[n], b[n], t) for n, t in model.output_types.items()])]
+        guess = [self._guess(t, example, model) for t in model.output_types.values()] if example is not None else []
+        found = self.near(variables, claims, [*example.values(), *guess, *guess]) if example is not None else self._find(variables, *claims)
         return dict(zip(model.inputs, found)) if isinstance(found, list) else None
 
     def start(self) -> None:
@@ -1071,7 +1076,7 @@ class Explorer:
             return None if asked is None else Answer(False)
         if isinstance(question, Choice):
             return Answer(True, right=frozenset(i for i, o in enumerate(question.options) if self._permits(name, question.inputs, flat(o))))
-        return asked[1] if isinstance(asked[0], Case) else None
+        return asked[1] if isinstance(asked[0], Case) else Answer(True)  # acceptable, but there is more than one right outcome
 
     def _ends(self, model: ContractModel, limit: Limit) -> list[int]:
         """Some acceptable value for the number a limit asks about, if there is one."""
@@ -1098,11 +1103,27 @@ class Explorer:
             if fact.kind == "reach":
                 return (self.reach(fact.function, fact.path) or []) == fact.says
             quick = self.contract.agrees(fact)
+            if quick is None and self._refuted(fact):
+                return False
             if quick is not True or fact.kind in ("input", "outcome"):
                 return quick
             return self._proves_limit(fact) if fact.kind == "limit" else self._proves_only(fact)
         except (Undecided, ValueMismatch):
             return None
+
+    def _refuted(self, fact: Fact) -> bool:
+        """The interpreter cannot evaluate every quantifier. Z3 may still prove that the contract says the opposite."""
+        model = self.models.get(fact.function)
+        if model is None or fact.kind not in ("input", "outcome", "case"):
+            return False
+        inputs = self.constants(model, fact.inputs)
+        says = z3.And(*[model.clause(r, inputs, inputs) for r in model.fn.requires])
+        if fact.outcome is not None:
+            outcome = flat(fact.outcome)
+            if outcome.keys() != model.output_types.keys():
+                return False
+            says = z3.And(says, model.ensures({n: to_z3(self.reg, outcome[n], t, n) for n, t in model.output_types.items()}, inputs))
+        return self._impossible([], says if fact.says else z3.Not(says))
 
     def _proves_limit(self, fact: Fact) -> Optional[bool]:
         """Every value within the limits is acceptable, every other one is not."""
@@ -1121,6 +1142,17 @@ class Explorer:
         old, post = self.constants(model, fact.inputs), model.outcome("y")
         only = self._never(model.typed(post), model.ensures(post, old), self._unlike(model, post, right, fact.open))
         return only and self._free(model, right, fact.open, old) if fact.open else only
+
+    def also_permitted(self, fact: Fact) -> Optional[Env]:
+        """An outcome that this contract permits although it is not the one in the fact."""
+        assert fact.kind == "case" and fact.outcome is not None
+        model, right = self.models[fact.function], flat(fact.outcome)
+        try:
+            old, post = self.constants(model, fact.inputs), model.outcome("y")
+            found = self.near(model.typed(post), [model.ensures(post, old), self._unlike(model, post, right, fact.open)], [right[n] for n in post])
+        except (ValueMismatch, z3.Z3Exception):
+            return None
+        return shaped(dict(zip(post, found))) if isinstance(found, list) else None
 
     def _free(self, model: ContractModel, right: Env, open_: Iterable[Path], old: Outcome) -> Optional[bool]:
         """Can all open parts be anything, in any combination?"""

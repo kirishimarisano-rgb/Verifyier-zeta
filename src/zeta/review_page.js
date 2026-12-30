@@ -8,7 +8,7 @@ const T = {
       "不知道的時候請選「我不確定」。那代表規定沒有說清楚，比猜一個答案有用。"],
     again: "其中有些題目你以前答過。這不代表你答錯了，請重新判斷。", name: "你的名字", start: "開始", resume: "繼續", local: "答案只存在這台電腦的瀏覽器裡，不會送到網路上。",
     situation: "情況", ask: "送進來的資料合理嗎？", yes: "合理，系統要給出結果", no: "不合理，不該送進來", unsure: "我不確定", outcome: "系統應該給出什麼結果？",
-    after: "處理之後", result: "回覆的結果", before: "原本", same: "沒有改變", allsame: "全部沒有改變", other: "其他值", any: "這一項不重要，什麼值都可以", need: "還沒填",
+    after: "處理之後", result: "回覆的結果", before: "原本", same: "沒有改變", allsame: "全部沒有改變", other: "其他值", any: "這一項不重要，什麼值都可以", vague: "我只知道應該接受，說不出確切的結果", need: "還沒填",
     choice: "下面每一種結果分別是對還是不對？可能不只一種是對的。", right: "對", wrong: "不對", option: "結果",
     limit: "其他都不變，這一項最小和最大可以是多少，資料才算合理？", limit_yes: "有合理的範圍", limit_no: "填什麼都不合理", low: "最小的合理值", high: "最大的合理值", nolow: "沒有下限", nohigh: "沒有上限", varies: "可以變動的是這一項",
     reach: "這一項有可能出現哪些值？", possible: "會出現", never: "不會出現", back: "上一題", next: "下一題", overview: "全部題目", note: "想補充的話（可以不填）",
@@ -23,7 +23,7 @@ const T = {
       "If you do not know, choose “I am not sure”. That means a rule is unclear, which is more useful than a guess."],
     again: "You have answered some of these questions before. That does not mean you were wrong. Please judge them afresh.", name: "Your name", start: "Start", resume: "Continue", local: "Your answers stay in this browser. Nothing is sent over the network.",
     situation: "Situation", ask: "Is this data valid?", yes: "Valid, the system has to give a result", no: "Invalid, it must never be sent in", unsure: "I am not sure", outcome: "What result should the system give?",
-    after: "Afterwards", result: "Result", before: "before", same: "unchanged", allsame: "Nothing changed here", other: "Another value", any: "This does not matter, any value is fine", need: "not filled in",
+    after: "Afterwards", result: "Result", before: "before", same: "unchanged", allsame: "Nothing changed here", other: "Another value", any: "This does not matter, any value is fine", vague: "I only know that it is acceptable, not exactly what comes out", need: "not filled in",
     choice: "Is each of these results right or wrong? More than one can be right.", right: "Right", wrong: "Wrong", option: "Outcome",
     limit: "Everything else stays the same. What is the smallest and the largest valid value of this one?", limit_yes: "There is a valid range", limit_no: "No value is valid", low: "Smallest valid value", high: "Largest valid value", nolow: "No lower limit", nohigh: "No upper limit", varies: "this is the one that varies",
     reach: "Which values can occur here at all?", possible: "Can occur", never: "Never", back: "Back", next: "Next", overview: "All questions", note: "Anything to add? (optional)",
@@ -153,6 +153,7 @@ function complete(i) {
   if (q.kind === "reach") return q.values.every(v => a.codes && typeof a.codes[v] === "boolean");
   if (a.allowed === false) return true;
   if (a.allowed !== true) return false;
+  if (q.kind === "case" && a.vague) return true;
   if (q.kind === "limit") return !limitProblem(q, a);
   if (q.kind === "choice") return q.options.every((_, k) => a.right && typeof a.right[k] === "boolean");
   return parts(q).every(p => { const s = (a.parts || {})[p.path.join(".")]; return s && (s.open || !problem(s.value, p.type)); });
@@ -213,7 +214,8 @@ function body(q, a, redraw) {
       h("dl", { class: "values" }, parts(q).map(p => { const v = at(p.path[0] === "result" ? o : o.mut, p.path); return [h("dt", {}, p.path.length > 1 ? `${p.group} ${label(p.w, p.path[p.path.length - 1])}` : p.group), h("dd", {}, show(v, p.type, p.w), p.before !== undefined && JSON.stringify(p.before) === JSON.stringify(v) ? h("span", { class: "hint" }, `  (${t("same")})`) : null)]; })),
       h("div", { class: "row" }, choose(t("right"), a.right[k] === true, () => { a.right[k] = true; redraw(); }), choose(t("wrong"), a.right[k] === false, () => { a.right[k] = false; redraw(); }))))];
   }
-  return parts(q).length ? [ask, outcomeForm(q, a, redraw)] : ask;
+  if (!parts(q).length) return ask;
+  return [ask, a.vague ? null : outcomeForm(q, a, redraw), h("p", {}, h("label", { class: "soft" }, box(!!a.vague, v => { a.vague = v; redraw(); }), " " + t("vague")))];
 }
 
 // ----- pages -----
@@ -272,7 +274,7 @@ function answerText(q, a) {
   if (q.kind === "limit") return `{"allowed":true,"low":${a.nolow ? "null" : BigInt(a.low)},"high":${a.nohigh ? "null" : BigInt(a.high)}}`;
   if (q.kind === "choice") return `{"allowed":true,"right":[${q.options.map((_, k) => k).filter(k => a.right[k]).join(",")}]}`;
   const f = D.functions[q.function], ps = parts(q), open = [];
-  if (!ps.length && !f.result && !f.mutable.length) return '{"allowed":true}';
+  if (a.vague || !ps.length && !f.result && !f.mutable.length) return '{"allowed":true}';
   const build = (path, type) => {
     if (type.t === "struct") return Object.fromEntries(type.fields.map(([n, ft]) => [n, build([...path, n], ft)]));
     const s = a.parts[path.join(".")];

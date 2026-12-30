@@ -10,7 +10,8 @@ Two kinds of near miss are produced:
            does not hold for locked accounts.
 
 The relational and logical replacements are the sufficient sets known from mutation testing: any situation that
-tells the original from these also tells it from every other replacement of the same operator.
+tells the original from these also tells it from every other replacement of the same operator. For `a && b`, `a || b`,
+`a ==> b` and `a == b` that means one situation for each combination of `a` and `b` that can occur at all.
 """
 
 from __future__ import annotations
@@ -162,6 +163,8 @@ def _edits(e: Expr, scope: _Scope, old: bool, bound: tuple[str, ...], parent: Op
             if e.op == "==":
                 yield "one-direction", BinOp("==>", e.left, e.right, span)
                 yield "one-direction", BinOp("==>", e.right, e.left, span)
+                yield "connective", BinOp("&&", e.left, e.right, span)
+                yield "connective", UnaryOp("!", BinOp("||", e.left, e.right, span), span)
             yield "comparison", BinOp("!=" if e.op == "==" else "==", e.left, e.right, span)
         elif e.op in ("==", "!="):
             yield "comparison", BoolLit(e.op == "==", span)
@@ -169,14 +172,17 @@ def _edits(e: Expr, scope: _Scope, old: bool, bound: tuple[str, ...], parent: Op
             yield "dropped-condition", e.left
             yield "dropped-condition", e.right
             yield "connective", BinOp("==", e.left, e.right, span)
+            yield "connective", BoolLit(False, span)
         elif e.op == "||":
             yield "dropped-condition", e.left
             yield "dropped-condition", e.right
             yield "connective", BinOp("!=", e.left, e.right, span)
+            yield "connective", BoolLit(True, span)
         elif e.op == "==>":
             yield "dropped-condition", e.right
             yield "connective", UnaryOp("!", e.left, span)
-            yield "connective", BinOp("==>", e.right, e.left, span)
+            yield "connective", BinOp("==", e.left, e.right, span)
+            yield "connective", BoolLit(True, span)
         elif e.op in ("+", "-"):
             yield "arithmetic", BinOp("-" if e.op == "+" else "+", e.left, e.right, span)
             yield "arithmetic", e.left
@@ -200,8 +206,12 @@ def _edits(e: Expr, scope: _Scope, old: bool, bound: tuple[str, ...], parent: Op
     elif isinstance(e, (VarExpr, FieldExpr, IndexExpr)):
         for other in scope.siblings(e):
             yield "wrong-name", other
-        if isinstance(t := _type_of(e), PrimitiveType) and is_bool_type(t) and not isinstance(parent, UnaryOp):
+        is_bool_leaf = isinstance(t := _type_of(e), PrimitiveType) and is_bool_type(t)
+        if is_bool_leaf and not isinstance(parent, UnaryOp):
             yield "negation", UnaryOp("!", e, span)
+        if is_bool_leaf and not (isinstance(parent, BinOp) and parent.op in ("&&", "||", "==>", "==", "!=")):
+            yield "dropped-condition", BoolLit(True, span)
+            yield "dropped-condition", BoolLit(False, span)
         nested = isinstance(parent, (FieldExpr, IndexExpr)) and parent.target is e
         if scope.mutable and not old and not nested and scope.root(e) in scope.mutable:
             yield "before-or-after", OldExpr(e, span)
@@ -271,7 +281,19 @@ def _input_gaps(fn: FnDecl, structs: dict[str, StructDecl]) -> Iterator[tuple[st
                     yield "missing-relation", compare(op, a, b)
 
 
-def _conditions(items: list[Item], fn: FnDecl, structs: dict[str, StructDecl]) -> list[Expr]:
+def _choices(clause: Expr, whole: bool) -> Iterator[tuple[Place, Expr]]:
+    """The places inside a clause where a condition of its own could have been forgotten."""
+    nodes = {path: node for path, node, _, bound in walk(clause) if not bound}
+    for path, node in nodes.items():
+        parent = nodes.get(path[:-1]) if path else None
+        t = _type_of(node)
+        if t is None or not is_bool_type(t) or isinstance(node, (BoolLit, VarExpr)):
+            continue
+        if parent is None and whole or isinstance(parent, BinOp) and (parent.op == "||" or parent.op in ("==", "!=", "==>") and parent.right is node):
+            yield path, node
+
+
+def _conditions(items: list[Item], fn: FnDecl | SpecFnDecl, structs: dict[str, StructDecl]) -> list[Expr]:
     """Simple tests on the input that a clause might have forgotten: a flag, or a code number used in the contract."""
     codes: dict[str, set[int]] = {}
     for item in items:
@@ -396,6 +418,23 @@ def gap_mutants(items: list[Item]) -> Iterator[Mutant]:
                 for position, clause in enumerate(item.ensures):
                     new = BinOp("==>", _before(condition, mutable), clause, clause.span)
                     yield from _finish(items, index, "ensures", position, clause, new, "gap", "missing-condition", new, clause, seen)
+
+
+def inner_gap_mutants(items: list[Item]) -> Iterator[Mutant]:
+    """`role >= 1` where `role >= 1 && action == 0` was meant: a contract that ignores something looks complete."""
+    structs = {it.name: it for it in items if isinstance(it, StructDecl)}
+    seen: set[str] = set()
+    for index, item in enumerate(items):
+        if not isinstance(item, (FnDecl, SpecFnDecl)):
+            continue
+        mutable = {p.name for p in item.params if p.mutable}
+        conditions = _conditions(items, item, structs)
+        for part, position, clause in _parts(item):
+            if part == "body" or part == "ensures" and isinstance(item, FnDecl):
+                for path, node in _choices(clause, part == "body"):
+                    for condition in conditions:
+                        new = BinOp("&&", node, _before(condition, mutable), node.span)
+                        yield from _finish(items, index, part, position, clause, replace_at(clause, path, new), "gap", "missing-condition", new, node, seen)
 
 
 def _finish(items: list[Item], index: int, part: str, position: Optional[int], clause: Optional[Expr], changed: Expr,

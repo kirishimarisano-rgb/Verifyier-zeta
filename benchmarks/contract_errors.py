@@ -43,7 +43,7 @@ from zeta.ast_nodes import BinOp, BoolLit, FnDecl, IntLit, Item, Program, SpecFn
 from zeta.auditor import audit_program  # noqa: E402
 from zeta.cases import load_cases  # noqa: E402
 from zeta.contract_checks import ambiguity_check, frame_check, golden_cases  # noqa: E402
-from zeta.mutate import _finish, contract_items, edit_mutants, gap_mutants, replace_at, walk, with_clause, _parts  # noqa: E402
+from zeta.mutate import _finish, contract_items, edit_mutants, gap_mutants, inner_gap_mutants, replace_at, walk, with_clause, _parts  # noqa: E402
 from zeta.parser import parse_source  # noqa: E402
 from zeta.plugins import Budget, PluginContext  # noqa: E402
 from zeta.pretty import format_expr  # noqa: E402
@@ -67,7 +67,7 @@ def read(name: str, suffix: str) -> Program:
 
 
 def near_errors(items: list[Item]) -> Iterator[Error]:
-    for m in [*edit_mutants(items), *gap_mutants(items)]:
+    for m in [*edit_mutants(items), *gap_mutants(items), *inner_gap_mutants(items)]:
         yield "near", f"{m.owner}/{m.part}/{m.operator}: {m.before or '(nothing)'}  =>  {m.after}", list(m.items)
 
 
