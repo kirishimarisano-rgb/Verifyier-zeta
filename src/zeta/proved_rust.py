@@ -41,7 +41,7 @@ from zeta.ast_nodes import (
     UnaryOp,
     VarExpr,
 )
-from zeta.codegen import _RS_USIZE, RustCodegen, _is_non_copy_rust, _is_void
+from zeta.codegen import _RS_PRIM, _RS_USIZE, RustCodegen, _is_non_copy_rust, _is_void, takes_no_memory
 from zeta.cross_check import NoSolver, ask
 from zeta.plugins import Budget, Finding, PluginContext, PluginOutput
 from zeta.pretty import format_expr
@@ -63,13 +63,13 @@ def proved_name(fn_name: str) -> str:
 
 
 class _MachineInts(Z3TypeRegistry):
-    """`int` values as they exist in generated Rust. Every stored one is an i64, and no Vec is longer than that."""
+    """`int` values as they exist in generated Rust. Every stored one is an i64, and no Vec whose elements need memory is longer than that."""
 
     def type_bounds(self, val: z3.ExprRef, t: TypeNode, *, include_array_quantifier: bool = True) -> list[z3.BoolRef]:
         bounds = super().type_bounds(val, t, include_array_quantifier=include_array_quantifier)
         if isinstance(t, PrimitiveType) and t.name == "int":
             return [val >= _LO, val <= _HI]
-        if isinstance(t, ArrayType):
+        if isinstance(t, ArrayType) and not takes_no_memory(t.elem, self.structs):
             bounds.append(self.array_sort_info(t).len_acc(val) <= _HI)
         return bounds
 
@@ -202,9 +202,9 @@ class ProvedRustCodegen(RustCodegen):
         method = {"+": "unchecked_add", "-": "unchecked_sub", "*": "unchecked_mul"}.get(op)
         if method is not None:
             return f"({left}).{method}({right})"
-        overflow = f" && !(_zeta_l == {name}::MIN && _zeta_r == -1)" if name in ("i32", "i64") else ""
-        return (f"({{ let _zeta_l: {name} = {left}; let _zeta_r: {name} = {right}; ::std::hint::assert_unchecked(_zeta_r != 0{overflow}); _zeta_l {op} _zeta_r }})"
-                ).replace(f"{name}::MIN", f"::std::primitive::{name}::MIN").replace(f": {name} =", f": ::std::primitive::{name} =")
+        t = _RS_PRIM + name
+        overflow = f" && !(_zeta_l == {t}::MIN && _zeta_r == -1)" if name in ("i32", "i64") else ""
+        return f"({{ let _zeta_l: {t} = {left}; let _zeta_r: {t} = {right}; ::std::hint::assert_unchecked(_zeta_r != 0{overflow}); _zeta_l {op} _zeta_r }})"
 
     def _call(self, expr: CallExpr) -> str:
         callee = self.fns[expr.callee]

@@ -71,7 +71,8 @@ def _authentic(path: Path, sig_path: Path, signers: Signers) -> tuple[list[Findi
     builder = signers.builder_of(key) if isinstance(key, str) else None
     if builder is None:
         findings.append(Finding("ERROR", "RECEIPT_UNKNOWN_KEY", f"{path.name} is not signed with the key of a builder in the signers file"))
-    if not isinstance(key, str) or not isinstance(value, str) or not valid(key, value, RECEIPT_DOMAIN, data):
+    if not isinstance(key, str) or not isinstance(value, str) or not valid(key, value, RECEIPT_DOMAIN, data) \
+            or signature.get("receipt_sha256") != hashlib.sha256(data).hexdigest():
         findings.append(Finding("ERROR", "RECEIPT_SIGNATURE_INVALID", f"The signature does not belong to {path.name}"))
     return findings, {} if findings else _document(data, path, RECEIPT_SCHEMA_VERSION), builder
 

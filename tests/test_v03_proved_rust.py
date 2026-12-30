@@ -149,6 +149,46 @@ def test_safe_code_cannot_call_it_by_accident(tmp_path):
         assert (done.returncode == 0) is works and (works or "E0133" in done.stderr)
 
 
+def test_division_inside_of_division(tmp_path):
+    program = load("""fn f(a: i64, b: i64, c: i64) -> i64 requires { b > 0; c > 1; } ensures { result == a / b / c; } { return a / b / c; }
+fn g(a: i32, b: i32) -> i32 requires { a > 0; b > 1; } ensures { result == 100 / (a % b + 1) % 7; } { return 100 / (a % b + 1) % 7; }""")
+    assert verify_program(program).passed and fast(program).count("assert_unchecked") == 5
+    assert problems(trial(program), fast(program), tmp_path) == set()
+
+
+def test_arrays_that_take_no_memory(tmp_path):
+    """A Vec of empty structs can be longer than 2^63. Its length was negative, although `result >= 0` was proved."""
+    program = load("""struct Empty { }
+struct Outer { e: Empty }
+struct Box { items: Array<Outer>, n: i64 }
+fn size(a: Array<Empty>) -> int ensures { result == len(a); result >= 0; } { return len(a); }
+fn before(b: Box) -> int ensures { result == len(b.items) - 1; result >= -1; } { return len(b.items) - 1; }
+fn next(a: Array<Empty>, i: int) -> int requires { 0 <= i; i < len(a); } ensures { result == i + 1; result > 0; } { return i + 1; }
+fn usual(a: Array<Box>) -> int ensures { result == len(a); } { return len(a); }""")
+    assert verify_program(program).passed
+    code = fast(program)
+    assert code.count(".len() as ::std::primitive::i64)") == 2  # `usual` and its fast version stay as they were
+    calls = ["size(a.clone())", "unsafe { proved_size(&a) }", "before(Box { items: b.items.clone(), n: 1 })", "unsafe { proved_before(&b) }",
+             "next(a.clone(), i64::MAX)", "unsafe { proved_next(&a, i64::MAX) }"]
+    fine = ["size(a[..3].to_vec())", "unsafe { proved_size(&a[..3].to_vec()) }", "unsafe { proved_next(&a[..3].to_vec(), 2) }"]
+    main = f"""{code}
+fn main() {{
+    std::panic::set_hook(Box_::new(|_| {{}}));
+    let a: Vec<Empty> = vec![Empty {{}}; (1usize << 63) + 4];
+    let b = Box {{ items: vec![Outer {{ e: Empty {{}} }}; 1usize << 63], n: 0 }};
+    let stops = |f: &dyn Fn() -> i64| std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err();
+    {" ".join(f'assert!(stops(&|| {c}), "{i}");' for i, c in enumerate(calls))}
+    {" ".join(f"assert_eq!({c}, 3);" for c in fine)}
+}}
+use std::boxed::Box as Box_;
+"""
+    source, exe = tmp_path / "main.rs", tmp_path / "main.exe"
+    source.write_text(main, encoding="utf-8")
+    subprocess.run([shutil.which("rustc"), "--edition=2021", "-O", str(source), "-o", str(exe)], check=True, capture_output=True, timeout=120)
+    done = subprocess.run([str(exe)], capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr
+
+
 def test_the_guard_leads_to_the_fast_version(project, tmp_path, capsys):
     p, out = project, tmp_path / "out.rs"
     assert run(capsys, "lock", p["spec"])[0] == 0 and run(capsys, *build_args(p, out))[0] == 0

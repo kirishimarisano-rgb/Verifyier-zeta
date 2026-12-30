@@ -59,7 +59,8 @@ DEFENCES: dict[str, list[tuple[str, str, str, str]]] = {
     ],
     "chain": [
         ("a receipt signed by a stranger", "chain.py", "    if builder is None:\n        findings", "    if False:\n        findings"),
-        ("a changed receipt", "chain.py", "    if not isinstance(key, str) or not isinstance(value, str) or not valid(key, value, RECEIPT_DOMAIN, data):", "    if False:"),
+        ("a changed receipt", "chain.py", "or not valid(key, value, RECEIPT_DOMAIN, data) \\\n", "or False \\\n"),
+        ("a signature file about another receipt", "chain.py", '            or signature.get("receipt_sha256") != hashlib.sha256(data).hexdigest():', "            or False:"),
         ("a receipt that does not say VERIFIED", "chain.py", '    if receipt.get("status") != "VERIFIED":', "    if False:"),
         ("files that are not the ones in the receipt", "chain.py", '        if actual != receipt.get(f"{label}_sha256"):', "        if False:"),
         ("a build without a review", "chain.py", "    if not review:\n", "    if False:\n"),
@@ -102,6 +103,8 @@ DEFENCES: dict[str, list[tuple[str, str, str, str]]] = {
         ("it brings its company", "registry.py", 'COMPANIONS = {"proved-rust": ("cross-check", "boundary-guard", "translation-check")}', "COMPANIONS = {}"),
         ("name collisions", "proved_rust.py", "    if findings:\n        return PluginOutput(findings)", "    if False:\n        return PluginOutput(findings)"),
         ("unsafe is part of the name", "proved_rust.py", 'return f"pub unsafe fn {self.prefix}', 'return f"pub fn {self.prefix}'),
+        ("arrays that take no memory can be longer", "proved_rust.py", "        if isinstance(t, ArrayType) and not takes_no_memory(t.elem, self.structs):", "        if isinstance(t, ArrayType):"),
+        ("their length may not fit into 64 bits", "codegen.py", "if isinstance(array, ArrayType) and takes_no_memory(array.elem, self.structs):", "if False:"),
     ],
     "diff": [
         ("not knowing is not agreement", "contract_diff.py", "return not self.situations and not self.interface and not self.undecided", "return not self.situations and not self.interface"),
@@ -125,6 +128,9 @@ def main() -> int:
     parser.add_argument("--only", default="", help="only entries whose text or test file contains this")
     parser.add_argument("--folder", type=Path, default=None, help="work in this folder, for systems that do not start programs in the temporary one")
     args = parser.parse_args()
+    if args.folder:
+        args.folder = args.folder.resolve()
+        args.folder.mkdir(parents=True, exist_ok=True)
     work = [(test, *entry) for test, entries in DEFENCES.items() for entry in entries if args.only in f"{test} {entry[0]}"]
     controls = [(test, "", "__init__.py", "", "") for test in dict.fromkeys(w[0] for w in work)]
     for _, what, file, before, _ in work:

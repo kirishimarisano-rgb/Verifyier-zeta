@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
 
 import pytest
 
 from v03_shared import ACCOUNT, BODY, SPEC, all_rules, ideal, pems, project, questions, run, session, write_signers  # noqa: F401
-from zeta.keys import RECEIPT_DOMAIN, load_signers
+from zeta.chain import signature_text
+from zeta.keys import load_signers
 from zeta.review import record_text, sign
 
 
@@ -38,8 +40,7 @@ def resign(p, pems, name: str = "ci", change=None) -> None:
         change(document)
         text = json.dumps(document)
         p["receipt"].write_text(text, encoding="utf-8", newline="\n")
-    old = json.loads(p["sig"].read_text(encoding="utf-8"))
-    p["sig"].write_text(json.dumps({**old, "key": pems[name].public, "signature": pems[name].sign(RECEIPT_DOMAIN, text.encode())}), encoding="utf-8")
+    p["sig"].write_text(signature_text(text, pems[name]), encoding="utf-8")
 
 
 def test_an_untouched_chain_is_accepted(built, capsys):
@@ -47,6 +48,26 @@ def test_an_untouched_chain_is_accepted(built, capsys):
     code, out = verify(capsys, p, "--spec", p["spec"], "--lock", p["lock"], "--impl", p["impl"], "--review", p["review"],
                        "--signers-sha256", load_signers(p["signers"]).sha256)
     assert code == 0 and out["builder"] == "ci" and out["reviewers"] == ["Ming"] and out["checked_files"] == ["artifact", "impl", "lock", "spec"]
+
+
+def test_the_signature_file_names_the_receipt_it_belongs_to(built, capsys):
+    path = built["receipt"].with_name(built["receipt"].name + ".sig.json")
+    signature = json.loads(path.read_text(encoding="utf-8"))
+    signature["receipt_sha256"] = "0" * 64  # the signature itself is still right
+    path.write_text(json.dumps(signature), encoding="utf-8")
+    code, out = verify(capsys, built)
+    assert code == 1 and all_rules(out) == {"RECEIPT_SIGNATURE_INVALID"}
+
+
+def test_an_edited_receipt_with_a_fresh_fingerprint_is_noticed(built, capsys):
+    data = built["receipt"].read_text(encoding="utf-8").replace('"obligations_proved": ', '"obligations_proved": 1', 1).encode("utf-8")
+    built["receipt"].write_bytes(data)
+    path = built["receipt"].with_name(built["receipt"].name + ".sig.json")
+    signature = json.loads(path.read_text(encoding="utf-8"))
+    signature["receipt_sha256"] = hashlib.sha256(data).hexdigest()  # anybody can do that; signing it again needs the key
+    path.write_text(json.dumps(signature), encoding="utf-8")
+    code, out = verify(capsys, built)
+    assert code == 1 and all_rules(out) == {"RECEIPT_SIGNATURE_INVALID"}
 
 
 @pytest.mark.parametrize("label", ["artifact", "spec", "lock", "impl"])

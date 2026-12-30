@@ -95,6 +95,11 @@ def _is_void(t: TypeNode) -> bool:
     return isinstance(t, PrimitiveType) and t.name == "void"
 
 
+def takes_no_memory(t: TypeNode, structs: dict[str, StructDecl]) -> bool:
+    """Rust lets a Vec of such values be longer than 2^63, because it needs no memory. No other Vec can be."""
+    return isinstance(t, StructType) and all(takes_no_memory(f.type_ann, structs) for f in structs[t.name].fields)
+
+
 def _is_non_copy_rust(t: TypeNode) -> bool:
     return isinstance(t, (ArrayType, StructType))
 
@@ -632,7 +637,11 @@ class RustCodegen:
             return f"(if {self._emit_expr(expr.cond)} {{ {self._emit_expr(expr.then_expr)} }} else {{ {self._emit_expr(expr.else_expr)} }})"
         if isinstance(expr, CallExpr):
             if expr.callee == "len":
-                return f"({self._emit_place(expr.args[0])}.len() as {_RS_PRIM}i64)"
+                size = f"{self._emit_place(expr.args[0])}.len()"
+                array = getattr(expr.args[0], "inferred_type", None)
+                if isinstance(array, ArrayType) and takes_no_memory(array.elem, self.structs):
+                    return f'<{_RS_PRIM}i64 as ::std::convert::TryFrom<_>>::try_from({size}).expect("Zeta int overflow")'
+                return f"({size} as {_RS_PRIM}i64)"
             callee = self.fns[expr.callee]
             # `self::` reaches the function even when a local variable has the same name.
             name = f"self::{self._rs_ident(expr.callee)}"
