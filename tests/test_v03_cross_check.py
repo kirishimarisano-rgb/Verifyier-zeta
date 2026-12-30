@@ -14,7 +14,7 @@ from v03_shared import ACCOUNT, BODY, all_rules, load, pems, project, questions,
 from zeta import cross_check, smt2
 from zeta.plugins import Budget, Finding, PluginContext
 from zeta.smt2 import NotPrintable, queries, script
-from zeta.smt_worker import judge
+from zeta.smt_worker import judge, judge_all
 from zeta.verifier import Verifier, verify_program
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -145,10 +145,18 @@ def test_only_the_complete_question_can_be_refuted():
     import cvc5
 
     less, full = "(set-logic ALL)(declare-const x Int)(check-sat)", "(set-logic ALL)(declare-const x Int)(assert (< x x))(check-sat)"
-    assert judge(cvc5, [less, full], [500])["answer"] == "unsat"
-    assert judge(cvc5, [less, less], [500])["answer"] == "sat"
-    assert judge(cvc5, ["(set-logic ALL)(assert nonsense)(check-sat)"], [500])["answer"] == "unknown"
-    assert judge(cvc5, ["(set-logic ALL)(echo \"unsat\")(check-sat)"], [500])["answer"] == "unknown"
+    assert judge(cvc5, [less, full], 500)["answer"] == "unsat"
+    assert judge(cvc5, [less, less], 500)["answer"] == "sat"
+    assert judge(cvc5, ["(set-logic ALL)(assert nonsense)(check-sat)"], 500)["answer"] == "unknown"
+    assert judge(cvc5, ["(set-logic ALL)(echo \"unsat\")(check-sat)"], 500)["answer"] == "unknown"
+
+
+def test_giving_up_early_never_confirms_anything():
+    import cvc5
+
+    good, bad = ("(set-logic ALL)(declare-const x Int)(assert (%s x x))(check-sat)" % op for op in ("<", "="))
+    ask = lambda *scripts: [r["answer"] for r in judge_all(cvc5, [{"scripts": [s], "tries": [300, 300], "required": True} for s in scripts])]  # noqa: E731
+    assert ask(good, bad, good) == ["unsat", "sat", "unknown"] and ask(good, good) == ["unsat", "unsat"] and ask("nonsense", good) == ["unknown", "unsat"]
 
 
 def test_unknown_formulas_are_refused(monkeypatch):
@@ -195,7 +203,7 @@ def test_export(tmp_path, capsys):
     code, reply = run(capsys, "smt2", "export", path, "-o", out)
     files = sorted(out.iterdir())
     assert code == 0 and reply["obligations"] == len(files) == verify_program(load(ACCOUNT + BODY)).functions[0].obligations_checked
-    assert all(judge(cvc5, [f.read_text(encoding="utf-8")], [2000])["answer"] == "unsat" for f in files)
+    assert all(judge(cvc5, [f.read_text(encoding="utf-8")], 2000)["answer"] == "unsat" for f in files)
     before = [f.read_bytes() for f in files]
     assert run(capsys, "smt2", "export", path, "-o", out)[0] == 1 and [f.read_bytes() for f in files] == before
     assert run(capsys, "smt2", "export", tmp_path / "none.zeta", "-o", tmp_path / "x")[0] == 1

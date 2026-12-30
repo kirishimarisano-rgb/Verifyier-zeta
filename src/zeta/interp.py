@@ -144,6 +144,8 @@ class Interpreter:
         self.fns = {it.name: it for it in items if isinstance(it, FnDecl)}
         self.fuel = fuel
         self._left = fuel
+        self.branches: dict[tuple[int, int, bool], int] = {}  # line, column and way of every branch, and how often it was taken
+        self.wide = False  # an `int` left the range of 64 bits, where generated Rust stops on purpose
         self._plans: dict[int, tuple[Any, Any]] = {}  # id(quantifier) -> (quantifier, plan); keeps the node alive
 
     # ------------------------------------------------------------------
@@ -345,7 +347,7 @@ class _Frame:
             elif isinstance(s, AssignStmt):
                 self.assign(s.target, self.effect(s.value))
             elif isinstance(s, IfStmt):
-                self.block(s.then_block if self.expr(s.cond) else s.else_block or [])
+                self.block(s.then_block if self.branch(s) else s.else_block or [])
             elif isinstance(s, WhileStmt):
                 self.loop(s)
             elif isinstance(s, AssertStmt):
@@ -360,10 +362,25 @@ class _Frame:
         for name in declared:
             del self.env[name]
 
+    def branch(self, node: IfStmt | WhileStmt | IfExpr) -> bool:
+        way = bool(self.expr(node.cond))
+        place = (node.span.line, node.span.col, way)
+        self.owner.branches[place] = self.owner.branches.get(place, 0) + 1
+        return way
+
+    def fits(self, value: Any, t: Optional[TypeNode], e: Expr) -> Any:
+        if isinstance(t, PrimitiveType) and t.name in INT_BOUNDS:
+            lo, hi = INT_BOUNDS[t.name]
+            if not lo <= value <= hi:
+                raise Fault("int_overflow", f"{value} does not fit into {t.name}", e.span.line)
+        elif not -(2**63) <= value < 2**63:
+            self.owner.wide = True
+        return value
+
     def loop(self, s: WhileStmt) -> None:
         if self.check:
             self.owner._clauses(s.invariants, self.env, self.old, "loop_invariant_entry")
-        while self.expr(s.cond):
+        while self.branch(s):
             before = self.measure(s)
             self.block(s.body)
             if self.check:
@@ -422,11 +439,11 @@ class _Frame:
                 raise Fault("div_by_zero", "division by zero", e.span.line)
             value = _binary(e.op, left, right)
             if e.op == "%":
-                _fits(trunc_div(left, right), e.inferred_type, e)
-            return value if isinstance(value, bool) else _fits(value, e.inferred_type, e)
+                self.fits(trunc_div(left, right), e.inferred_type, e)
+            return value if isinstance(value, bool) else self.fits(value, e.inferred_type, e)
         if isinstance(e, UnaryOp):
             v = self.expr(e.operand)
-            return (not v) if e.op == "!" else _fits(-v, e.inferred_type, e)
+            return (not v) if e.op == "!" else self.fits(-v, e.inferred_type, e)
         if isinstance(e, FieldExpr):
             return self.expr(e.target)[e.field]
         if isinstance(e, IndexExpr):
@@ -434,9 +451,9 @@ class _Frame:
             self.in_bounds(array, index, e)
             return array[index]
         if isinstance(e, CastExpr):
-            return _fits(self.expr(e.expr), e.target_type, e)
+            return self.fits(self.expr(e.expr), e.target_type, e)
         if isinstance(e, IfExpr):
-            return self.expr(e.then_expr if self.expr(e.cond) else e.else_expr)
+            return self.expr(e.then_expr if self.branch(e) else e.else_expr)
         if isinstance(e, StructLit):
             return {name: copy.deepcopy(self.expr(value)) for name, value in e.fields}
         if isinstance(e, ArrayLit):
@@ -480,12 +497,4 @@ def _cast(value: int, t: TypeNode) -> int:
     lo, hi = INT_BOUNDS.get(t.name, (value, value)) if isinstance(t, PrimitiveType) else (value, value)
     if not lo <= value <= hi:
         raise Undefined(f"{value} does not fit into {t.name}")
-    return value
-
-
-def _fits(value: Any, t: Optional[TypeNode], e: Expr) -> Any:
-    if isinstance(t, PrimitiveType) and t.name in INT_BOUNDS:
-        lo, hi = INT_BOUNDS[t.name]
-        if not lo <= value <= hi:
-            raise Fault("int_overflow", f"{value} does not fit into {t.name}", e.span.line)
     return value

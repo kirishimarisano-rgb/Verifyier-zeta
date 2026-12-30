@@ -841,6 +841,12 @@ def build_verified(
     if check is not None and not check[0]:
         return report([{"rule": check[2], "message": check[1] or "Generated code does not compile"}], **results)
 
+    if session is not None and "translation-check" in session.names:
+        session.run_builtin("translation-check", prog, target=target, code=code, guards=guards,
+                            folder=next(folder for folder in out_path.absolute().parents if folder.is_dir()))
+        if not session.passed:
+            return report([_blocked_by_plugin(session)], **results)
+
     # Gate 5: external plugins see the final artifact; the receipt records everything before it.
     files = [(out_path, code)]
     if session is not None:

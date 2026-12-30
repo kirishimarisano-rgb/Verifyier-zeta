@@ -272,6 +272,7 @@ def main() -> int:
     parser.add_argument("--examples", nargs="*", default=list(EXAMPLES), choices=EXAMPLES)
     parser.add_argument("--sets", nargs="*", default=["near", "heldout", "business"])
     parser.add_argument("--heldout", type=int, default=200, help="held-out errors per contract with --full")
+    parser.add_argument("--seed", type=int, default=1, help="another seed examines other errors")
     parser.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 4) - 3))
     parser.add_argument("-o", "--out", type=Path)
     args = parser.parse_args()
@@ -280,11 +281,11 @@ def main() -> int:
     for name in args.examples:
         items = contract_items(read(name, ".zeta.spec"))
         useless = frozenset(k for k, v in v02_checks(name, items).items() if v)  # a check that rejects the original says nothing
-        for group, errors in (("near", list(near_errors(items))), ("heldout", heldout_errors(items, args.heldout if args.full else args.sample)),
+        for group, errors in (("near", list(near_errors(items))), ("heldout", heldout_errors(items, args.heldout if args.full else args.sample, 20261230 + args.seed)),
                               ("business", list(business_errors(name)))):
             if group in args.sets:
                 if not args.full and group != "business":
-                    errors = random.Random(1).sample(errors, min(args.sample, len(errors)))
+                    errors = random.Random(args.seed).sample(errors, min(args.sample, len(errors)))
                 jobs += [(name, group, text, broken, useless) for _, text, broken in errors]
     print(f"{len(jobs)} wrong contracts, {args.jobs} processes", flush=True)
     random.Random(2).shuffle(jobs)  # spreads the slow contracts evenly

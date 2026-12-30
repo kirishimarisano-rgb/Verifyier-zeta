@@ -28,7 +28,8 @@ class NoSolver(Exception):
 
 def ask(found: list[Query], budget: Budget) -> tuple[str, list[dict[str, Any]]]:
     """The solver's name and one reply per query. Replies are matched to the exact text that was asked."""
-    payload = json.dumps({"queries": [{"scripts": q.scripts, "tries": TRIES_MS if q.rule != "requires" else TRIES_MS[:1]} for q in found]})
+    payload = json.dumps({"queries": [
+        {"scripts": q.scripts, "tries": TRIES_MS if q.rule != "requires" else TRIES_MS[:1], "required": q.rule != "requires"} for q in found]})
     argv = [sys.executable, "-P", "-c", _BOOT, str(Path(__file__).resolve().parent.parent)]
     code, output, stderr, problem = _execute(argv, payload.encode("utf-8"), max(1, budget.left_ms()))
     if problem is not None:
