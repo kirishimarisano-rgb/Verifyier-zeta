@@ -183,8 +183,10 @@ def rust_program(gen: RustCodegen, structs: dict[str, StructDecl], calls: list[C
     arms = []
     for i, c in enumerate(calls):
         read = " ".join(f"let mut a{k}: {spell(p.type_ann)} = Plain::get(from);" for k, p in enumerate(c.fn.params))
-        args = ", ".join(f"&mut a{k}" if p.mutable and c.style != "owned" else f"a{k}.clone()" for k, p in enumerate(c.fn.params))
-        call = f"g::{c.name}({args})"
+        borrow = "&" if c.style == "borrowed" else ""
+        args = ", ".join(f"&mut a{k}" if p.mutable and c.style != "owned" else f"{'' if isinstance(p.type_ann, PrimitiveType) else borrow}a{k}.clone()"
+                         for k, p in enumerate(c.fn.params))
+        call = f"unsafe {{ g::{c.name}({args}) }}" if c.style == "borrowed" else f"g::{c.name}({args})"
         if c.kind != "verified":
             call = f"match {call} {{ Ok(v) => v, Err(why) => {{ to.push_str(\"refused \"); to.push_str(why); return; }} }}"
         after = " ".join(f"a{k}.put(to);" for k in range(len(c.fn.params)))
@@ -285,7 +287,7 @@ def _say(reply: Reply) -> str:
     return reply.error if reply.error is not None else json.dumps({"result": reply.result, "after": reply.after})[:600]
 
 
-def plan(fn: FnDecl, name: str, guard: Optional[str], target: str, accepted: list[Sample], refused: list[Env]) -> Iterator[Call]:
+def plan(fn: FnDecl, name: str, guard: Optional[str], proved: Optional[str], target: str, accepted: list[Sample], refused: list[Env]) -> Iterator[Call]:
     inputs = [s.inputs for s in accepted]
     owned = any(p.mutable and _accept_owned_argument(fn, p.type_ann) for p in fn.params)
     styles = ["ref", "plain"] if target == "python" else ["ref", "owned"] if owned and sum(p.mutable for p in fn.params) == 1 else ["ref"]
@@ -298,6 +300,8 @@ def plan(fn: FnDecl, name: str, guard: Optional[str], target: str, accepted: lis
         twins = [s for s in accepted if any(same(s.inputs[name], s.inputs[mutable.name]) for name in others)]
         if twins:
             yield Call(fn, name, "shared", "verified", [s.inputs for s in twins], twins)
+    if proved is not None:
+        yield Call(fn, proved, "borrowed", "verified", inputs, accepted)
     if guard is not None:
         yield Call(fn, guard, styles[0], "guard", inputs, accepted)
         if refused:
@@ -324,7 +328,8 @@ class Trial:
     details: dict[str, Any] = field(default_factory=dict)
 
 
-def prepare(program: Program, target: str, guards: dict[str, str], cases: Optional[GoldenCases], budget: Budget) -> Trial:
+def prepare(program: Program, target: str, guards: dict[str, str], cases: Optional[GoldenCases], budget: Budget,
+            proved: Optional[dict[str, str]] = None) -> Trial:
     """Choose the inputs and run the reference interpreter on them."""
     functions = [it for it in program.items if isinstance(it, FnDecl) and it.body is not None]
     sampler = Sampler(program)
@@ -354,7 +359,7 @@ def prepare(program: Program, target: str, guards: dict[str, str], cases: Option
             trial.findings.append(Finding("WARNING", "BRANCH_NOT_TESTED", f"No input was found for which the condition is {str(way).lower()}", fn.name, line, col))
         total.update(json.dumps([s.inputs for s in accepted], sort_keys=True).encode())
         name = gen._py_ident(fn.name) if target == "python" else gen._rs_ident(fn.name)
-        trial.calls += plan(fn, name, guards.get(fn.name), target, accepted, refused)
+        trial.calls += plan(fn, name, guards.get(fn.name), (proved or {}).get(fn.name), target, accepted, refused)
     trial.details = {"target": target, "functions": report, "inputs_sha256": total.hexdigest(), "runs": sum(len(c.cases) for c in trial.calls)}
     return trial
 
@@ -380,7 +385,7 @@ def compare(trial: Trial, code: str, limit_ms: int, folder: Path) -> list[Findin
 
 def translation_check(ctx: PluginContext) -> PluginOutput:
     """`ctx.program` is the verified implementation, `ctx.data` the finished code and where it will be written."""
-    trial = prepare(ctx.program, ctx.data["target"], ctx.data.get("guards", {}), ctx.cases, ctx.budget.share(2))
+    trial = prepare(ctx.program, ctx.data["target"], ctx.data.get("guards", {}), ctx.cases, ctx.budget.share(2), ctx.data.get("proved"))
     if trial.calls:
         trial.findings += compare(trial, ctx.data["code"], max(1, ctx.budget.left_ms()), ctx.data["folder"])
     return PluginOutput(trial.findings, trial.details)

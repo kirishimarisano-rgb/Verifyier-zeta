@@ -32,7 +32,7 @@ fn first(d: Deep, k: u32) -> i64
 { return d.rows[0][0]; }
 fn touch(a: Array<i64>, mut d: Deep, mut n: i64)
     requires { len(d.rows) > 0; n < 1000; len(a) >= 1; }
-    ensures { d.rows[0] == old(a); d.big == old(d.big); d.flag == !old(d.flag); d.tag.lambda == 5; n == old(n) + 1; }
+    ensures { len(d.rows) == len(old(d.rows)); d.rows[0] == old(a); d.big == old(d.big); d.flag == !old(d.flag); d.tag.lambda == 5; n == old(n) + 1; }
 {
     d.rows[0] = a;
     d.flag = !d.flag;

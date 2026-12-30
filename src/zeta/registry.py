@@ -40,12 +40,15 @@ ASSURANCE_PLUGINS: dict[str, BuiltinPlugin] = {
     "human-review": BuiltinPlugin(("audit", "lock", "build"), "zeta.review:human_review", slow=True),
     "cross-check": BuiltinPlugin(("verify", "build"), "zeta.cross_check:cross_check", slow=True),
     "translation-check": BuiltinPlugin(("build",), "zeta.translation_check:translation_check", slow=True),
+    "proved-rust": BuiltinPlugin(("build",), "zeta.proved_rust:proved_rust", slow=True),
 }
 # Execution order, whatever order the command line used. `receipt` has to stay last: it reports the results of all others.
 PLUGINS: dict[str, BuiltinPlugin] = {name: {**BUILTIN_PLUGINS, **ASSURANCE_PLUGINS}[name] for name in (
-    "golden-cases", "frame-check", "ambiguity-check", "human-review", "cross-check", "boundary-guard", "translation-check", "receipt")}
+    "golden-cases", "frame-check", "ambiguity-check", "human-review", "cross-check", "boundary-guard", "proved-rust", "translation-check", "receipt")}
 CONTRACT_PLUGINS = ("golden-cases", "frame-check", "ambiguity-check", "human-review")
 IMPLEMENTATION_PLUGINS = ("cross-check",)  # these look at the verified implementation instead of the contract
+# Code without run-time checks is only built together with everything that could find a mistake in it.
+COMPANIONS = {"proved-rust": ("cross-check", "boundary-guard", "translation-check")}
 PROFILES = ("fast", "deep")
 
 

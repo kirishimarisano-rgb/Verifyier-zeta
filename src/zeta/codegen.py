@@ -812,6 +812,7 @@ def build_verified(
 
     # Gate 3: contract plugins and entry guards. A plugin can append code or fail the build, nothing else.
     guards: dict[str, str] = {}
+    proved: dict[str, str] = {}
     locked_functions: list[str] = []
     if session is not None:
         assert mon.specification is not None
@@ -819,9 +820,13 @@ def build_verified(
         session.run_contract_plugins(mon.specification)
         session.run_implementation_plugins(prog)
         if "boundary-guard" in session.names:
-            guard = session.run_builtin("boundary-guard", prog, target=target, locked_functions=locked_functions)
+            guard = session.run_builtin("boundary-guard", prog, target=target, locked_functions=locked_functions, proved="proved-rust" in session.names)
             guards = guard.details.get("guards", {})
             code += "\n" + guard.code
+        if "proved-rust" in session.names:
+            fast = session.run_builtin("proved-rust", prog, target=target)
+            proved = fast.details.get("functions", {})
+            code += "\n" + fast.code
         if not session.passed:
             return report([_blocked_by_plugin(session)], verify_report=ver)
 
@@ -842,7 +847,7 @@ def build_verified(
         return report([{"rule": check[2], "message": check[1] or "Generated code does not compile"}], **results)
 
     if session is not None and "translation-check" in session.names:
-        session.run_builtin("translation-check", prog, target=target, code=code, guards=guards,
+        session.run_builtin("translation-check", prog, target=target, code=code, guards=guards, proved=proved,
                             folder=next(folder for folder in out_path.absolute().parents if folder.is_dir()))
         if not session.passed:
             return report([_blocked_by_plugin(session)], **results)

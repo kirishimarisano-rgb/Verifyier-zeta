@@ -431,6 +431,7 @@ class _RustGuard:
 
     def __init__(self, program: Program, spec_fns: dict[str, SpecFnDecl]) -> None:
         self.gen = RustCodegen(program, "", "")
+        self.proved = False  # call proved_<fn> instead of <fn>
         self.spec_fns = spec_fns
         self.needed: dict[str, None] = {}
         self._labels = 0
@@ -578,7 +579,11 @@ class _RustGuard:
                       f"        {_SOME}(false) => return {_ERR}({_rust_string('Precondition violated: ' + text)}),",
                       f"        {_NONE} => return {_ERR}({_rust_string('Precondition violated: cannot evaluate ' + text)}),",
                       "    }"]
-        lines += [f"    {_OK}(self::{gen._rs_ident(fn.name)}({', '.join(passed)}))", "}", ""]
+        if self.proved:  # every requires clause holds from here on, which is all that proved_<fn> asks for
+            borrowed = [name if p.mutable or not self._is_aggregate(p.type_ann) else f"&{name}" for p, name in zip(fn.params, passed)]
+            lines += [f"    {_OK}(unsafe {{ self::proved_{fn.name}({', '.join(borrowed)}) }})", "}", ""]
+        else:
+            lines += [f"    {_OK}(self::{gen._rs_ident(fn.name)}({', '.join(passed)}))", "}", ""]
         return "\n".join([*parts, *lines])
 
     def assemble(self, spec_fns: list[str], wrappers: list[str]) -> str:
@@ -600,6 +605,8 @@ def boundary_guard(ctx: PluginContext) -> PluginOutput:
     spec_fns = {it.name: it for it in program.items if isinstance(it, SpecFnDecl)}
     declared = {it.name for it in program.items if isinstance(it, (FnDecl, StructDecl))}
     guard: _PythonGuard | _RustGuard = (_PythonGuard if target == "python" else _RustGuard)(program, spec_fns)
+    if isinstance(guard, _RustGuard):
+        guard.proved = ctx.data.get("proved", False)
     findings: list[Finding] = []
 
     def attempt(fn: FnDecl, rule_span: Span, what: str, build: Callable[[], str]) -> str:

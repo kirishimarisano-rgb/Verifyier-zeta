@@ -34,7 +34,7 @@ from zeta.agent import AgentCommandError, build_agent_argv, resolve_program
 from zeta.anticheat import extract_contract_surface
 from zeta.ast_nodes import Program
 from zeta.cases import GoldenCases, load_cases, strict_json
-from zeta.registry import CONTRACT_PLUGINS, IMPLEMENTATION_PLUGINS, PLUGINS, PROFILES, PluginConfigError, plugins_for
+from zeta.registry import COMPANIONS, CONTRACT_PLUGINS, IMPLEMENTATION_PLUGINS, PLUGINS, PROFILES, PluginConfigError, plugins_for
 from zeta.typecheck import typecheck_program
 
 if TYPE_CHECKING:
@@ -169,6 +169,8 @@ class PluginConfig:
             raise PluginConfigError("--signers-sha256 needs a signers file: --signers <file>")
         if self.sign_key_path is not None and "receipt" not in wanted:
             raise PluginConfigError("--sign-key signs a receipt: add --receipt <file>")
+        for name in [n for n in wanted if n in COMPANIONS]:
+            wanted.update(COMPANIONS[name])
         return [name for name in PLUGINS if name in wanted]
 
     def active(self, command: str) -> bool:

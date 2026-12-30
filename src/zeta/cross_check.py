@@ -26,10 +26,16 @@ class NoSolver(Exception):
     """There is no usable set of answers."""
 
 
-def ask(found: list[Query], budget: Budget) -> tuple[str, list[dict[str, Any]]]:
-    """The solver's name and one reply per query. Replies are matched to the exact text that was asked."""
+def ask(found: list[Query], budget: Budget, required: bool = True) -> tuple[str, list[dict[str, Any]]]:
+    """The solver's name and one reply per query. Replies are matched to the exact text that was asked.
+
+    With `required`, one lost proof ends the run and leaves the rest unanswered. Otherwise every query gets a short try.
+    """
+    def optional(q: Query) -> bool:
+        return not required or q.rule == "requires"
+
     payload = json.dumps({"queries": [
-        {"scripts": q.scripts, "tries": TRIES_MS if q.rule != "requires" else TRIES_MS[:1], "required": q.rule != "requires"} for q in found]})
+        {"scripts": q.scripts, "tries": TRIES_MS[:1] if optional(q) else TRIES_MS, "required": not optional(q)} for q in found]})
     argv = [sys.executable, "-P", "-c", _BOOT, str(Path(__file__).resolve().parent.parent)]
     code, output, stderr, problem = _execute(argv, payload.encode("utf-8"), max(1, budget.left_ms()))
     if problem is not None:
