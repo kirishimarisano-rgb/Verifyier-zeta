@@ -51,7 +51,7 @@ from zeta.ast_nodes import (
 )
 from zeta.contract_checks import ContractModel, Leaf, Outcome, Typed, ValueMismatch, differ, find, from_model, to_z3
 from zeta.edges import Edges, can_answer
-from zeta.influence import NOTHING, RESULT, VALID, Influence, aspects, whole
+from zeta.influence import NOTHING, RESULT, VALID, Influence, aspects
 from zeta.instances import ground, limit_work
 from zeta.interp import Env, Interpreter, Undecided, Undefined, conforms, same
 from zeta.mutate import Mutant, amount_mutants, edge_mutants, edit_mutants, exception_mutants, gap_mutants, inner_gap_mutants, walk
@@ -1298,11 +1298,10 @@ class Explorer:
         paths, given, found = aspects(self._leaves(self.models[function])), list(questions), []
         for output in self.influence.outputs(function) if len(paths) > 1 else []:
             known = {path for q in given if isinstance(q, Decides) and q.function == function and q.output == output for path in q.paths}
-            others = [path for path in paths if whole(path) != output]  # whether something can stay as it is, is no useful question
-            hidden = [path for path in others if self.influence.agrees_about_answer(function, path, True, output) is not True and self.influence.agrees(function, path, RESULT) is not False]
+            hidden = [path for path in paths if self.influence.agrees_about_answer(function, path, True, output) is not True and self.influence.agrees(function, path, RESULT) is not False]
             if left := [path for path in hidden if path not in known]:
-                shown = {*left, *[path for path in others if path not in known and self.influence.decides(function, path, output)][:len(left)]}
-                found.append(Decides(function, [path for path in others if path in shown], output))
+                shown = {*left, *[path for path in paths if path not in known and self.influence.decides(function, path, output)][:len(left)]}
+                found.append(Decides(function, [path for path in paths if path in shown], output))
         return found
 
     def reply(self, question: Question) -> Optional[Answer]:

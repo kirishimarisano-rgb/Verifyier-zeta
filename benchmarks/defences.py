@@ -127,6 +127,7 @@ DEFENCES: dict[str, list[tuple[str, str, str, str]]] = {
         ("a doubt whether there is one value", "influence.py", "if self.one_answer(function, path) is not False] if", "if self.one_answer(function, path) is True] if"),
         ("a doubt whether an input changes this part", "scenes.py", "self.influence.agrees_about_answer(function, path, True, output) is not True and", "self.influence.agrees_about_answer(function, path, True, output) is False and"),
         ("an input that is only copied elsewhere", "scenes.py", "self.influence.agrees(function, path, RESULT) is not False]", "self.influence.expected(function, path) == RESULT]"),
+        ("an item that depends on its own old value", "scenes.py", "            hidden = [path for path in paths if", "            hidden = [path for path in paths if path != output and"),
         ("rows that are not all answered with no", "scenes.py", "if path not in known and self.influence.decides(function, path, output)][:len(left)]}", "if False]}"),
         ("every part and not the answer alone", "influence.py", "            varying = [path for path, _ in self.explorer._output_leaves(model) if", "            varying = [path for path, _ in self.explorer._output_leaves(model) if path == _ANSWER and"),
         ("an input that is said to change nothing", "influence.py", "            return _not(self.decides(function, path, output))", "            return True"),

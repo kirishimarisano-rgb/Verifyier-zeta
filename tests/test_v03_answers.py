@@ -131,6 +131,15 @@ def test_it_is_only_asked_where_it_says_something_new():
     assert asks(fn.format("mut x: i64, y: bool, z: i64", "-> bool", "result ==> y; x == z;")) == [("x", ["y", "z"])]  # two answers can be right
 
 
+def test_a_rule_about_its_own_old_value():
+    """Whoever has many points gets no more. The old points matter for `urgent` anyway."""
+    text = "c.points == (if country == 6 && age <= 35{} {{ 10 }} else {{ 0 }}); c.urgent == (old(c.points) >= 4104 || age < 60); c.open == old(c.open); c.state == old(c.state);"
+    forgotten, meant = (load(CASE.replace("RULES", text.format(rule)).replace("requires {", "requires { c.points >= 0; c.points <= 9999;")) for rule in ("", " && old(c.points) < 6959"))
+    findings = check(forgotten, answered(forgotten, explorer(meant))).findings
+    assert any("the reviewer says that c.points can change c.points, but in this contract it can only change other things" in f.message for f in findings)
+    assert not check(meant, answered(meant, explorer(meant))).findings
+
+
 def test_the_question_does_not_give_the_answer_away():
     """All rows about blind spots would be answered with no. So others are mixed in, as many as there are."""
     e = explorer(load(CASE.replace("RULES", "c.open == (age >= 18); c.urgent == (country == 3);" + KEPT)))
@@ -194,7 +203,7 @@ def test_the_question_cannot_be_left_out(monkeypatch):
     who, asked = explorer(program), deck(program)
     said = [(q, who.reply(q)) for q in asked.questions]
     assert {".".join(q.output): (q.paths, a.decides) for q, a in said if isinstance(q, Decides)} == {
-        "b.lent": ([("b", "loans"), ("r", "books")], set()),  # it is lent afterwards in any case
+        "b.lent": ([("b", "loans"), ("b", "lent"), ("r", "books")], set()),  # it is lent afterwards in any case
         "r.books": ([("b", "loans"), ("b", "lent")], {("b", "lent")}), "result": ([("b", "loans"), ("b", "lent")], {("b", "lent")})}
     assert [type(q) for q in asked.questions][:3] == [Matters, Changes, Decides]
 
