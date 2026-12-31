@@ -40,6 +40,7 @@ from zeta.verifier import Verifier, Z3TypeRegistry, eval_spec_expr
 MAX_CONSTANT_ROUNDS = 24
 MAX_CONCRETE_ARRAY = 64
 SHAPE_SIZES = (1, 2, 0, 3)
+RETRY_SEEDS = (1, 2, 3)  # further attempts at a query that Z3 leaves open, each with a tenth of the time
 
 
 @dataclass
@@ -107,6 +108,40 @@ class AuditReport:
         }
 
 
+class _Solver(z3.Solver):
+    """Ask again from another starting point when Z3 finds no answer.
+
+    Whether a query takes milliseconds or runs into the timeout can depend on nothing but the names in it, and then the
+    same good contract passes the audit on one day and fails on the next. Every attempt decides the same assertions, so
+    any definite answer counts. Without one the result stays `unknown`, which is an error.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._limit, self._answered = 0, None
+
+    def set(self, *args: Any, **keys: Any) -> None:
+        super().set(*args, **keys)
+        if args and args[0] == "timeout":
+            self._limit = args[1]
+
+    def check(self, *assumptions: z3.BoolRef) -> z3.CheckSatResult:
+        self._answered = None
+        result = super().check(*assumptions)
+        for seed in RETRY_SEEDS if result == z3.unknown else ():
+            again = z3.Solver()
+            again.set("timeout", max(1, self._limit // 10))
+            again.set("random_seed", seed)
+            again.add(*self.assertions())
+            if (result := again.check(*assumptions)) != z3.unknown:
+                self._answered = again
+                break
+        return result
+
+    def model(self) -> z3.ModelRef:
+        return self._answered.model() if self._answered is not None else super().model()
+
+
 class ContractAuditor:
     def __init__(self, program: Program, timeout_ms: int = 5000) -> None:
         self.program = program
@@ -149,7 +184,7 @@ class ContractAuditor:
         if spec.requires:
             types = {p.name: p.type_ann for p in spec.params}
             env = {p.name: reg.fresh_const(p.name, p.type_ann) for p in spec.params}
-            solver = z3.Solver()
+            solver = _Solver()
             solver.set("timeout", self.timeout_ms)
             for name, value in env.items():
                 solver.add(*reg.type_bounds(value, types[name]))
@@ -182,7 +217,7 @@ class ContractAuditor:
             return result
         hints = [h for value, t in values for h in self._singleton_arrays(value, t, reg)]
         if hints:
-            witness = z3.Solver()
+            witness = _Solver()
             witness.set("timeout", self.timeout_ms)
             witness.add(*solver.assertions(), *hints)
             if witness.check() == z3.sat:
@@ -229,7 +264,7 @@ class ContractAuditor:
 
         if not valid_samples:
             # Double-check without small-array hints whether truly unsat
-            s = z3.Solver()
+            s = _Solver()
             s.set("timeout", self.timeout_ms)
             for c in param_bounds:
                 s.add(c)
@@ -289,7 +324,7 @@ class ContractAuditor:
                 base_constraints=param_bounds + [z3.Not(req_conj)],
                 count=2,
             )
-            violated = z3.Solver()
+            violated = _Solver()
             violated.set("timeout", self.timeout_ms)
             violated.add(*param_bounds, z3.Not(req_conj))
             if not invalid_samples and violated.check() == z3.unsat:
@@ -329,7 +364,7 @@ class ContractAuditor:
         is_void = isinstance(fn.return_type, PrimitiveType) and fn.return_type.name == "void"
 
         # Check whether ANY valid input/output pair can satisfy ensures (detect impossible postcondition)
-        feas_solver = z3.Solver()
+        feas_solver = _Solver()
         feas_solver.set("timeout", self.timeout_ms)
         for c in param_bounds:
             feas_solver.add(c)
@@ -414,7 +449,7 @@ class ContractAuditor:
             ens_conj = z3.And(*ens_exprs)
 
             # Lazy impl smuggles through iff NO valid input violates ensures with this candidate!
-            s = z3.Solver()
+            s = _Solver()
             s.set("timeout", self.timeout_ms)
             for c in param_bounds:
                 s.add(c)
@@ -569,7 +604,7 @@ class ContractAuditor:
     ) -> list[dict[str, Any]]:
         if not fn.params:
             # 0-parameter function: either satisfiable once or not at all
-            s = z3.Solver()
+            s = _Solver()
             s.set("timeout", self.timeout_ms)
             for c in base_constraints:
                 s.add(c)
@@ -596,7 +631,7 @@ class ContractAuditor:
         for _ in range(count):
             model: Optional[z3.ModelRef] = None
             for use_hints in ([True, False] if small_array_hints else [False]):
-                s = z3.Solver()
+                s = _Solver()
                 s.set("timeout", self.timeout_ms)
                 for c in base_constraints:
                     s.add(c)
@@ -710,7 +745,7 @@ class _ConstantSearch:
         return outcomes
 
     def _solver(self, *constraints: z3.BoolRef) -> z3.Solver:
-        solver = z3.Solver()
+        solver = _Solver()
         solver.set("timeout", self.auditor.timeout_ms)
         solver.add(*constraints)
         return solver

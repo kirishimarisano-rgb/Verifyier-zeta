@@ -235,6 +235,12 @@ DEFENCES: dict[str, list[tuple[str, str, str, str]]] = {
         ("asking on when nothing fits", "repair.py", "        return list({i: q for q in found if (i := question_id(q)) not in known}.values())[:most]", "        return []"),
         ("the proposal is what was tested", "repair.py", "    if contract_sha256(program) != contract_sha256(Program(repair.items)):", "    if False:"),
     ],
+    "audit": [
+        ("bad luck is no verdict", "auditor.py", "for seed in RETRY_SEEDS if result == z3.unknown else ():", "for seed in ():"),
+        ("a retry asks the same question", "auditor.py", "            again.add(*self.assertions())\n", ""),
+        ("a retry keeps the assumptions", "auditor.py", "again.check(*assumptions)", "again.check()"),
+        ("no answer after every retry", "auditor.py", "                self._answered = again\n                break\n        return result", "                self._answered = again\n                break\n        return z3.sat if result == z3.unknown else result"),
+    ],
     "suggest": [
         ("the verifier has the last word", "suggest.py", "result.verified = report.passed", "result.verified = True"),
         ("hints cannot change the contract", "suggest.py", "contract_sha256(program) != contract or ", ""),
