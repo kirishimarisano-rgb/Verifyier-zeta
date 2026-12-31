@@ -34,6 +34,8 @@ dl.values dt { color:var(--soft); } dl.values dd { margin:0; font-weight:600; ov
 .leaf .name { display:block; } .error { color:var(--warn); } .notice { background:var(--warnbg); color:var(--warn); border-radius:8px; padding:.6rem .9rem; }
 .option { border:1px solid var(--line); border-radius:10px; padding:.7rem 1rem; margin:.7rem 0; }
 .codes { display:grid; gap:.4rem; } .code { display:flex; gap:.6rem; align-items:center; justify-content:space-between; border-top:1px solid var(--line); padding-top:.4rem; }
+.wide { overflow-x:auto; } table { border-collapse:collapse; width:100%; font-variant-numeric:tabular-nums; } th, td { text-align:left; padding:.45rem .7rem .45rem 0; border-top:1px solid var(--line); vertical-align:middle; } thead th { border-top:0; color:var(--soft); font-weight:400; font-size:.93rem; }
+td { font-weight:600; } td button { font-weight:400; padding:.25rem .6rem; min-height:2.2rem; } td.answer .row { flex-wrap:nowrap; } td.answer input.num { width:9rem; } .tight { gap:.35rem; flex-wrap:nowrap; } .tight button { white-space:nowrap; font-size:.9rem; }
 nav { display:flex; justify-content:space-between; gap:.7rem; margin-top:1.3rem; }
 .row .row { flex:0 1 auto; } .list { display:grid; grid-template-columns:repeat(auto-fill,minmax(14rem,1fr)); gap:0 .8rem; } .list h2 { grid-column:1/-1; } .list button { display:flex; width:100%; justify-content:space-between; gap:1rem; text-align:left; margin:.35rem 0; } .done { color:var(--ok); }
 @media (max-width:34rem) { header strong { display:none; } dl.values { grid-template-columns:1fr; gap:0; } dl.values dd { margin-bottom:.5rem; } }

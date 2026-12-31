@@ -51,6 +51,9 @@ Report only what you reproduced, with the input, the command and the observed ou
    - Can a user-chosen name capture a guard helper, or change the verified code in front of it?
    - Does a receipt ever claim more than was checked: hashes of other bytes, a missing assumption, a skipped plugin, `compile_checked` without a compiler run?
 10. **Question Engine (`src/zeta/mutate.py`, `scenes.py`, `interp.py`)** — it claims that every near miss is ruled out by an answer or proved to mean the same:
+   - Find a rule that is missing from a contract, or an exception to a rule that is too strict, and that the borderline questions (`src/zeta/edges.py`, `benchmarks/forgotten_rules.py`) do not bring up. One kind is known: a rule about two inputs that are both far from every limit of the contract.
+   - The same for functions that calculate (`src/zeta/scales.py`, `forgotten_rules.py --numbers`). Known: an exception for one single number, and a rule that needs three inputs to be just right.
+   - Can a record contain a `span` answer about a situation that is not borderline, or about values that hide the problem, and still count? Can a doubt of the solver be taken for a yes?
    - Find a wrong contract that a truthful, complete reviewer approves. `benchmarks/contract_errors.py` lists the kinds of mistakes that were tried; look for kinds that are missing there, above all things a contract never mentions.
    - `influence.py` decides whether a contract contradicts "the age can change what comes out". Find a contract that ignores an input and still agrees, or one that uses it and is said to ignore it: values read only after the call, copies, spec fns that call each other, arrays, inputs that cannot vary alone. `benchmarks/fuzz_influence.py` compares it with all inputs of small random contracts.
    - Is a near miss ever called harmless although it is not (`equivalent`, `undefined`)? That verdict rests on Z3 alone.

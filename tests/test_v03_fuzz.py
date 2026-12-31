@@ -11,10 +11,11 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "benchmarks"))
 
+import fuzz_edges  # noqa: E402
 import fuzz_influence  # noqa: E402
 import fuzz_prover  # noqa: E402
 import fuzz_same_meaning  # noqa: E402
-from zeta import influence, verifier  # noqa: E402
+from zeta import edges, influence, verifier  # noqa: E402
 from zeta.interp import Interpreter  # noqa: E402
 from zeta.scenes import Explorer  # noqa: E402
 
@@ -67,6 +68,21 @@ def test_what_makes_a_difference_really_does():
     assert not [r["wrong"] for r in rows if r["verdict"] == "WRONG"]
     claims = sum((r["claims"] for r in rows if r["verdict"] != "skipped"), Counter())
     assert claims["result"] >= 5 and claims["nothing"] >= 5 and claims["valid or nothing"] >= 5 and not [c for c in claims if "?" in c]
+
+
+def test_ranges_are_what_they_are_said_to_be():
+    rows = [fuzz_edges.judge(seed) for seed in range(8000, 8040)]
+    assert not [r["wrong"] for r in rows if r["wrong"]]
+    claims = sum((r["claims"] for r in rows), Counter())
+    assert min(claims[k] for k in ("a range", "a range with exceptions", "values", "never", "possible at all", "limits shown")) >= 5
+    assert not [c for c in claims if "undecided" in c]
+
+
+@pytest.mark.parametrize("kind", fuzz_edges.DAMAGE)
+def test_a_mistake_about_ranges_is_noticed(kind, monkeypatch):
+    for name in ("_first", "limits", "_on_line", "_together", "agrees"):
+        monkeypatch.setattr(edges.Edges, name, edges.Edges.__dict__[name])  # put back afterwards
+    assert fuzz_edges.damaged(kind, range(1_000_000, 1_000_012)) is not None
 
 
 def test_a_mistake_about_differences_is_noticed(monkeypatch):

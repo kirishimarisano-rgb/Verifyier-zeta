@@ -18,11 +18,13 @@ import z3
 from v03_shared import ACCOUNT, BODY, SPEC, all_rules, ideal, load, pems, project, questions, rules, run, session, write_signers  # noqa: F401
 from zeta import keys, review, review_page
 from zeta.ast_nodes import Program
+from zeta.edges import Edges
+from zeta.interp import Undecided
 from zeta.keys import RECEIPT_DOMAIN, REVIEW_DOMAIN, load_signers, new_key, valid
 from zeta.mutate import contract_items, edit_mutants
 from zeta.registry import ReviewError
 from zeta.review import Record, check, deck, make_session, read_record, record_text, sign
-from zeta.scenes import Answer, Case, Choice, Explorer, Limit, Matters, Reach, flat, get
+from zeta.scenes import Answer, Case, Choice, Explorer, Limit, Matters, Reach, Span, flat, get
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -125,6 +127,19 @@ def test_what_was_said_about_the_input_survives_another_result_type(session):
     assert "REVIEW_DISAGREES" in rules(check(stricter, record))
 
 
+def test_a_contract_without_a_meaning_is_refused():
+    """A real miss of the benchmark: nothing says that the size stays, so `a.items[old(a.next)]` may lie outside. The audit finds
+    that, and the near misses are just as meaningless. A review that skips them all would be complete."""
+    text = """struct Ring { items: Array<i64>, next: int, }
+fn push(mut a: Ring, x: i64) -> bool requires { 0 <= a.next; a.next < len(a.items); }
+    ensures { result; KEEPS a.items[old(a.next)] == x; 0 <= a.next; a.next < len(a.items); };"""
+    good, bad = load(text.replace("KEEPS", "len(a.items) == old(len(a.items));")), load(text.replace("KEEPS", ""))
+    for program, expected in ((good, False), (bad, True)):
+        asked, explorer = deck(program), Explorer(contract_items(good))
+        output = check(program, Record((make_session("Ming", asked.contract_sha256, [(q, explorer.reply(q)) for q in asked.questions]),)))
+        assert ("REVIEW_NO_MEANING" in rules(output)) == expected
+
+
 def test_an_undecided_solver_never_passes(session, monkeypatch):
     monkeypatch.setattr(Explorer, "_attempts", lambda *a: z3.unknown)
     monkeypatch.setattr("zeta.scenes.find", lambda *a: z3.unknown)
@@ -190,6 +205,136 @@ def test_a_contract_that_looks_at_something_it_should_not(session):
                and "says that some values of b.country are not valid, but this contract accepts all of them" in f.message for f in changed)
     assert any(f.rule == "REVIEW_INCOMPLETE" and "whether these make a difference: amount, b.age, b.blocked, b.country, b.id" in f.message for f in findings(others))
     assert "REVIEW_UNSURE" in {f.rule for f in findings([*others, (general, None)])}
+
+
+TICKET = load("""
+fn enter(age: u32, zone: u32, day: i64) -> bool
+    requires { zone <= 3; day >= 1; }
+    ensures { result == (age >= 18 && day <= 365 && day != 100 && (zone != 3 || age >= 21)); };
+""")
+
+
+@pytest.mark.parametrize("rule", ["b.country != 8", "amount % 10 == 0", "amount <= 300 || b.age >= 21", "b.country != 3 || amount <= 50"])
+def test_one_more_rule_that_nobody_wrote_down(rule):
+    """The contract uses every input, and it is still incomplete. Only a case that is borderline in every way shows it."""
+    written = "amount <= 500 && b.age >= 18 && b.country != 7 && !b.blocked && b.score > 20 && b.id > 0"
+    sale = SALE.replace("blocked: bool,", "blocked: bool, score: u32,")
+    meant, wrong = load(sale.replace("RULES", f"{written} && ({rule})")), load(sale.replace("RULES", written))
+    person, itself, asked = Explorer(contract_items(meant)), Explorer(contract_items(wrong)), deck(wrong)
+    spans = [q for q in asked.questions if isinstance(q, Span) and q.inputs]
+    assert {".".join(q.path) for q in spans} == {"amount", "b.age", "b.country", "b.score", "b.id"} and len(asked.questions) <= 20
+    assert all((q.inputs["amount"], q.inputs["b"]["age"], q.inputs["b"]["score"]) == (500, 18, 21) for q in spans)
+
+    def verdict(who):
+        return rules(check(wrong, Record((make_session("Ming", asked.contract_sha256, [(q, who.reply(q)) for q in asked.questions]),))))
+
+    assert "REVIEW_DISAGREES" in verdict(person) and not verdict(itself)
+
+
+@pytest.mark.parametrize("rule, exception, value", [
+    ("b.country != 3", "amount <= 50", {"country": 3}), ("b.age >= 18", "b.country == 1", {"age": 17}), ("!b.blocked", "amount <= 20", {"blocked": 1}),
+])
+def test_a_rule_that_is_too_strict(rule, exception, value):
+    """The contract always refuses country 3. The person knows an exception, and no near miss of the contract hints at it."""
+    wrong, meant = (load(SALE.replace("RULES", f"amount <= 500 && {r}")) for r in (rule, f"({rule} || {exception})"))
+    person, itself, asked = Explorer(contract_items(meant)), Explorer(contract_items(wrong)), deck(wrong)
+    ((name, special),) = value.items()
+    loose = [q for q in asked.questions if isinstance(q, Span) and not q.inputs]
+    assert ("b", name) in {q.path for q in loose}
+    told = [(q, person.reply(q)) for q in asked.questions]
+    assert Edges.claims(next(a for q, a in told if q in loose and q.path == ("b", name)), special, [0, 1] if name == "blocked" else None)
+    found = check(wrong, Record((make_session("Ming", asked.contract_sha256, told),))).findings
+    assert any(f.rule == "REVIEW_DISAGREES" and f"the values of b.{name} for which sell can say yes at all" in f.message for f in found)
+    right = [(q, itself.reply(q)) for q in asked.questions]
+    assert not check(wrong, Record((make_session("Ming", asked.contract_sha256, right),))).findings
+    left_out = [(q, a) for q, a in right if not (q in loose and q.path == ("b", name))]
+    assert "REVIEW_INCOMPLETE" in rules(check(wrong, Record((make_session("Ming", asked.contract_sha256, left_out),))))
+
+
+def test_a_question_that_is_not_borderline_does_not_count():
+    """Whoever writes the questions could ask about a harmless situation instead. The check finds out."""
+    asked, explorer = deck(TICKET), Explorer(contract_items(TICKET))
+    said = [(q, explorer.reply(q)) for q in asked.questions]
+    spans = [(q, a) for q, a in said if isinstance(q, Span) and q.inputs]
+    assert {q.path: q.values for q, _ in spans} == {("age",): None, ("day",): None, ("zone",): [0, 1, 2, 3, 4, 5, 6]}
+
+    def findings(changed):
+        rest = [(q, a) for q, a in said if not (isinstance(q, Span) and q.inputs)]
+        return check(TICKET, Record((make_session("Ming", asked.contract_sha256, [*rest, *((q, explorer.reply(q)) for q in changed)]),))).findings
+
+    assert not findings([q for q, _ in spans])
+    for question, _ in spans:
+        others = [q for q, _ in spans if q is not question]
+        harmless = replace(question, inputs={"age": 50, "zone": 1, "day": 30})
+        # Everybody of 18 is refused in zone 3 anyway, so "never" is a true answer that says nothing about other rules.
+        refused = replace(question, inputs={"age": 18, "zone": 3, "day": 365})
+        for bad in ([], [harmless], [refused], [replace(question, values=question.values[:-1])] if question.values else [replace(question, values=[17, 18, 19])]):
+            found = findings([*others, *bad])
+            assert {f.rule for f in found} == {"REVIEW_INCOMPLETE", "REVIEW_TOO_FEW"} and any(
+                f"the values of {question.path[0]} for which enter(" in f.message for f in found), (question, bad)
+
+
+def test_no_limit_means_as_far_as_the_system_can_store_it():
+    program = load("fn f(x: i64, y: i64) -> bool ensures { result == (x + 5 >= y && x <= 9223372036854775000 && y >= 3); };")
+    asked, explorer = deck(program), Explorer(contract_items(program))
+    for low, high, good in ((-2, None, True), (-2, 9223372036854775000, True), (-2, 10**14, False), (None, None, False), (-1, None, False)):
+        x = next(q for q in asked.questions if isinstance(q, Span) and q.path == ("x",) and q.inputs)
+        said = [(q, Answer(True, low=low, high=high) if q is x else explorer.reply(q)) for q in asked.questions]
+        assert x.inputs == {"x": -2, "y": 3}
+        assert ("REVIEW_DISAGREES" not in rules(check(program, Record((make_session("Ming", asked.contract_sha256, said),))))) == good, (low, high)
+
+
+def test_a_doubt_about_borderline_cases_blocks(monkeypatch):
+    asked, explorer = deck(TICKET), Explorer(contract_items(TICKET))
+    record = Record((make_session("Ming", asked.contract_sha256, [(q, explorer.reply(q)) for q in asked.questions]),))
+    assert not check(TICKET, record).findings
+    for name, broken in (("line", lambda *a, **k: (_ for _ in ()).throw(Undecided("no idea"))), ("corners", lambda *a: (_ for _ in ()).throw(Undecided("no idea"))),
+                         ("agrees", lambda *a: None)):
+        with monkeypatch.context() as m:
+            m.setattr(Edges, name, broken)
+            assert "REVIEW_UNDECIDED" in rules(check(TICKET, record)), name
+
+
+def test_after_a_change_the_borderline_questions_are_new():
+    """18 becomes 21: what was said about people of 18 no longer shows the limit."""
+    new = load("fn enter(age: u32, zone: u32, day: i64) -> bool requires { zone <= 3; day >= 1; } ensures { result == (age >= 21 && day <= 365 && (zone != 3 || age >= 23)); };")
+    asked, explorer = deck(TICKET), Explorer(contract_items(TICKET))
+    record = Record((make_session("Ming", asked.contract_sha256, [(q, explorer.reply(q)) for q in asked.questions]),))
+    again = [q for q in deck(new, record, "Ming").questions if isinstance(q, Span)]
+    assert {q.path for q in again if q.inputs and q.inputs["age"] == 21 and q.inputs["day"] == 365} == {("age",), ("zone",), ("day",)}
+
+
+@pytest.mark.parametrize("question, answer", [
+    ({"values": None}, {"allowed": True, "low": 1, "high": 5}),
+    ({"values": None}, {"allowed": True, "low": 1, "high": 5, "gaps": [1]}),
+    ({"values": None}, {"allowed": True, "low": 1, "high": 5, "gaps": [3, 3]}),
+    ({"values": None}, {"allowed": True, "low": 1, "high": 5, "gaps": [9]}),
+    ({"values": None}, {"allowed": True, "low": 5, "high": 1, "gaps": []}),
+    ({"values": None}, {"allowed": False, "gaps": []}),
+    ({"values": None}, {"other": False}),
+    ({"values": None}, {"other": True, "allowed": True}),
+    ({"values": None}, {"values": [1]}),
+    ({"values": [1, 2]}, {"values": [3]}),
+    ({"values": [1, 2]}, {"other": True}),
+    ({"values": [1, 2]}, {"allowed": True, "low": 1, "high": 2, "gaps": []}),
+    ({"values": []}, {"values": []}),
+    ({}, {"other": True}),
+])
+def test_odd_statements_about_borderline_cases_are_refused(question, answer):
+    base = {"kind": "span", "function": "f", "inputs": {"x": 1}, "path": ["x"]}
+
+    def read(q, a):
+        payload = {"schema_version": "zeta-review-session-v0.3", "reviewer": "Ming", "date": "2026-12-31", "contract_sha256": "0" * 64, "words_sha256": None,
+                   "follows": [], "answers": [{"question": q, "answer": a}]}
+        given = review.read_session({"payload": json.dumps(payload)}, "test").given[0]
+        assert review.answer_to_dict(given.question, given.answer) == a and given.question.to_dict() == q
+        return given
+
+    with pytest.raises(ReviewError):
+        read({**base, **question}, answer)
+    assert read({**base, "values": None}, {"allowed": True, "low": None, "high": 5, "gaps": [-3, 4]}).answer.gaps == {-3, 4}
+    assert read({**base, "values": [1, 2]}, {"values": [2]}).answer.values == {2} and read({**base, "values": None}, {"other": True}).answer.other
+    assert not read({**base, "values": None}, {"allowed": False}).answer.allowed
 
 
 def test_a_new_input_is_asked_about_alone():
@@ -631,6 +776,19 @@ def test_words_must_belong_to_the_contract(tmp_path):
             review_page.load_words(path, SPEC)
 
 
+def test_the_page_accepts_only_exceptions_within_the_range(tmp_path):
+    """A slip in this field must not turn into another answer."""
+    if shutil.which("node") is None:
+        pytest.skip("needs Node.js")
+    script = (ROOT / "src/zeta/review_page.js").read_text(encoding="utf-8")
+    start, end = script.index("const gapsOf"), script.index("function verdict(")
+    cases = [["", True], ["5", True], ["５， 6、7", True], ["-5", False], ["1", False], ["9", False], ["5,5", False], ["5,05", False], ["5-6", False], ["5.5", False], ["x", False]]
+    code = ("const isInt = s => /^-?\\d+$/.test(s), t = k => k;" + script[start:end]
+            + f"console.log(JSON.stringify({json.dumps(cases)}.map(([gaps]) => gapProblem({{ gaps, low: '1', high: '9' }}) === null)));")
+    done = subprocess.run(["node", "-e", code], capture_output=True, encoding="utf-8", timeout=60)
+    assert json.loads(done.stdout) == [good for _, good in cases], done.stderr
+
+
 SHIM = """
 const fs = require("fs"), node = () => ({ style: {}, append() {}, setAttribute() {}, addEventListener() {}, replaceChildren() {}, querySelector: () => null, focus() {}, textContent: "" });
 const parts = {}, page = fs.readFileSync(process.argv[2], "utf8"), pick = r => r.exec(page)[1];
@@ -647,12 +805,16 @@ def draft(explorer: Explorer, question, answer: Answer) -> dict:
     """An answer the way the page keeps it while it is being edited."""
     if isinstance(question, Reach):
         return {"codes": {str(v): v in answer.values for v in question.values}}
+    if isinstance(question, Span) and question.values is not None:
+        return {"codes": {str(v): v in answer.values for v in question.values}}
+    if answer.other:
+        return {"complex": True, "gaps": "5, x"}
     if isinstance(question, Matters):
         return {"matters": {".".join(p): "result" if p in answer.matters else "valid" if p in answer.limited else "nothing" for p in question.paths}}
     if not answer.allowed:
         return {"allowed": False}
-    if isinstance(question, Limit):
-        return {"allowed": True, **{k: None if v is None else str(v) for k, v in (("low", answer.low), ("high", answer.high))},
+    if isinstance(question, (Limit, Span)):
+        return {"allowed": True, "gaps": " ，".join(map(str, sorted(answer.gaps))), **{k: None if v is None else str(v) for k, v in (("low", answer.low), ("high", answer.high))},
                 "nolow": answer.low is None, "nohigh": answer.high is None}
     if isinstance(question, Choice):
         return {"allowed": True, "right": {str(i): i in answer.right for i in range(len(question.options))}}
@@ -662,7 +824,7 @@ def draft(explorer: Explorer, question, answer: Answer) -> dict:
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="needs Node.js")
 @pytest.mark.parametrize("language", ["zh", "en"])
-@pytest.mark.parametrize("program", [SPEC, BIG], ids=["account", "big"])
+@pytest.mark.parametrize("program", [SPEC, BIG, TICKET], ids=["account", "big", "ticket"])
 def test_the_page_exports_exactly_what_was_answered(program, language, tmp_path):
     asked, explorer = deck(program), Explorer(contract_items(program))
     big = Case("grow", {"b": {"size": 2**64 - 1, "label": True}, "by": [10**30, -5], "code": 3})
@@ -674,6 +836,12 @@ def test_the_page_exports_exactly_what_was_answered(program, language, tmp_path)
         asked.questions.append(vague)
         replies.append(Answer(True))
         answers[review.question_id(vague)] = {**draft(explorer, vague, explorer.reply(vague)), "vague": True}
+    if program is TICKET:  # the two answers that this contract does not need
+        assert {type(q) for q in asked.questions} >= {Span} and any(a.gaps for a in replies) and any(q.values for q in asked.questions if isinstance(q, Span))
+        for age, said in ((40, Answer(False)), (41, Answer(True, other=True))):
+            asked.questions.append(more := Span("enter", {"age": age, "zone": 1, "day": 1}, ("age",)))
+            replies.append(said)
+            answers[review.question_id(more)] = draft(explorer, more, said)
     for name, text in (("page.html", review_page.render(program, asked, title="t")), ("answers.json", json.dumps(answers)), ("shim.js", SHIM)):
         (tmp_path / name).write_text(text, encoding="utf-8")
     done = subprocess.run(["node", str(tmp_path / "shim.js"), str(tmp_path / "page.html"), str(tmp_path / "answers.json"), language],
@@ -682,4 +850,8 @@ def test_the_page_exports_exactly_what_was_answered(program, language, tmp_path)
     session = review.read_session({"payload": done.stdout}, "page")
     assert [(g.question, g.answer) for g in session.given] == list(zip(asked.questions, replies))
     assert session.contract_sha256 == asked.contract_sha256 and session.reviewer == "Ming"
+    if program is TICKET:
+        assert {f.message.split("; ")[0].split("the reviewer says ")[1] for f in check(program, Record((session,))).findings if f.rule == "REVIEW_DISAGREES"} == {
+            "never yes", "yes for something other than a range with exceptions"}
+        return
     assert not check(program, Record((session,))).findings

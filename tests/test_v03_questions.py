@@ -18,7 +18,7 @@ from zeta.interp import Fault, Interpreter, Undecided, Undefined, same, trunc_di
 from zeta.mutate import contract_items, edit_mutants
 from zeta.parser import parse_source
 from zeta.pretty import format_expr
-from zeta.scenes import Case, Contract, Explorer, Limit, near_misses
+from zeta.scenes import Answer, Case, Contract, Explorer, Limit, near_misses
 from zeta.typecheck import typecheck_program
 from zeta.verifier import Z3TypeRegistry
 
@@ -321,7 +321,7 @@ def test_solver_unknown_is_never_coverage(monkeypatch):
     assert not coverage.separated and not coverage.equivalent and not coverage.undefined and coverage.undecided
 
 
-@pytest.mark.parametrize("name, most", [("bank_transfer", 7), ("binary_search", 12)])
+@pytest.mark.parametrize("name, most", [("bank_transfer", 17), ("binary_search", 12)])  # 13 of the 17 are rows of one table, see scales.py
 def test_small_examples_need_few_questions(name, most):
     items = contract_items(example(name))
     explorer = Explorer(items)
@@ -500,6 +500,110 @@ def test_a_doubt_about_differences_stays_a_doubt(monkeypatch):
     explorer = Explorer(contract_items(load(BOX.replace("CLAUSES", "result == (x <= b.limit);"))))
     monkeypatch.setattr(Explorer, "_attempts", lambda *a: z3.unknown)
     assert {explorer.influence.agrees("f", path, says) for path in (("x",), ("b", "limit")) for says in ("result", "valid", "nothing")} == {None}
+
+
+DOOR = """
+struct Guest { age: u32, vip: bool, }
+fn open(g: Guest, day: i64, kind: u32) -> bool
+    requires { kind <= 3; day >= 1; }
+    ensures { RULE };
+"""
+
+
+def door(rule: str) -> Explorer:
+    return Explorer(contract_items(load(DOOR.replace("RULE", rule if "result" in rule else f"result == ({rule});"))))
+
+
+@pytest.mark.parametrize("rule, path, here, anywhere", [
+    # For which values is the answer yes, with age 20, no vip, day 5, kind 1? And for which can it be yes at all?
+    ("g.age >= 18 && g.age < 65", "g.age", (18, 64, []), (18, 64, [])),
+    ("g.age >= 18 && g.age != 40 && g.age != 41", "g.age", (18, None, [40, 41]), (18, None, [40, 41])),
+    ("g.age >= 18 && (g.age != 40 || g.vip)", "g.age", (18, None, [40]), (18, None, [])),
+    ("g.age >= 18 || day <= 2 && g.age >= 3", "g.age", (18, None, []), (3, None, [])),
+    ("g.age >= 18 || g.vip && g.age <= 5", "g.age", (18, None, []), "too many"),  # two ranges
+    ("g.age + day <= 30", "g.age", (None, 25, []), (None, 29, [])),
+    ("day <= 9", "day", (1, 9, []), (1, 9, [])),  # nobody accepts day 0
+    ("g.age % 7 == 6", "g.age", "too many", None),
+    ("day < 5", "g.age", "never", (None, None, [])),
+    ("g.age >= 18 && !g.age >= 18".replace("!g.age >= 18", "g.age < 18"), "g.age", "never", "never"),
+    ("result ==> g.age >= 18;", "g.age", None, None),  # both answers are permitted, so there is nothing to compare with
+])
+def test_for_which_values_the_answer_is_yes(rule, path, here, anywhere):
+    edges, inputs = door(rule).edges, {"g": {"age": 20, "vip": False}, "day": 5, "kind": 1}
+    for given, expected in ((inputs, here), ({}, anywhere)):
+        answer = edges.line("open", given, tuple(path.split(".")))
+        told = None if answer is None else "never" if not answer.allowed else "too many" if answer.other else (answer.low, answer.high, sorted(answer.gaps))
+        if expected == "too many":  # no range with a few exceptions, or no simple way to tell
+            assert told in ("too many", None)
+        else:
+            assert told == expected
+
+
+@pytest.mark.parametrize("given", [{"g": {"age": 20, "vip": False}, "day": 5, "kind": 1}, {}], ids=["here", "anywhere"])
+def test_only_the_right_range_is_true(given):
+    explorer = door("g.age >= 18 && g.age < 65 && g.age != 40")
+
+    def told(**answer):
+        return explorer.agrees(scenes.Fact("span", "open", given, Answer(True, **answer), path=("g", "age")))
+
+    right = {"low": 18, "high": 64, "gaps": frozenset({40})}
+    assert told(**right) is True and told(**{**right, "gaps": frozenset({40, 90}), "high": 64}) is True
+    for wrong in ({"low": 17}, {"low": 19}, {"high": 65}, {"high": 63}, {"high": None}, {"gaps": frozenset()}, {"gaps": frozenset({40, 41})}):
+        assert told(**{**right, **wrong}) is False, wrong
+    assert told(other=True) is False
+    assert explorer.agrees(scenes.Fact("span", "open", given, Answer(False), path=("g", "age"))) is False
+    for values, good in (({18, 39}, True), ({18, 39, 40}, False), ({18}, False), ({17, 18, 39}, False)):
+        assert explorer.agrees(scenes.Fact("span", "open", given, Answer(True, values=frozenset(values)), path=("g", "age"), of=(17, 18, 39, 40))) is good
+
+
+def test_flags_and_codes_are_judged_one_by_one():
+    explorer = door("(g.age >= 18 || g.vip) && (kind == 1 || kind == 3)")
+    codes = explorer.edges.line("open", {}, ("kind",), [0, 1, 2, 3, 4, 5])
+    assert codes.values == {1, 3}
+    minor = {"g": {"age": 9, "vip": True}, "day": 5, "kind": 1}
+    for given, expected in ((minor, {1}), ({}, {0, 1})):
+        answer = explorer.edges.line("open", given, ("g", "vip"), [0, 1])
+        assert answer.values == expected
+        for said in ({0}, {1}, {0, 1}, set()):
+            fact = scenes.Fact("span", "open", given, Answer(True, values=frozenset(said)), path=("g", "vip"), of=(0, 1))
+            assert explorer.agrees(fact) is (said == expected)
+
+
+def test_every_limit_is_shown_where_it_only_just_holds():
+    """Two groups with limits of their own: no single situation shows all of them."""
+    explorer = door("g.vip && g.age >= 16 && day <= 300 || !g.vip && g.age >= 21 && day <= 100")
+    corners = explorer.edges.corners("open")
+    assert {(c["g"]["vip"], c["g"]["age"], c["day"]) for c in corners} == {(True, 16, 300), (False, 21, 100)}
+    asked = list(explorer.edges.missing("open", []))
+    assert not list(explorer.edges.missing("open", [f for q, a in asked for f in scenes.facts_of(q, a)]))
+    # Nothing varies in one of the two, so it is asked about on its own.
+    assert [(q.inputs["g"]["vip"], a.outcome["result"]) for q, a in asked if isinstance(q, Case)] in ([(True, True)], [(False, True)])
+    for i, (question, _) in enumerate(asked):
+        rest = [f for j, (q, a) in enumerate(asked) for f in scenes.facts_of(q, a) if j != i]
+        assert question.to_dict() in [q.to_dict() for q, _ in explorer.edges.missing("open", rest)]
+
+
+def test_what_is_never_refused_is_not_asked_about():
+    explorer = door("(g.age >= 18 || g.vip) && day <= 100")
+    asked = [q.path for q, _ in explorer.edges.missing("open", []) if isinstance(q, scenes.Span) and not q.inputs]
+    assert asked == [("day",)]  # every age is fine for a vip, and nobody has to be one
+
+
+def test_a_doubt_about_ranges_stays_a_doubt(monkeypatch):
+    explorer, inputs = door("g.age >= 18 && day <= 100"), {"g": {"age": 20, "vip": False}, "day": 5, "kind": 1}
+    facts = [scenes.Fact("span", "open", given, Answer(True, low=18), path=("g", "age")) for given in (inputs, {})]
+    assert [explorer.agrees(f) for f in facts] == [True, True]
+    never = Explorer._never
+    for unknown in range(1, 9):  # one single question to the solver remains without an answer
+        for fact in facts:
+            fresh, count = door("g.age >= 18 && day <= 100"), iter(range(1, 1000))
+            monkeypatch.setattr(Explorer, "_never", lambda self, *a: None if next(count) == unknown else never(self, *a))
+            assert fresh.agrees(fact) in ((None,) if unknown <= 2 else (None, True))
+            monkeypatch.setattr(Explorer, "_never", never)
+    monkeypatch.setattr(Explorer, "_never", lambda *a: None)
+    for call in (lambda e: e.corners("open"), lambda e: e.line("open", inputs, ("day",)), lambda e: e.line("open", {}, ("day",))):
+        with pytest.raises(Undecided):
+            call(door("g.age >= 18 && day <= 100").edges)
 
 
 def test_functions_with_one_input_are_not_asked_about():

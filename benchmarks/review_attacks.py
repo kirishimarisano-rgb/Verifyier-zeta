@@ -18,6 +18,7 @@ import random
 import sys
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -29,7 +30,7 @@ from two_authors import meaningful  # noqa: E402
 from zeta.ast_nodes import BinOp, FnDecl, IntLit, Item, OldExpr, Program, StructDecl, VarExpr, is_int_type  # noqa: E402
 from zeta.mutate import leaves, with_clause  # noqa: E402
 from zeta.review import Record, check, contract_sha256, deck, make_session, question_id  # noqa: E402
-from zeta.scenes import Answer, Case, Choice, Explorer, Limit, Matters, Question, Reach, flat, shaped, variations  # noqa: E402
+from zeta.scenes import Answer, Case, Choice, Explorer, Limit, Matters, Question, Reach, Span, flat, shaped, variations  # noqa: E402
 from zeta.typecheck import TypeCheckError, typecheck_program  # noqa: E402
 
 
@@ -80,8 +81,10 @@ def careless(kind: str) -> Callable[[Explorer, Question], Optional[Answer]]:
             return Answer(True, values=frozenset(q.values))
         if isinstance(q, Matters):
             return Answer(True, matters=frozenset(() if kind == "refuses everything" else q.paths))
-        if isinstance(q, Limit):
+        if isinstance(q, Limit) or isinstance(q, Span) and q.values is None:
             return Answer(True)
+        if isinstance(q, Span):
+            return Answer(True, values=frozenset(() if kind == "refuses everything" else q.values or ()))
         if kind == "refuses everything":
             return Answer(False)
         if isinstance(q, Choice):
@@ -99,16 +102,22 @@ def sloppy(truth: Explorer, q: Question, rng: random.Random, rate: float) -> Opt
     right = truth.reply(q)
     if right is None or rng.random() >= rate:
         return right
-    if isinstance(q, Reach):
+    if right.other:
+        return Answer(True)
+    if isinstance(q, Reach) or isinstance(q, Span) and q.values:
         return Answer(True, values=right.values ^ {rng.choice(q.values)})
     if isinstance(q, Matters):
         path, sets = rng.choice(q.paths), {"matters": right.matters, "limited": right.limited, "neither": frozenset(q.paths) - right.matters - right.limited}
         other = rng.choice([k for k, v in sets.items() if path not in v])
         return Answer(True, **{k: (v | {path} if k == other else v - {path}) for k, v in sets.items() if k != "neither"})
+    if isinstance(q, Span) and rng.random() < 0.5 and right.allowed and (right.gaps or None not in (right.low, right.high) and right.high - right.low > 1):
+        return replace(right, gaps=right.gaps ^ {rng.choice(sorted(right.gaps)) if right.gaps else rng.randint(right.low + 1, right.high - 1)})
     if not right.allowed:
         return Answer(True) if not isinstance(q, Choice) else Answer(True, right=frozenset({0}))
-    if isinstance(q, Limit):
-        return Answer(True, low=None if right.low is None else right.low + 1, high=right.high)
+    if isinstance(q, (Limit, Span)):
+        if right.low is None:
+            return replace(right, high=None if right.high is None else right.high + 1)
+        return replace(right, low=right.low + (-1 if right.low == right.high or right.low + 1 in right.gaps else 1))
     if isinstance(q, Choice):
         return Answer(True, right=right.right ^ {rng.randrange(len(q.options))})
     if right.outcome is None or rng.random() < 0.3:

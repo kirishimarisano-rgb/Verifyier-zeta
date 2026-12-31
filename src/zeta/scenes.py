@@ -1,10 +1,12 @@
 """Questions about concrete situations that tell a contract from its near misses.
 
-A question shows plain values and never the contract. There are five kinds:
+A question shows plain values and never the contract. There are six kinds:
   - Case:   one call. "Should this be accepted? If so, what has to come out?" The person writes the outcome down.
   - Limit:  one number is left open. "What is the smallest and the largest value that is acceptable here?"
   - Reach:  "Which of these codes can occur here at all?" for small sets such as the states of an order.
   - Choice: one call with several outcomes, for contracts that permit more than one. "Which of these are right?"
+  - Span:   "Nothing else changes. For which ages is the answer still yes?" for one more rule, and "for which ages can it be
+            yes at all?" for a rule that is too strict; see edges.py.
   - Matters: "Which of these inputs can change what comes out?" for requirements the contract never mentions.
 
 Each answer yields facts, such as "refund(o, 0) must be refused". A fact mentions no contract, so it can be held
@@ -43,6 +45,8 @@ from zeta.ast_nodes import (
     types_equal,
 )
 from zeta.contract_checks import ContractModel, Leaf, Outcome, Typed, ValueMismatch, differ, find, from_model, to_z3
+from zeta.edges import Edges, answers_yes
+from zeta.scales import Scales
 from zeta.influence import NOTHING, RESULT, VALID, Influence
 from zeta.interp import Env, Interpreter, Undecided, Undefined, conforms, same
 from zeta.mutate import Mutant, edit_mutants, gap_mutants, inner_gap_mutants, walk
@@ -122,8 +126,19 @@ class Matters:
         return {"kind": "matters", "function": self.function, "paths": [list(p) for p in self.paths]}
 
 
-Question = Case | Choice | Limit | Reach | Matters
-_GENERAL = (Reach, Matters)  # about all situations at once; these look for errors of another kind than the near misses
+@dataclass
+class Span:
+    function: str
+    inputs: Env  # a borderline situation in which the answer is yes; empty: everything else is as favourable as can be
+    path: Path
+    values: Optional[list[int]] = None  # for codes: judge each of these; otherwise people give a range with exceptions
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"kind": "span", "function": self.function, "inputs": self.inputs, "path": list(self.path), "values": self.values}
+
+
+Question = Case | Choice | Limit | Reach | Matters | Span
+_GENERAL = (Reach, Matters)  # about all situations at once
 
 
 @dataclass(frozen=True)
@@ -134,20 +149,23 @@ class Answer:
     right: frozenset[int] = frozenset()  # Choice: indices of the options that are right
     low: Optional[int] = None  # Limit: None is "no limit, as far as the system can store the result"; see Explorer.settled
     high: Optional[int] = None
-    values: frozenset[int] = frozenset()  # Reach
+    values: frozenset[int] = frozenset()  # Reach, and Span for codes
     matters: frozenset[Path] = frozenset()  # Matters: the inputs that can change what comes out
     limited: frozenset[Path] = frozenset()  # Matters: the others of which some values are not acceptable
+    gaps: frozenset[int] = frozenset()  # Span: exceptions between `low` and `high`
+    other: bool = False  # Span: "it is more complicated than a range with exceptions"
 
 
 @dataclass
 class Fact:
-    kind: str  # "input" | "case" | "outcome" | "limit" | "reach" | "matters"
+    kind: str  # "input" | "case" | "outcome" | "limit" | "reach" | "matters" | "span"
     function: str
     inputs: Env
-    says: Any  # bool; for a limit [low, high] or False; for reach the possible values
+    says: Any  # bool; for a limit [low, high] or False; for reach the possible values; for a span the answer itself
     outcome: Optional[Env] = None
     open: frozenset[Path] = frozenset()  # "case": the outcome is the only right one, except for these parts
     path: Path = ()
+    of: Optional[tuple[int, ...]] = None  # "span" about codes: the values that were judged
 
 
 def facts_of(question: Question, answer: Answer) -> list[Fact]:
@@ -156,6 +174,8 @@ def facts_of(question: Question, answer: Answer) -> list[Fact]:
         return [Fact("limit", f, inputs, [answer.low, answer.high] if answer.allowed else False, path=question.path)]
     if isinstance(question, Reach):
         return [Fact("reach", f, {}, sorted(answer.values), path=question.path)]
+    if isinstance(question, Span):
+        return [Fact("span", f, question.inputs, answer, path=question.path, of=None if question.values is None else tuple(question.values))]
     if isinstance(question, Matters):
         return [Fact("matters", f, {}, RESULT if path in answer.matters else VALID if path in answer.limited else NOTHING, path=path) for path in question.paths]
     facts = [Fact("input", f, inputs, answer.allowed)]
@@ -257,6 +277,8 @@ class Contract:
                 return None  # a statement about all inputs, see Explorer.agrees
             if fact.kind == "limit":
                 return self._agrees_limit(fn, fact)
+            if fact.kind == "span":
+                return self._agrees_span(fn, fact)
             accepted = self.interp.accepts_input(fn, fact.inputs)
             if fact.kind == "input":
                 return accepted == fact.says
@@ -282,6 +304,24 @@ class Contract:
                 if self.interp.accepts_input(fn, put(fact.inputs, fact.path, v)) != inside:
                     return False
         return True
+
+    def _agrees_span(self, fn: FnDecl, fact: Fact) -> Optional[bool]:
+        """False if one of a few values is certainly treated otherwise. The outcome is not known, so nothing else is certain."""
+        if not fact.inputs:
+            return None
+        t = next(t for p in fn.params for path, t in scalar_paths(p.name, p.type_ann, self.interp.structs) if path == fact.path)
+        bottom, top = type_range(t)
+        ends = {v for v in (get(fact.inputs, fact.path), fact.says.low, fact.says.high, *fact.says.gaps, *numbers(fact.inputs)) if v is not None}
+        for v in sorted(fact.of if fact.of is not None else {v + d for v in ends for d in (-1, 0, 1)}):
+            if fact.says.other or abs(v) >= _VAST or (bottom is not None and v < bottom) or (top is not None and v > top):
+                continue
+            inputs, yes = put(fact.inputs, fact.path, bool(v) if is_bool_type(t) else v), Edges.claims(fact.says, v, fact.of)
+            if not self.interp.accepts_input(fn, inputs):
+                if yes:
+                    return False
+            elif self.interp.accepts_outcome(fn, inputs, {**{p.name: inputs[p.name] for p in fn.params if p.mutable}, "result": not yes}):
+                return False
+        return None
 
     def contradicts(self, facts: Iterable[Fact]) -> bool:
         return any(self.agrees(f) is False for f in facts)
@@ -310,9 +350,9 @@ def _reaching(items: Iterable[Item], owner: str) -> Callable[[Expr], bool]:
 def affected(mutant: Mutant, facts: Iterable[Fact]) -> list[Fact]:
     """The facts that a change in this place can influence at all. The others still agree."""
     if mutant.part == "ensures":
-        return [f for f in facts if f.kind in ("outcome", "case")]
+        return [f for f in facts if f.kind in ("outcome", "case", "span")]
     if mutant.part == "requires" and any(isinstance(it, FnDecl) and it.name == mutant.owner for it in mutant.items):
-        return [f for f in facts if f.kind in ("input", "limit")]
+        return [f for f in facts if f.kind in ("input", "limit", "span")]
     return list(facts)
 
 
@@ -358,7 +398,8 @@ class Explorer:
         self._touched: dict[str, dict[str, frozenset[int]]] = {}
         self._answers: dict[str, Optional[tuple[Question, Answer]]] = {}
         self._storable: dict[str, Optional[int]] = {}
-        self.influence = Influence(self)
+        self.influence, self.edges, self.scales = Influence(self), Edges(self), Scales(self)
+        self.must: set[int] = set()  # questions that look for errors of another kind than the near misses
         self.examples = {name: self._example(model, (examples or {}).get(name)) for name, model in self.models.items()}
 
     # ------------------------------------------------------------------
@@ -700,10 +741,9 @@ class Explorer:
             return "equivalent"
         if self._undefined(twins):
             return "undefined"
-        if mutant.part != "requires":
-            for i in relevant:
-                if self.questions[i].function in twins and self._looser(i, twins[self.questions[i].function]):
-                    return i
+        for i in relevant:
+            if self.questions[i].function in twins and self._looser(i, twins[self.questions[i].function], mutant.part):
+                return i
         if not extend:
             harmless = all(self._never(variables, *claims) for name, twin in twins.items() for variables, claims in self._differences(self.models[name], twin))
             return "equivalent" if harmless else "undecided"
@@ -764,10 +804,18 @@ class Explorer:
                 found.append((values, frozenset(broken)))
         return self._outcomes_near[key]
 
-    def _looser(self, i: int, twin: ContractModel) -> bool:
+    def _spans_tell(self, mutant: Mutant, among: Iterable[int]) -> bool:
+        """What people say about ranges is hard to compare without the solver, so this is only tried for few near misses."""
+        users = self.users(mutant.owner)
+        return any(self.facts[i][-1].kind == "span" and self.questions[i].function in users
+                   and self._looser(i, self._twin(self.models[self.questions[i].function], mutant.items)) for i in among)
+
+    def _looser(self, i: int, twin: ContractModel, part: str = "") -> bool:
         """Ask Z3 for another outcome that the near miss permits although the person said there is only one."""
         fact = self.facts[i][-1]
-        if fact.kind != "case":
+        if fact.kind == "span":
+            return self.edges.agrees(fact, twin) is False
+        if fact.kind != "case" or part == "requires":
             return False
         assert fact.outcome is not None
         model, right = self.models[fact.function], flat(fact.outcome)
@@ -893,7 +941,7 @@ class Explorer:
         return None
 
     def _known_inputs(self, function: str) -> list[Env]:
-        return [q.inputs for q in self.questions if q.function == function and not isinstance(q, _GENERAL)]
+        return [q.inputs for q in self.questions if q.function == function and q.inputs.keys() == self.models[function].param_types.keys()]
 
     def _near_inputs(self, function: str) -> list[tuple[Env, bool]]:
         if function not in self._inputs_near:
@@ -1068,12 +1116,18 @@ class Explorer:
         for name, model in self.models.items():
             example = self.examples[name]
             if left := self.unasked(name, self.questions):
-                self.add(general := Matters(name, left), self.reply(general))  # type: ignore[arg-type]
+                self.must.add(self.add(general := Matters(name, left), self.reply(general)))  # type: ignore[arg-type]
             if example is not None:
                 for limit, answer in self._limits(model, example):
                     self.add(limit, answer)
                 for question, answer in self._reaches(name):
-                    self.add(question, answer)
+                    self.must.add(self.add(question, answer))
+            try:
+                for more in (self.edges, self.scales):
+                    for question, answer in more.missing(name, [f for facts in self.facts for f in facts]):
+                        self.must.add(self.add(question, answer))
+            except Undecided:
+                pass  # then the check cannot tell either, and says so
             for inputs in (example, *self._corners(model), self.ambiguous(model)):
                 if inputs is not None and not any(
                         not isinstance(q, (Limit, *_GENERAL)) and q.function == name and same(q.inputs, inputs) for q in self.questions):
@@ -1091,6 +1145,11 @@ class Explorer:
     def reply(self, question: Question) -> Optional[Answer]:
         """What someone would answer who wants exactly this contract. None if the question cannot express it."""
         name = question.function
+        if isinstance(question, Span):
+            try:
+                return self.edges.line(name, question.inputs, question.path, question.values)
+            except Undecided:
+                return None
         if isinstance(question, Matters):
             said = {path: self.influence.expected(name, path) for path in question.paths}
             return Answer(True, matters=frozenset(p for p in said if said[p] == RESULT), limited=frozenset(p for p in said if said[p] == VALID))
@@ -1125,6 +1184,16 @@ class Explorer:
         work, and cannot be asked to work out where that happens. The number comes from the outcomes the contract
         promises, never from what it accepts, so a limit that somebody wrote into `requires` is still contradicted.
         """
+        if isinstance(question, Span) and answer.allowed and question.values is None and None in (answer.low, answer.high):
+            try:
+                mine = self.edges.line(question.function, question.inputs, question.path)
+            except Undecided:
+                return answer
+            if mine is None:
+                return answer
+            low, high = (theirs if theirs is not None or own is None or abs(own) < _VAST else own
+                         for theirs, own in ((answer.low, mine.low), (answer.high, mine.high)))
+            return replace(answer, low=low, high=high)
         if not isinstance(question, Limit) or not answer.allowed:
             return answer
         low = answer.low if answer.low is not None else self._last_storable(question, up=False)
@@ -1195,6 +1264,8 @@ class Explorer:
                 return (self.reach(fact.function, fact.path) or []) == fact.says
             if fact.kind == "matters":
                 return self.influence.agrees(fact.function, fact.path, fact.says)
+            if fact.kind == "span" and answers_yes(self.models[fact.function]):
+                return self.edges.agrees(fact) if self.contract.agrees(fact) is not False else False
             quick = self.contract.agrees(fact)
             if quick is None and self._refuted(fact):
                 return False
@@ -1272,21 +1343,20 @@ class Explorer:
 
         Questions that have been answered already cost nothing and are left out of the result.
         """
-        known, given = coverage.separated, self.answered
+        mutants, known, given = list(mutants), coverage.separated, self.answered
         kills: list[set[int]] = [set() for _ in self.questions]
         for j, mutant in enumerate(mutants):
             other, users = Contract(mutant.items), self.users(mutant.owner)
             hits = [i for i, question in enumerate(self.questions) if question.function in users and self.tells_apart(i, mutant, other)]
             if not hits and mutant.id in known:  # only the solver sees the difference
-                twins = {name: self._twin(self.models[name], mutant.items) for name in users} if mutant.part != "requires" else {}
+                twins = {name: self._twin(self.models[name], mutant.items) for name in users}
                 hits = [known[mutant.id], *(i for i, q in enumerate(self.questions) if i != known[mutant.id] and q.function in twins
-                                            and self._looser(i, twins[q.function]))]
+                                            and self._looser(i, twins[q.function], mutant.part))]
             for i in hits:
                 kills[i].add(j)
         effort = [_effort(q) for q in self.questions]
-        chosen = [i for i, q in enumerate(self.questions) if isinstance(q, _GENERAL)]
-        left = (set().union(*kills) if kills else set()) - set().union(*kills[:given])
-        chosen = [i for i in chosen if i >= given]
+        chosen = sorted(i for i in self.must if i >= given)
+        left = (set().union(*kills) if kills else set()) - set().union(*kills[:given], *(kills[i] for i in chosen))
         while left:
             best = max((i for i in range(len(kills)) if i not in chosen), key=lambda i: (len(kills[i] & left) / effort[i], -i))
             chosen.append(best)
@@ -1294,7 +1364,8 @@ class Explorer:
         # A question chosen early can become redundant once the later ones are in.
         for i in sorted(chosen, key=lambda i: len(kills[i]) / effort[i]):
             rest = [j for j in chosen if j != i]
-            if not isinstance(self.questions[i], _GENERAL) and kills[i] <= set().union(*kills[:given], *(kills[j] for j in rest)):
+            alone = kills[i] - set().union(*kills[:given], *(kills[j] for j in rest))
+            if i not in self.must and all(self._spans_tell(mutants[j], [*range(given), *rest]) for j in sorted(alone)):
                 chosen = rest
         return sorted(chosen)
 
@@ -1310,7 +1381,7 @@ def _merge(found: Any, guide: Any) -> Any:
 
 def _effort(question: Question) -> float:
     """Roughly how much a person has to read and decide, for choosing between equally useful questions."""
-    if isinstance(question, (Limit, *_GENERAL)):
+    if isinstance(question, (Limit, Span, *_GENERAL)):
         return 1.5
     options = question.options if isinstance(question, Choice) else []
     values = len(json.dumps(question.inputs)) + sum(len(json.dumps(o)) for o in options)

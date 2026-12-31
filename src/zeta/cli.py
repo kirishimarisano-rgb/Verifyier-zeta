@@ -477,7 +477,7 @@ def _add_people_parsers(sub: Any) -> None:
     p.add_argument("file", help="Path to .zeta.spec file")
     p.add_argument("--review", action="append", default=[], required=True, metavar="FILE", help="The answers (repeatable)")
     p.add_argument("-o", "--out", default=None, help="Write the proposal to this new file, if there is exactly one")
-    p.add_argument("--ask", default=None, metavar="FILE", help="If several versions remain, write a page with the questions that decide between them")
+    p.add_argument("--ask", default=None, metavar="FILE", help="If several versions remain, or none because a whole rule is missing, write a page with the questions that settle it")
     p.add_argument("--reviewer", default=None, metavar="NAME", help="Who will answer the questions of --ask")
     p.add_argument("--words", default=None, metavar="FILE", help="Readable names, units and codes (.zeta.words.json)")
     p.add_argument("--timeout-ms", type=_positive_int, default=None, help="Time limit for the search in ms (default: 2 minutes)")

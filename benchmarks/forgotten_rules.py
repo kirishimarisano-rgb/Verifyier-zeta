@@ -1,25 +1,39 @@
 """Rules that nobody wrote down, and that no clause of the contract hints at. Does the review notice?
 
-The person knows the rule and answers truthfully; the contract only says `amount <= 500`. The first column leaves out the
-question "which of these can change what comes out?" (src/zeta/influence.py), so the difference is what that question is worth.
+The person knows the rule and answers truthfully; the contract lacks it. The first column leaves out the two kinds of
+questions that look for such rules: "which of these can change what comes out?" (src/zeta/influence.py) and "this only just
+passes; for which values of this one is the answer still yes?" (src/zeta/edges.py). With --strict the contract has the rule,
+but not the exceptions to it: it refuses country 3, and the person knows that small amounts are fine there. With --numbers
+the contract calculates a fee, and the person knows a cap, a minimum, a step or a discount that it lacks. There the first
+column leaves out the table with small, medium and large numbers (src/zeta/scales.py).
 
-    python benchmarks/forgotten_rules.py
+    python benchmarks/forgotten_rules.py                       rules written by hand
+    python benchmarks/forgotten_rules.py --random 60 --seed 1  random contracts that lack a random rule
+    python benchmarks/forgotten_rules.py --random 60 --strict  random contracts that lack a random exception
+    python benchmarks/forgotten_rules.py --numbers [--random 60]
 """
 
 from __future__ import annotations
 
+import argparse
+import random
 import sys
 from concurrent.futures import ProcessPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
+from typing import Optional
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
 from zeta.ast_nodes import Program  # noqa: E402
+from zeta.edges import Edges  # noqa: E402
 from zeta.mutate import contract_items  # noqa: E402
 from zeta.parser import parse_source  # noqa: E402
 from zeta.review import Record, check, deck, make_session  # noqa: E402
-from zeta.scenes import Explorer, Matters  # noqa: E402
+from zeta.scales import Scales  # noqa: E402
+from zeta.scenes import Explorer  # noqa: E402
 
 SALE = """
 struct Buyer { id: i64, country: u32, age: u32, blocked: bool, score: i64, }
@@ -27,36 +41,150 @@ fn sell(b: Buyer, amount: i64) -> bool
     requires { amount >= 0; }
     ensures { result == (RULES); };
 """
-WRITTEN = "amount <= 500"
-RULES = (
-    "b.country != 7", "b.country == 1", "b.age >= 18", "b.age < 65", "!b.blocked", "b.blocked", "b.score > 80", "b.score >= 0", "b.score != 13",
-    "b.id != 4", "b.id > 1000", "b.country != 7 || b.age >= 21", "amount <= 100 || b.age >= 18", "amount <= 100 || b.score > 50", "b.score % 2 == 0",
-    "b.id % 10 != 3",
-)
+SETS = {
+    # The contract says nothing about the buyer at all.
+    "input never used": ("amount <= 500", (
+        "b.country != 7", "b.country == 1", "b.age >= 18", "b.age < 65", "!b.blocked", "b.blocked", "b.score > 80", "b.score >= 0", "b.score != 13",
+        "b.id != 4", "b.id > 1000", "b.country != 7 || b.age >= 21", "amount <= 100 || b.age >= 18", "amount <= 100 || b.score > 50", "b.score % 2 == 0",
+        "b.id % 10 != 3")),
+    # The contract uses everything, but one more rule is missing.
+    "one more rule": ("amount <= 500 && b.age >= 18 && b.country != 7 && !b.blocked && b.score > 20 && b.id > 0", (
+        "b.age < 65", "b.score < 900", "amount >= 10", "b.id < 1000000", "b.country != 8", "b.score != 100", "b.age != 40", "amount % 10 == 0",
+        "b.country < 200", "amount <= 100 || b.score > 50", "amount <= 300 || b.age >= 21", "b.age < 65 || amount <= 200", "b.score > 30 || b.age >= 25",
+        "b.country != 3 || b.age >= 21", "b.country != 3 || amount <= 50", "b.score * 10 >= amount", "amount + b.age <= 510", "b.country != 9 || b.score > 100")),
+}
 
 
-def sale(rules: str) -> Program:
-    return parse_source(SALE.replace("RULES", rules))
+FEE = """
+fn fee(amount: i64, days: i64, member: bool, country: u32) -> i64
+    requires { amount >= 0; amount <= 1000000; days >= 0; days <= 3650; country <= 200; }
+    ensures { RULES; };
+"""
+PERCENT = "amount * 3 / 100"
+MEMBERS = "member && result == amount * 2 / 100 || !member && result == amount * 3 / 100"
+LATE = "days <= 30 && result == 0 || days > 30 && result == (days - 30) * 2"
+BULK = "result == days * country"  # pieces and price
+
+# The contract, and for each rule that is missing: its name, when it applies, and what comes out then.
+NUMBERS = {
+    f"result == {PERCENT}": (
+        ("never more than 500", f"{PERCENT} > 500", "500"), ("never more than 20000", f"{PERCENT} > 20000", "20000"), ("at least 5", f"{PERCENT} < 5", "5"),
+        ("2% above 10000", "amount > 10000", "amount * 2 / 100"), ("free below 50", "amount < 50", "0"), ("members pay nothing", "member", "0"),
+        ("exactly 777 is free", "amount == 777", "0")),
+    MEMBERS: (
+        ("members pay nothing above 1000", "member && amount > 1000", "0"), ("others pay at least 5", f"!member && {PERCENT} < 5", "5"),
+        ("members never pay more than 900", "member && amount * 2 / 100 > 900", "900"), ("country 3 is free", "country == 3", "0")),
+    LATE: (
+        ("never more than 100", "days > 80", "100"), ("1000 after a year", "days > 365", "1000"), ("members pay nothing", "member", "0"),
+        ("5 from the fourth day", "days > 3 && days <= 30", "5")),
+    BULK: (
+        ("10% off from 10 pieces", "days >= 10", "days * country * 9 / 10"), ("5% off above 50000", "days * country > 50000", "days * country * 95 / 100"),
+        ("at least 100", "days * country < 100", "100"), ("never more than 500000", "days * country > 500000", "500000"),
+        ("12 for the price of 11", "days == 12", "11 * country")),
+}
 
 
-def noticed(rule: str) -> tuple[bool, bool, int]:
-    """(without the question, with it, how many questions there are)"""
-    contract, person = sale(WRITTEN), Explorer(contract_items(sale(f"{WRITTEN} && ({rule})")))
-    asked, found = deck(contract), []
+def instead(written: str, when: str, value: str) -> str:
+    return f"({when}) && result == {value} || !({when}) && ({written})"
+
+
+def parsed(rules: str) -> Program:
+    return parse_source((FEE if "result" in rules else SALE).replace("RULES", rules))
+
+
+def noticed(written: str, meant: str) -> Optional[tuple[bool, bool, int, int]]:
+    """(without the questions this is about, with them, and how many questions that makes); None if both mean the same."""
+    contract, complete, numbers = parsed(written), contract_items(parsed(meant)), "result" in written
+    person, explorer = Explorer(complete), Explorer(contract_items(contract))
+    (model,) = explorer.models.values()
+    if explorer._same_meaning(model, explorer._twin(model, complete)):
+        return None
+    found, asked = [], []
     for general in (False, True):
-        said = [(q, person.reply(q)) for q in asked.questions if general or not isinstance(q, Matters)]
-        findings = check(contract, Record((make_session("Somebody", asked.contract_sha256, said),))).findings
+        with (nullcontext() if general else patch.object(Scales if numbers else Edges, "missing", lambda *a: iter(()))), (
+                nullcontext() if general or numbers else patch.object(Explorer, "unasked", lambda *a: [])):
+            questions = deck(contract).questions
+        said = [(q, person.reply(q)) for q in questions]
+        findings = check(contract, Record((make_session("Somebody", "0" * 64, said),))).findings
         found.append(any(f.rule == "REVIEW_DISAGREES" for f in findings))
-    return found[0], found[1], len(asked.questions)
+        asked.append(len(questions))
+    return found[0], found[1], asked[0], asked[1]
+
+
+def random_case(seed: int, strict: bool = False) -> tuple[str, str, str, str]:
+    """(kind of rule, what differs, contract, what the person wants): some limits that belong together, and one more rule with
+    one, two or three conditions."""
+    rng = random.Random(seed)
+
+    def condition(name: str) -> str:
+        if name == "b.blocked":
+            return rng.choice(("b.blocked", "!b.blocked"))
+        if name == "b.country":
+            return f"b.country {rng.choice(('!=', '!=', '=='))} {rng.randint(1, 9)}"
+        most = {"amount": 1000, "b.age": 90, "b.score": 1000, "b.id": 10**6}[name]
+        return f"{name} {rng.choice(('<=', '<', '>=', '>'))} {rng.randint(1, most)}"
+
+    names = ["amount", "b.age", "b.score", "b.id", "b.country", "b.blocked"]
+    written = " && ".join(condition(n) for n in rng.sample(names, rng.randint(2, 5)))
+    many = rng.randint(2 if strict else 1, 3)
+    first, *others = (condition(n) for n in rng.sample(names, many))
+    rule = " || ".join((first, *others))
+    return f"{many} condition(s)", rule, f"{written} && {first}" if strict else written, f"{written} && ({rule})"
+
+
+def random_fee(seed: int) -> tuple[str, str, str, str]:
+    """A formula with some rates, and one more rule: a cap, a minimum, or another formula for some of the amounts."""
+    rng = random.Random(seed)
+
+    def formula() -> str:
+        rate = rng.choice((1, 2, 3, 5, 8, 10, 15, 25))
+        return rng.choice((f"amount * {rate} / 100", f"{rng.choice((5, 20, 100))} + amount * {rate} / 100", f"amount - amount * {rate} / 100", f"amount * {rate} / 100 + days * {rng.randint(1, 4)}"))
+
+    base, other = formula(), formula()
+    written = f"result == {base}" if rng.random() < 0.5 else f"member && result == {base} || !member && result == {other}"
+    who = "" if "member" not in written or rng.random() < 0.5 else rng.choice(("member && ", "!member && "))
+    size = lambda: rng.choice((1, 2, 5)) * 10 ** rng.randint(1, 5)  # noqa: E731
+    value = other if who == "!member && " else base
+    limit = size() // 10
+    kind = rng.choice(("a cap", "a minimum", "a step", "a discount"))
+    when, then = {"a cap": (f"{value} > {limit}", str(limit)), "a minimum": (f"{value} < {limit}", str(limit)),
+                  "a step": (f"amount {rng.choice(('>', '<'))} {size()}", formula()),
+                  "a discount": (f"days {rng.choice(('>', '<'))} {rng.choice((7, 30, 90, 365, 1000))}", f"({value}) * 9 / 10")}[kind]
+    return kind, f"{who}{when}: {then}", written, instead(written, who + when, then)
+
+
+def run(case: tuple[str, str, str, str]) -> Optional[tuple[bool, bool, int, int]]:
+    return noticed(*case[2:])
 
 
 def main() -> int:
-    with ProcessPoolExecutor(4) as pool:
-        rows = list(pool.map(noticed, RULES))
-    for rule, (without, with_it, _) in zip(RULES, rows):
-        print(f"{rule:34} without the question: {'noticed' if without else 'MISSED':8} with it: {'noticed' if with_it else 'MISSED'}")
-    print(f"noticed without the question: {sum(r[0] for r in rows)} of {len(rows)}, with it: {sum(r[1] for r in rows)} of {len(rows)}; {rows[0][2]} questions")
-    return 0 if all(r[1] for r in rows) else 1
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--random", type=int, default=0)
+    parser.add_argument("--strict", action="store_true")
+    parser.add_argument("--numbers", action="store_true")
+    parser.add_argument("--seed", type=int, default=1)
+    parser.add_argument("--jobs", type=int, default=4)
+    args = parser.parse_args()
+    make = random_fee if args.numbers else lambda seed: random_case(seed, args.strict)
+    cases = [make(args.seed * 1_000_000 + i) for i in range(args.random)]
+    if not cases and args.numbers:
+        cases = [("a calculated number", name, written, instead(written, when, value)) for written, rules in NUMBERS.items() for name, when, value in rules]
+    elif not cases:
+        cases = [(name, rule, written, f"{written} && ({rule})") for name, (written, rules) in SETS.items() for rule in rules]
+    missed, sets = 0, {}
+    with ProcessPoolExecutor(args.jobs) as pool:
+        for (name, rule, written, _), row in zip(cases, pool.map(run, cases)):
+            if row is not None:
+                sets.setdefault(name, []).append(row)
+                missed += not row[1]
+                if not args.random or not row[1]:
+                    before, after = ("noticed" if r else "MISSED" for r in row[:2])
+                    print(f"  {rule:34} before: {before:8} now: {after:8}" + (f" contract: {written}" if args.random else ""), flush=True)
+    for name, rows in sorted(sets.items()):
+        n = len(rows)
+        print(f"{name}: noticed without {'the table' if args.numbers else 'the two questions'} {sum(r[0] for r in rows)} of {n}, with them {sum(r[1] for r in rows)} of {n}; "
+              f"{sum(r[2] for r in rows) / n:.1f} questions without, {sum(r[3] for r in rows) / n:.1f} with them")
+    return 1 if missed else 0
 
 
 if __name__ == "__main__":

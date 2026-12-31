@@ -11,7 +11,7 @@ from zeta.contract_diff import compare_contracts
 from zeta.mutate import contract_items
 from zeta.registry import ReviewError
 from zeta.repair import propose, rewrite
-from zeta.review import Record, check, contract_sha256, deck, make_session, read_record, record_text
+from zeta.review import Record, check, contract_sha256, deck, make_session, question_id, read_record, record_text
 from zeta.scenes import Answer, Case, Explorer
 
 
@@ -175,4 +175,55 @@ def test_a_rule_that_only_a_person_knows_is_not_made_up(tmp_path, capsys):
     spec.write_text(source.replace("RULE", ""), encoding="utf-8")
     answers.write_text(record_text(answered(wrong, right).sessions), encoding="utf-8")
     code, document = run(capsys, "review", "repair", spec, "--review", answers)
-    assert code == 1 and not document["proposals"] and document["unused"] == ["sell: age", "sell: country"]
+    assert code == 1 and not document["proposals"] and document["unused"] == ["sell: age", "sell: country"] and document["follow_ups"] >= 4
+
+
+SHOP = """
+struct Buyer { age: u32, country: u32, blocked: bool, }
+fn sell(mut b: Buyer, amount: i64) -> bool
+    requires { amount >= 0; }
+    ensures { result == (RULES); b == old(b); };
+"""
+
+
+@pytest.mark.parametrize("written, meant", [
+    ("amount <= 500", "amount <= 500 && old(b.age) >= 18"),  # the contract never looks at the age
+    ("amount <= 500", "amount <= 500 && !old(b.blocked)"),
+    ("amount <= 500", "amount <= 500 && (old(b.country) != 7 || old(b.age) >= 21)"),
+    ("amount <= 500 && old(b.age) >= 18", "amount <= 500 && old(b.age) >= 18 && (amount <= 300 || old(b.age) >= 21)"),
+    ("amount <= 500 && old(b.country) != 7", "amount <= 500 && (old(b.country) != 7 || amount <= 50)"),  # too strict
+    ("amount <= 500 && !old(b.blocked)", "amount <= 500 && (!old(b.blocked) || amount <= 20)"),
+])
+def test_a_missing_rule_is_written_down_from_the_answers(written, meant):
+    """The reviewer never sees the contract. After at most two rounds of further questions the contract says what they said."""
+    wrong, right = (load(SHOP.replace("RULES", rules_)) for rules_ in (written, meant))
+    person = Explorer(contract_items(right))
+    record = answered(wrong, right)
+    for _ in range(4):
+        result = propose(wrong, record)
+        if result.settled:
+            break
+        more = result.questions() if result.repairs else result.follow_ups()
+        assert more and len(more) <= 8 and not {question_id(q) for q in more} & {g.id for s in record.sessions for g in s.given}
+        record = Record((*record.sessions, make_session("Ming", contract_sha256(wrong), [(q, person.reply(q)) for q in more], follows=[record.sessions[-1].digest])))
+    assert result.settled and same_meaning(Program(result.repairs[0].items), right)
+
+
+@pytest.mark.parametrize("formula, limit, op", [("amount * 3 / 100", 500, ">"), ("amount * 3 / 100", 5, "<"), ("amount * days", 40000, ">")])
+def test_a_cap_or_a_minimum_is_written_down_from_the_answers(formula, limit, op):
+    source = "fn fee(amount: i64, days: i64) -> i64 requires { amount >= 0; amount <= 1000000; days >= 0; days <= 365; } ensures { result == RULE; };"
+    wrong, right = load(source.replace("RULE", formula)), load(source.replace("RULE", f"(if {formula} {op} {limit} {{ {limit} }} else {{ {formula} }})"))
+    result = propose(wrong, answered(wrong, right))
+    assert result.settled and same_meaning(Program(result.repairs[0].items), right)
+
+
+def test_the_further_questions_go_to_the_reviewer(tmp_path, capsys):
+    wrong, right = (load(SHOP.replace("RULES", rules_)) for rules_ in ("amount <= 500", "amount <= 500 && old(b.age) >= 18"))
+    spec, answers, page = tmp_path / "shop.zeta.spec", tmp_path / "answers.json", tmp_path / "ask.html"
+    spec.write_text(SHOP.replace("RULES", "amount <= 500"), encoding="utf-8")
+    first = answered(wrong, right).sessions[0]
+    answers.write_text(record_text([first]), encoding="utf-8")
+    code, document = run(capsys, "review", "repair", spec, "--review", answers, "--ask", page, "--reviewer", "Ming")
+    assert code == 1 and document["ask_file"] == str(page) and document["follow_ups"] >= 1
+    text = page.read_text(encoding="utf-8")
+    assert first.digest in text and '"kind": "span"' in text and "ensures" not in text

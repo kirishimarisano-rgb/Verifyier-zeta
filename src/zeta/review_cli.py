@@ -14,7 +14,7 @@ from zeta.keys import Signer, load_signers, new_key
 from zeta.parser import parse_source, read_source
 from zeta.registry import PluginConfigError, ReviewError
 from zeta.review import Deck, Record, _short, contract_sha256, deck, describe, load_record, person, record_text, says, sign, standing
-from zeta.scenes import Case, Matters, facts_of
+from zeta.scenes import Case, Matters, Question, facts_of
 from zeta.typecheck import typecheck_program
 
 Reply = tuple[dict[str, Any], list[str], bool]  # payload, lines, passed
@@ -135,6 +135,15 @@ def repair(args: argparse.Namespace) -> Reply:
                   for m in proposal.changes]
     if not result.disagreeing:
         return payload, [*lines, "  Nothing has to be changed"], True
+
+    def ask(questions: list[Question]) -> None:
+        earlier = record.people()[person(args.reviewer)]
+        deck_ = Deck(questions, contract_sha256(program), standing(earlier).latest, len(questions), 0, 0, 0, [])
+        _write(Path(args.ask), render(program, deck_, title=_stem(path), reviewer=args.reviewer, words=words, earlier=earlier),
+               [path, *records, *([words.path] if words.path else [])])
+        payload["ask_file"] = str(args.ask)
+        lines.append(f"  page: {args.ask} ({len(questions)} question(s) for {args.reviewer})")
+
     if not result.repairs:
         lines.append("  No version with few changes agrees with every answer" + ("" if result.finished else " (the time ran out; raise --timeout-ms)")
                      + ". Either more is wrong, or the answers contradict each other")
@@ -143,6 +152,12 @@ def repair(args: argparse.Namespace) -> Reply:
         if unused:
             payload["unused"] = unused
             lines.append(f"  The contract never uses what matters to the reviewer ({', '.join(unused)}). A rule is missing, and only the reviewer knows it: ask")
+        if further := result.follow_ups():
+            payload["follow_ups"] = len(further)
+            if args.ask:
+                ask(further)
+            else:
+                lines.append(f"  {len(further)} question(s) would show what the rule is; --ask writes a page with them")
     elif result.settled and args.out:
         _write(Path(args.out), rewrite(text, result.repairs[0]), [path, *records, *([words.path] if words.path else [])])
         payload["out_file"] = str(args.out)
@@ -150,13 +165,7 @@ def repair(args: argparse.Namespace) -> Reply:
     elif not result.settled:
         lines.append("  The answers do not settle which version is meant" + ("" if args.ask else "; --ask writes a page with the missing question(s)"))
         if args.ask:
-            questions = result.questions()
-            earlier = record.people()[person(args.reviewer)]
-            deck_ = Deck(questions, contract_sha256(program), standing(earlier).latest, len(questions), 0, 0, 0, [])
-            _write(Path(args.ask), render(program, deck_, title=_stem(path), reviewer=args.reviewer, words=words, earlier=earlier),
-                   [path, *records, *([words.path] if words.path else [])])
-            payload["ask_file"] = str(args.ask)
-            lines.append(f"  page: {args.ask} ({len(questions)} question(s) for {args.reviewer})")
+            ask(result.questions())
     return payload, lines, result.settled
 
 

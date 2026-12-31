@@ -5,6 +5,10 @@ read it now has to find the clause that is wrong. This module turns the answers 
 the contract for versions that agree with every answer. Constants, limits, comparisons, names and conditions are changed,
 clauses are added and removed, up to three changes at once.
 
+Sometimes a rule is missing altogether, and only the reviewer knows it. Then no version fits, and `follow_ups()` asks what
+the rule is: "it depends on the country, you said: for which countries is the answer yes?", and if there are exceptions,
+"for country 3, which amounts are fine?". The answers are the rule, and the next search only has to write it down.
+
 Several versions may agree with everything that was said. Then the answers do not settle the matter, and `questions()`
 returns the situations that tell most of these versions apart. Each round of answers removes at least one of them.
 
@@ -14,17 +18,21 @@ has to be verified again, and the review has to be completed for it like for any
 
 from __future__ import annotations
 
+import functools
+import itertools
 import json
 import time
 from dataclasses import dataclass, field
 from typing import Callable, Iterable, Iterator, Optional
 
 from zeta.ast_nodes import (
+    ArrayType,
     BinOp,
     BoolLit,
     Expr,
     FieldExpr,
     FnDecl,
+    IfExpr,
     IntLit,
     Item,
     OldExpr,
@@ -39,12 +47,17 @@ from zeta.ast_nodes import (
 )
 from zeta.contract_checks import ContractModel
 from zeta.contract_diff import Comparison, _compare
+from zeta.edges import Edges
+from zeta.influence import RESULT
+from zeta.interp import Env, Undecided
 from zeta.lexer import _normalize, tokenize
-from zeta.mutate import Mutant, _edits, _finish, _output_gaps, _Scope, _type_of, contract_items, edit_mutants, gap_mutants, inner_gap_mutants, leaves
+from zeta.mutate import Mutant, _edits, _finish, _output_gaps, _Scope, _type_of, contract_items, edit_mutants, gap_mutants, inner_gap_mutants, leaves, walk
 from zeta.parser import parse_source
 from zeta.registry import ReviewError
-from zeta.review import Given, Record, contract_sha256, fits, opinion_of, says, standing
-from zeta.scenes import Choice, Contract, Explorer, Fact, Limit, Question, affected, facts_of, get, numbers
+from zeta.review import Given, Record, contract_sha256, fits, opinion_of, question_id, says, standing
+from zeta.scenes import (
+    Answer, Choice, Contract, Explorer, Fact, Limit, Path, Question, Span, affected, facts_of, get, numbers, put, scalar_paths, type_range,
+)
 from zeta.typecheck import typecheck_program
 
 MAX_CHANGES = 3
@@ -78,6 +91,7 @@ class Repair:
 class Proposal:
     disagreeing: list[Given]  # answers the contract does not agree with
     explorer: Explorer
+    given: list[tuple[Question, Answer]] = field(default_factory=list)  # everything that was said
     repairs: list[Repair] = field(default_factory=list)  # with different meanings, the most likely first
     tried: int = 0
     more: bool = False  # there are further versions with yet another meaning
@@ -85,6 +99,7 @@ class Proposal:
 
     @property
     def settled(self) -> bool:
+        """The answers leave one version only."""
         return self.finished and not self.more and len(self.repairs) == 1
 
     def questions(self, most: int = 3) -> list[Question]:
@@ -112,6 +127,65 @@ class Proposal:
             chosen.append(question)
         return chosen
 
+    def follow_ups(self, most: int = 8) -> list[Question]:
+        """If no version fits, a rule is missing that only the reviewer knows. These questions make them say what it is."""
+        explorer, found, known = self.explorer, [], {question_id(q) for q, _ in self.given}
+        facts = [f for g in self.disagreeing if g.answer is not None and fits(explorer, g.question, g.answer)
+                 for f in facts_of(g.question, explorer.settled(g.question, g.answer)) if explorer.agrees(f) is False]
+        for name, model in explorer.models.items():
+            here = [f for f in facts if f.function == name and f.kind in ("matters", "span")]
+            try:
+                corners, codes, used = explorer.edges.corners(name) if here else [], explorer.codes(name), explorer.edges.paths(name) if here else []
+            except Undecided:
+                continue
+            if not corners:
+                continue
+            types = {path: t for path, t in explorer._leaves(model) if not isinstance(t, ArrayType)}
+
+            def about(inputs: Env, path: Path) -> Span:
+                flag = is_bool_type(types[path])
+                return Span(name, inputs, path, [0, 1] if flag else explorer.edges.shown(codes[path], types[path]) if path in codes else None)
+
+            unknown = [f.path for f in here if f.kind == "matters" and f.says == RESULT and f.path in types and f.path not in used]
+            for path in unknown:  # it matters, and the contract never uses it: how?
+                found += [about(corners[0], path), about({}, path)]
+            if all(question_id(q) in known for q in found):  # that was no help: try the other unknown ones at both ends
+                for path, end in itertools.product(unknown, (0, 1)):
+                    there = corners[0]
+                    for other in unknown:
+                        if other != path:
+                            t = types[other]
+                            there = put(there, other, bool(end) if is_bool_type(t) else 10**6 if end else type_range(t)[0] or 0)
+                    if explorer._accepts(name, there):
+                        found.append(about(there, path))
+            for f in here:
+                if f.kind == "span" and (v := self._differs(f)) is not None:
+                    if f.inputs and not any(self.said(about({}, f.path), v)):
+                        found.append(about({}, f.path))  # is that so whatever the rest is?
+                    if not f.inputs or True in self.said(about({}, f.path), v):
+                        there = put(f.inputs or corners[0], f.path, bool(v) if is_bool_type(types[f.path]) else v)
+                        found += [about(there, path) for path in dict.fromkeys([*used, *unknown]) if path != f.path]
+        return list({i: q for q in found if (i := question_id(q)) not in known}.values())[:most]
+
+    def said(self, question: Span, value: int) -> list[bool]:
+        """Did anybody say whether this value can be right, in this situation?"""
+        return [Edges.claims(a, value, q.values) for q, a in self.given if question_id(q) == question_id(question)
+                and (q.values is None or value in q.values)]  # type: ignore[union-attr]
+
+    def _differs(self, fact: Fact) -> Optional[int]:
+        """A value close to the borderline case for which the person says something else than the contract."""
+        try:
+            mine = self.explorer.edges.line(fact.function, fact.inputs, fact.path, None if fact.of is None else list(fact.of))
+        except Undecided:
+            return None
+        if mine is None or mine.other or fact.says.other:
+            return None
+        start = int(get(fact.inputs, fact.path)) if fact.inputs else 0
+        ends = {v + d for a in (mine, fact.says) for v in (a.low, a.high, *a.gaps) if v is not None for d in (-1, 0, 1)}
+        bottom = type_range(next(t for p, t in self.explorer._leaves(self.explorer.models[fact.function]) if p == fact.path))[0]
+        return min((v for v in (fact.of if fact.of is not None else {start, *ends}) if (bottom is None or v >= bottom)
+                    and Edges.claims(mine, v, fact.of) != Edges.claims(fact.says, v, fact.of)), key=lambda v: (abs(v - start), v), default=None)
+
 
 # ---------------------------------------------------------------------------
 # Possible corrections
@@ -122,8 +196,10 @@ def _literal(value: int, like: Expr) -> Expr:
     return IntLit(value, like.span) if value >= 0 else UnaryOp("-", IntLit(-value, like.span), like.span)
 
 
-def _corrections(said: set[int]) -> Callable[..., Iterator[tuple[str, Expr]]]:
-    """The near misses in reverse, and more: a mistake may be far from the truth, and the answers say how far."""
+def _corrections(said: set[int], named: Iterable[int] = ()) -> Callable[..., Iterator[tuple[str, Expr]]]:
+    """The near misses in reverse, and more: a mistake may be far from the truth, and the answers say how far. A result that
+    people named (`named`) may be a cap or a minimum of what the contract calculates."""
+    named = sorted(set(named))
 
     def rule(e: Expr, scope: _Scope, old: bool, bound: tuple[str, ...], parent: Optional[Expr]) -> Iterator[tuple[str, Expr]]:
         yield from _edits(e, scope, old, bound, parent)
@@ -148,6 +224,10 @@ def _corrections(said: set[int]) -> Callable[..., Iterator[tuple[str, Expr]]]:
                         value = OldExpr(value, span) if p.name in scope.mutable and not old else value
                         yield "forgotten-term", BinOp("+", e, value, span)
                         yield "forgotten-term", BinOp("-", e, value, span)
+            if parent.op == "==" and e is parent.right and any(isinstance(n, VarExpr) and n.name == "result" for _, n, _, _ in walk(parent.left)):
+                for value in named:
+                    for name, op in (("cap", ">"), ("minimum", "<")):
+                        yield name, IfExpr(BinOp(op, e, _literal(value, e), span), _literal(value, e), e, span)
             yield "forgotten-term", BinOp("+", e, IntLit(1, span), span)
             yield "forgotten-term", BinOp("-", e, IntLit(1, span), span)
 
@@ -170,6 +250,56 @@ def _limits(items: list[Item], facts: Iterable[Fact]) -> Iterator[Mutant]:
                             yield from _finish(items, index, "requires", -1, None, new, "gap", "missing-limit", new, None, seen)
 
 
+def _conditions(item: FnDecl, fact: Fact, structs: dict[str, StructDecl]) -> list[Expr]:
+    """What somebody said about the values of one input, written as conditions."""
+    param, span = next(p for p in item.params if p.name == fact.path[0]), item.span
+    e: Expr = VarExpr(param.name, span)
+    e = OldExpr(e, span) if param.mutable else e
+    for name in fact.path[1:]:
+        e = FieldExpr(e, name, span)
+    answer = fact.says
+    if any(path == fact.path and is_bool_type(t) for path, t in scalar_paths(param.name, param.type_ann, structs)):
+        return [e if answer.values == {1} else UnaryOp("!", e, span)] if len(answer.values) == 1 else []
+    if fact.of is None and answer.low is not None and answer.low == answer.high:
+        ends = [("==", answer.low)]
+    elif fact.of is None:
+        ends = [*((op, end) for op, end in ((">=", answer.low), ("<=", answer.high)) if end is not None), *(("!=", v) for v in sorted(answer.gaps))]
+    else:
+        ends = [("!=", v) for v in sorted(set(fact.of) - answer.values)] if answer.values else []
+        ends += [("==", v) for v in answer.values if len(answer.values) == 1]
+    return [BinOp(op, e, _literal(end, e), span) for op, end in ends]
+
+
+def _further_rules(items: list[Item], facts: Iterable[Fact]) -> Iterator[Mutant]:
+    """Someone said for which values the answer is yes. As a further rule that turns `result == E` into `result == (E && rule)`;
+    as an exception that turns a condition of E into `(condition || exception)`."""
+    seen: set[str] = set()
+    facts, structs = [f for f in facts if f.kind == "span"], {it.name: it for it in items if isinstance(it, StructDecl)}
+    for index, item in enumerate(items):
+        if not isinstance(item, FnDecl):
+            continue
+        said = [(f.path, c) for f in facts if f.function == item.name for c in _conditions(item, f, structs)][:12]
+        either = [functools.reduce(lambda a, b: BinOp("||", a, b, item.span), [c for _, c in some])
+                  for n in (2, 3) for some in itertools.combinations(said, n) if len({p for p, _ in some}) == n]
+        for position, clause in enumerate(item.ensures):
+            if isinstance(clause, BinOp) and clause.op == "==" and isinstance(clause.left, VarExpr) and clause.left.name == "result":
+                for rule in [*(c for _, c in said), *either]:
+                    new = BinOp("==", clause.left, BinOp("&&", clause.right, rule, item.span), clause.span)
+                    yield from _finish(items, index, "ensures", position, clause, new, "gap", "missing-rule", rule, None, seen)
+                for exception in [c for _, c in said]:
+                    for changed in _loosened(clause.right, exception):
+                        yield from _finish(items, index, "ensures", position, clause, BinOp("==", clause.left, changed, clause.span),
+                                           "gap", "missing-exception", exception, None, seen)
+
+
+def _loosened(e: Expr, exception: Expr) -> Iterator[Expr]:
+    """`e` with an alternative next to one of its conditions."""
+    if isinstance(e, BinOp) and e.op in ("&&", "||"):
+        yield from (BinOp(e.op, part, e.right, e.span) for part in _loosened(e.left, exception))
+        yield from (BinOp(e.op, e.left, part, e.span) for part in _loosened(e.right, exception))
+    yield BinOp("||", e, exception, e.span)
+
+
 def _promises(items: list[Item]) -> Iterator[Mutant]:
     """Something stays as it was, but only if the call succeeds, or only if it fails."""
     structs = {it.name: it for it in items if isinstance(it, StructDecl)}
@@ -187,11 +317,13 @@ def _candidates(items: list[Item], wrong: list[Fact]) -> Iterator[Mutant]:
     said = set()
     for f in wrong:
         near = numbers({"o": f.outcome or {}, **({} if f.path else f.inputs)}) if f.kind not in _GENERAL else set()
-        ends = {v for v in (f.says or []) if v is not None} if f.kind in ("limit", "reach") else set()
-        example = {get(f.inputs, f.path)} if f.kind == "limit" else set()
+        named = [f.says.low, f.says.high, *f.says.gaps, *f.says.values] if f.kind == "span" else (f.says or []) if f.kind in ("limit", "reach") else []
+        ends = {v for v in named if v is not None}
+        example = {get(f.inputs, f.path)} if f.kind in ("limit", "span") and f.inputs else set()
         said |= near | {v + d for v in ends for d in (-1, 0, 1)} | example
     yield from _limits(items, wrong)
-    yield from edit_mutants(items, _corrections(said))
+    yield from _further_rules(items, wrong)
+    yield from edit_mutants(items, _corrections(said, (n for f in wrong if f.kind == "case" and f.says for n in numbers(f.outcome or {}))))
     yield from gap_mutants(items)
     yield from inner_gap_mutants(items)
     yield from _promises(items)
@@ -225,6 +357,7 @@ def propose(program: Program, record: Record, *, limit_s: float = 120.0, most: i
     if not wrong:
         return result
     given = [*wrong, *(g for o in opinions for g in [*o.usable, *o.unclear])]
+    result.given = [(g.question, g.answer) for g in given if g.answer is not None]
     facts = [f for g in given if g.answer is not None for f in facts_of(g.question, explorer.settled(g.question, g.answer) if fits(explorer, g.question, g.answer) else g.answer)]
     # "No limit" can end at another number once a contract promises something else. The quick search leaves these to confirmed().
     unlimited = {json.dumps(g.question.to_dict(), sort_keys=True) for g in given if g.answer is not None and g.answer.allowed and None in (g.answer.low, g.answer.high)}
