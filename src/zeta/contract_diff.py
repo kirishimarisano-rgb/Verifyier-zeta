@@ -106,8 +106,8 @@ def compare_contracts(a: Program, b: Program, examples: Optional[dict[str, Env]]
         return result
     result.explorers = {side: Explorer(contract_items(p), query_ms, examples) for side, p in zip(SIDES, (a, b))}
     for side, explorer in result.explorers.items():
-        if explorer._undefined(explorer.models):
-            result.undecided.append(f"{side}: a clause reads outside an array or divides by zero for some input; see zeta audit")
+        if (undefined := explorer._undefined(explorer.models)) is not False:
+            result.undecided.append(f"{side}: a clause {'reads' if undefined else 'may read'} outside an array or {'divides' if undefined else 'divide'} by zero for some input; see zeta audit")
     if result.undecided:
         return result
     explorer, other = result.explorers[SIDES[0]], contract_items(b)

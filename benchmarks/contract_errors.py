@@ -18,11 +18,11 @@ whoever keeps them also keeps the original.
 
     python benchmarks/contract_errors.py                    a sample, about one minute
     python benchmarks/contract_errors.py --full -o out.json everything (about an hour on 12 cores)
-    python benchmarks/contract_errors.py --group fresh         other contracts, which the review was not developed with
+    python benchmarks/contract_errors.py --group sealed     other contracts, which the review was not developed with
 
 The contracts in unseen/ were written when the review was finished and showed one more gap, which was closed. Those in fresh/
 were written before that and not looked at until the end. They showed a forgotten exception, which is why there are
-exception_mutants now. For an honest number, write new ones.
+exception_mutants now. Those in sealed/ were written after that. For an honest number, write new ones.
 """
 
 from __future__ import annotations
@@ -75,7 +75,7 @@ from zeta.typecheck import TypeCheckError, typecheck_program  # noqa: E402
 from zeta.verifier import verify_program  # noqa: E402
 
 EXAMPLES = ("bank_transfer", "binary_search", "rbac_state_machine", "ring_buffer", "order_settlement")
-GROUPS = {"examples": EXAMPLES, **{g: tuple(sorted(p.stem for p in (ROOT / "benchmarks" / g).glob("*.zeta"))) for g in ("unseen", "fresh")}}
+GROUPS = {"examples": EXAMPLES, **{g: tuple(sorted(p.stem for p in (ROOT / "benchmarks" / g).glob("*.zeta"))) for g in ("unseen", "fresh", "sealed")}}
 Error = tuple[str, str, list[Item]]  # (set, description, broken contract)
 
 

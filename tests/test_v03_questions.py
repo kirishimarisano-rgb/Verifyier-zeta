@@ -607,6 +607,28 @@ def test_a_doubt_about_ranges_stays_a_doubt(monkeypatch):
             call(door("g.age >= 18 && day <= 100").edges)
 
 
+def test_a_doubt_about_exceptions_stays_a_doubt(monkeypatch):
+    """40 is always refused. If the solver gave up here, the range would seem to have no exception."""
+    rule, attempts = "g.age >= 18 && g.age != 40", Explorer._attempts
+    fact = scenes.Fact("span", "open", {}, Answer(True, low=18, gaps=frozenset({40})), path=("g", "age"))
+    assert door(rule).agrees(fact) is True
+    monkeypatch.setattr(Explorer, "_attempts", lambda self, variables, *a: z3.unknown if variables == [] else attempts(self, variables, *a))
+    with pytest.raises(Undecided):
+        door(rule).edges.line("open", {}, ("g", "age"))
+    assert door(rule).agrees(fact) is None
+
+
+def test_an_outcome_that_takes_too_long_to_judge_is_not_wrong():
+    """`free` can be anything. For 8000000000 the interpreter gives up, and that once counted as "not permitted"."""
+    big = {"x": 8 * 10**9}
+    explorer = Explorer(contract_items(load("""struct Pair { kept: i64, free: i64 }
+        fn f(x: i64) -> Pair requires { x >= 0; } ensures { result.kept == x; forall |k: int| 0 <= k && k < result.free ==> k >= 0; };""")), examples={"f": big})
+    question, answer = explorer.ask("f", big)
+    assert answer.open == {("result", "free")}
+    judged = [(values["result"], broken) for values, broken in explorer._near_outcomes(scenes.facts_of(question, answer)[-1])]
+    assert {bool(broken) for v, broken in judged if v["kept"] == big["x"]} == {False} and {bool(broken) for v, broken in judged if v["kept"] != big["x"]} == {True}
+
+
 HEATING = """fn next_mode(mode: u32, now: i32) -> u32
     requires { mode <= 3; now >= 0; now <= 1000; }
     ensures { result <= 3; mode == 3 ==> result == 3; mode != 3 && now <= 195 ==> result == 1; mode != 3 && now >= 205 ==> result == 0;

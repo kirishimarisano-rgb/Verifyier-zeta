@@ -1,0 +1,29 @@
+// Tax for one year in whole euros. The first 12000 are free, 24000 for couples. Then 20%, and 40% of what is above 50000.
+
+spec fn free_of_tax(couple: bool) -> int {
+    if couple { 24000 } else { 12000 }
+}
+
+fn tax(income: i64, couple: bool) -> i64
+    requires {
+        income >= 0;
+        income <= 100000000;
+    }
+    ensures {
+        income <= free_of_tax(couple) ==> result == 0;
+        income > free_of_tax(couple) && income <= 50000 ==> result == (income - free_of_tax(couple)) * 20 / 100;
+        income > 50000 ==> result == (50000 - free_of_tax(couple)) * 20 / 100 + (income - 50000) * 40 / 100;
+    }
+{
+    let mut free: i64 = 12000;
+    if couple {
+        free = 24000;
+    }
+    if income <= free {
+        return 0;
+    }
+    if income <= 50000 {
+        return (income - free) * 20 / 100;
+    }
+    return (50000 - free) * 20 / 100 + (income - 50000) * 40 / 100;
+}

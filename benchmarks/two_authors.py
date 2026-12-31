@@ -64,7 +64,7 @@ def try_pair(name: str, kind: str, one: tuple[str, Any], two: tuple[str, Any]) -
 def meaningful(items: list) -> bool:
     """`zeta audit` refuses contracts that read outside an array, so their authors know already."""
     explorer = Explorer(items)
-    return not explorer._undefined(explorer.models)
+    return explorer._undefined(explorer.models) is False
 
 
 def pairs(name: str, count: int, seed: int) -> list[tuple]:

@@ -610,8 +610,9 @@ def check(program: Program, record: Record, *, reviewers: int = 1, signers: Opti
     findings = authenticate(record, signers)
     details: dict[str, Any] = {"contract_sha256": contract_sha256(program), "record_sha256": record.sha256, "required_reviewers": reviewers,
                                "signers_sha256": signers.sha256 if signers is not None else None, "near_misses": len(mutants), "reviewers": []}
-    if explorer._undefined(explorer.models):  # then most near misses have none either, and nobody would have to rule them out
-        findings.append(Finding("ERROR", "REVIEW_NO_MEANING", "Some clauses of this contract have no meaning in some situations, so it cannot be reviewed; zeta audit says which"))
+    if (undefined := explorer._undefined(explorer.models)) is not False:  # then most near misses have none either, and nobody would have to rule them out
+        findings.append(Finding("ERROR", "REVIEW_NO_MEANING", ("Some clauses of this contract have" if undefined else "The solver cannot rule out that some clauses of this contract have")
+                                + " no meaning in some situations, so it cannot be reviewed; zeta audit says which"))
     known: dict[str, Optional[bool]] = {}
     harmless: dict[str, str] = {}
     opinions = [opinion_of(explorer, standing(sessions), known) for sessions in record.people().values()]

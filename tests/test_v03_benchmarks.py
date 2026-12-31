@@ -32,7 +32,7 @@ def test_every_defence_can_still_be_removed(test):
             ast.parse(source.replace(before, after))  # a syntax error would be noticed by every test
 
 
-@pytest.mark.parametrize("name", [*contract_errors.GROUPS["unseen"], *contract_errors.GROUPS["fresh"]])
+@pytest.mark.parametrize("name", [n for g in ("unseen", "fresh", "sealed") for n in contract_errors.GROUPS[g]])
 def test_the_contracts_for_the_experiment_are_right(name):
     assert verify_program(contract_errors.read(name, ".zeta")).passed
     items = contract_items(contract_errors.read(name, ".zeta.spec"))

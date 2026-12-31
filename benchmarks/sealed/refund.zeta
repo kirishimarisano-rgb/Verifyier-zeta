@@ -1,0 +1,28 @@
+// What does somebody get who brings something back? 0 = nothing, 1 = a voucher, 2 = the money.
+// Broken things: the money, for two years. Everything else has to be unopened: 14 days the money, 30 days a voucher.
+// Food (kind 1) is only taken back if it was broken.
+
+fn refund(days: i64, opened: bool, broken: bool, kind: u32) -> u32
+    requires {
+        days >= 0;
+        days <= 10000;
+        kind <= 3;
+    }
+    ensures {
+        broken && days <= 730 ==> result == 2;
+        !(broken && days <= 730) && (opened || kind == 1 || days > 30) ==> result == 0;
+        !(broken && days <= 730) && !opened && kind != 1 && days <= 14 ==> result == 2;
+        !(broken && days <= 730) && !opened && kind != 1 && days > 14 && days <= 30 ==> result == 1;
+    }
+{
+    if broken && days <= 730 {
+        return 2;
+    }
+    if opened || kind == 1 || days > 30 {
+        return 0;
+    }
+    if days <= 14 {
+        return 2;
+    }
+    return 1;
+}

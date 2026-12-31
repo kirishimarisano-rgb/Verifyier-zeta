@@ -826,7 +826,9 @@ class Explorer:
         return self._touched[mutant.owner][function]
 
     def _near_outcomes(self, fact: Fact) -> list[tuple[Env, frozenset[int]]]:
-        """Variations of the right outcome and the ensures clauses each one breaks (none: it is right as well)."""
+        """Variations of the right outcome and the ensures clauses each one breaks (none: it is right as well).
+
+        Those that take too long to judge are left out: "too long" is not "wrong"."""
         assert fact.outcome is not None
         key = json.dumps([fact.function, fact.inputs, fact.outcome], sort_keys=True)
         if key not in self._outcomes_near:
@@ -836,12 +838,15 @@ class Explorer:
                 if not self._possible(fact.function, values):
                     continue
                 broken = set()
-                for i, clause in enumerate(fn.ensures):
-                    try:
-                        if not interp.value(clause, {**fact.inputs, **values}, fact.inputs):
+                try:
+                    for i, clause in enumerate(fn.ensures):
+                        try:
+                            if not interp.value(clause, {**fact.inputs, **values}, fact.inputs):
+                                broken.add(i)
+                        except Undefined:
                             broken.add(i)
-                    except (Undefined, Undecided):
-                        broken.add(i)
+                except Undecided:
+                    continue
                 found.append((values, frozenset(broken)))
         return self._outcomes_near[key]
 
@@ -1014,8 +1019,10 @@ class Explorer:
                 (both, [model.requires, twin.requires, mine, z3.Not(theirs)]),
                 (both, [model.requires, twin.requires, theirs, z3.Not(mine)])]
 
-    def _undefined(self, twins: dict[str, ContractModel]) -> bool:
-        """Is there an input for which a clause of the near miss has no meaning, although all earlier clauses hold?"""
+    def _undefined(self, twins: dict[str, ContractModel]) -> Optional[bool]:
+        """Is there an input for which a clause of the near miss has no meaning, although all earlier clauses hold? None if
+        the solver cannot tell."""
+        result: Optional[bool] = False
         for twin in twins.values():
             post = twin.after
             for clauses, env, variables, known in (
@@ -1028,9 +1035,12 @@ class Explorer:
                     if checks:
                         broken.append(z3.And(*known, z3.Not(z3.And(*checks))))
                     known = [*known, value]
-                if broken and isinstance(self._find(variables, z3.Or(*broken)), list):
-                    return True
-        return False
+                if broken:
+                    found = self._find(variables, z3.Or(*broken))
+                    if isinstance(found, list):
+                        return True
+                    result = result if found == z3.unsat else None
+        return result
 
     def _widen(self, relevant: list[int], model: ContractModel, twin: ContractModel, other: Contract) -> Optional[int]:
         """One more outcome in a situation that is already part of the review is easier to judge than a new situation."""

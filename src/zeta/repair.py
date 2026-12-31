@@ -472,7 +472,7 @@ def propose(program: Program, record: Record, *, limit_s: float = 120.0, most: i
                 learn(there, opinion.against)
             if opinion.against or opinion.unclear or opinion.obsolete:
                 return False
-        return not there._undefined(there.models)
+        return there._undefined(there.models) is False
 
     states: list[tuple[tuple[Mutant, ...], list[Item], set[int]]] = [((), items, failing(Contract(items)))]
     seen_sets: set[tuple] = set()

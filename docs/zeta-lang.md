@@ -514,7 +514,7 @@ zeta lock         my.zeta.spec --review my.小明.zeta.review.json  # 4. 鎖檔�
 | `REVIEW_INCOMPLETE` | 還有近似的錯誤合約沒有被任何回答排除 |
 | `REVIEW_UNSURE` | 有人回答「不確定」 |
 | `REVIEW_UNDECIDED` | Z3 無法判定，或時間不夠。不算通過 |
-| `REVIEW_NO_MEANING` | 合約裡有些句子在某些情況下沒有意義，例如讀到陣列外面。`zeta audit` 會指出是哪一句 |
+| `REVIEW_NO_MEANING` | 合約裡有些句子在某些情況下沒有意義，例如讀到陣列外面，或求解器無法排除這種可能。`zeta audit` 會指出是哪一句 |
 | `REVIEW_TOO_FEW` | 完整作答的人數不到 `--reviewers` |
 | `REVIEWERS_DISAGREE` | 兩個人對同一題有不同答案。需求本身還沒講清楚 |
 | `REVIEW_CONTRADICTION` | 同一個人給了兩種答案，也沒說哪個取代哪個 |

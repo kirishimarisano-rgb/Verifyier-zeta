@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 import z3
 
-from v03_shared import ACCOUNT, BODY, SPEC, all_rules, ideal, load, pems, project, questions, rules, run, session, write_signers  # noqa: F401
+from v03_shared import ACCOUNT, BODY, SPEC, all_rules, doubt_the_meaning, ideal, load, pems, project, questions, rules, run, session, write_signers  # noqa: F401
 from zeta import keys, review, review_page
 from zeta.ast_nodes import Program
 from zeta.edges import Edges
@@ -138,6 +138,15 @@ fn push(mut a: Ring, x: i64) -> bool requires { 0 <= a.next; a.next < len(a.item
         asked, explorer = deck(program), Explorer(contract_items(good))
         output = check(program, Record((make_session("Ming", asked.contract_sha256, [(q, explorer.reply(q)) for q in asked.questions]),)))
         assert ("REVIEW_NO_MEANING" in rules(output)) == expected
+
+
+def test_a_contract_that_may_have_no_meaning_is_refused_too(monkeypatch):
+    program = load("fn first(a: Array<i64>) -> i64 requires { len(a) >= 1; } ensures { result == a[0]; };")
+    asked, itself = deck(program), Explorer(contract_items(program))
+    record = Record((make_session("Ming", asked.contract_sha256, [(q, itself.reply(q)) for q in asked.questions]),))
+    assert not check(program, record).findings
+    doubt_the_meaning(monkeypatch)
+    assert any(f.rule == "REVIEW_NO_MEANING" and f.severity == "ERROR" and "cannot rule out" in f.message for f in check(program, record).findings)
 
 
 def test_an_undecided_solver_never_passes(session, monkeypatch):

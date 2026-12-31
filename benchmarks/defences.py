@@ -33,7 +33,8 @@ DEFENCES: dict[str, list[tuple[str, str, str, str]]] = {
         ("enough reviewers", "review.py", "    if complete < reviewers:", "    if False:"),
         ("one spelling per person", "keys.py", 'return " ".join(unicodedata.normalize("NFKC", visible.casefold()).split())', "return name"),
         ("two people, two answers", "review.py", "        if len(meant) > 1:", "        if False:"),
-        ("a contract without a meaning", "review.py", "    if explorer._undefined(explorer.models):", "    if False:"),
+        ("a contract without a meaning", "review.py", "    if (undefined := explorer._undefined(explorer.models)) is not False:", "    if undefined := False:"),
+        ("a contract that may have no meaning", "review.py", "    if (undefined := explorer._undefined(explorer.models)) is not False:", "    if undefined := explorer._undefined(explorer.models):"),
         ("the questions about borderline cases", "review.py", " for q, _ in explorer.edges.missing(name, facts)]", " for q, _ in []]"),
         ("a case that is not borderline", "edges.py", "and f.inputs and limits[i] <= self.met(function, f.inputs, aim)\n", "and f.inputs\n"),
         ("a case for which the answer is no", "edges.py", "                           and self.claims(f.says, get(f.inputs, path), f.of) and (", "                           and ("),
@@ -99,6 +100,8 @@ DEFENCES: dict[str, list[tuple[str, str, str, str]]] = {
         ("amounts below zero are not a matter of storage", "scenes.py", 'return [v >= 0] if t.name == "u64" else []', "return []"),
         ("a doubt about ranges", "edges.py", "        return False if True in wrong else None if None in wrong else True", "        return True not in wrong"),
         ("exceptions between the ends of a range", "edges.py", "        if not within(None):\n            return None\n", "        return None\n"),
+        ("too long to judge is not wrong", "scenes.py", "                except Undecided:\n                    continue\n                found.append((values, frozenset(broken)))", "                except Undecided:\n                    broken.add(i)\n                found.append((values, frozenset(broken)))"),
+        ("a doubt about exceptions, whatever the rest is", "edges.py", "                    return None if answer == z3.unknown else answer == z3.sat\n", "                    return answer == z3.sat\n"),
         ("both answers are permitted", "edges.py", "            result = None if any(sure(yes(x == g)) for g in gaps) else", "            result ="),
         ("a limit that decides nothing here", "edges.py", "left == right + step), *decides)", "left == right + step))"),
         ("each group with its own limits", "edges.py", "                left = [i for i in left if i not in self.met(function, found[-1], aim)]", "                left = []"),
@@ -192,7 +195,8 @@ DEFENCES: dict[str, list[tuple[str, str, str, str]]] = {
     "diff": [
         ("not knowing is not agreement", "contract_diff.py", "return not self.situations and not self.interface and not self.undecided", "return not self.situations and not self.interface"),
         ("another interface", "contract_diff.py", "return not self.situations and not self.interface and not self.undecided", "return not self.situations and not self.undecided"),
-        ("contracts without a meaning", "contract_diff.py", "        if explorer._undefined(explorer.models):", "        if False:"),
+        ("contracts without a meaning", "contract_diff.py", "        if (undefined := explorer._undefined(explorer.models)) is not False:", "        if undefined := False:"),
+        ("contracts that may have no meaning", "contract_diff.py", "        if (undefined := explorer._undefined(explorer.models)) is not False:", "        if undefined := explorer._undefined(explorer.models):"),
     ],
     "repair": [
         ("a missing rule is written down", "repair.py", "    yield from _further_rules(items, wrong)", "    pass"),

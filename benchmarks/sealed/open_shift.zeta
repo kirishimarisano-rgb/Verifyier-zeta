@@ -1,0 +1,51 @@
+// The first shift that nobody can work, or -1. Every shift needs a certain level, and somebody with a higher one can work it too.
+
+spec fn can_work(staff: Array<i64>, level: i64) -> bool {
+    exists |j: int| 0 <= j && j < len(staff) && staff[j] >= level
+}
+
+fn open_shift(needs: Array<i64>, staff: Array<i64>) -> i64
+    requires {
+        len(needs) <= 40;
+        len(staff) <= 100;
+    }
+    ensures {
+        result >= -1;
+        result < len(needs);
+        result >= 0 ==> !can_work(staff, needs[result]);
+        result >= 0 ==> (forall |k: int| 0 <= k && k < result ==> can_work(staff, needs[k]));
+        result == -1 ==> (forall |k: int| 0 <= k && k < len(needs) ==> can_work(staff, needs[k]));
+    }
+{
+    let mut i: i64 = 0;
+    while i < len(needs) as i64
+        invariant {
+            i >= 0;
+            i <= len(needs);
+            forall |k: int| 0 <= k && k < i ==> can_work(staff, needs[k]);
+        }
+        decreases { len(needs) - i }
+    {
+        let mut p: i64 = 0;
+        let mut found: bool = false;
+        while p < len(staff) as i64
+            invariant {
+                p >= 0;
+                p <= len(staff);
+                found ==> can_work(staff, needs[i]);
+                !found ==> (forall |j: int| 0 <= j && j < p ==> staff[j] < needs[i]);
+            }
+            decreases { len(staff) - p }
+        {
+            if staff[p] >= needs[i] {
+                found = true;
+            }
+            p = p + 1;
+        }
+        if !found {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}

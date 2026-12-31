@@ -345,7 +345,8 @@ class Edges:
                 refused = [z3.Not(self.inside(x, part)) for part in parts]
 
                 def no(*where: z3.BoolRef) -> Optional[bool]:  # all other values are refused, whatever the rest is
-                    return self.explorer._attempts([], [*refused, *where], [(0, 1000)]) == z3.sat
+                    answer = self.explorer._attempts([], [*refused, *where], [(0, 1000)])
+                    return None if answer == z3.unknown else answer == z3.sat
             low, high = ends
             inside = [*([x >= low] if low is not None else []), *([x <= high] if high is not None else [])]
             gaps: list[int] = []

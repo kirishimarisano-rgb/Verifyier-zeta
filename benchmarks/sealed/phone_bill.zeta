@@ -1,0 +1,37 @@
+// The bill for one month in cents. 1000 with 100 minutes included, students pay 500. Each further minute costs 10, each
+// minute abroad 50. Nobody pays more than 6000.
+
+struct Month {
+    minutes: i64,
+    abroad: i64,
+    student: bool,
+}
+
+spec fn full_price(m: Month) -> int {
+    (if m.student { 500 } else { 1000 }) + (if m.minutes > 100 { (m.minutes - 100) * 10 } else { 0 }) + m.abroad * 50
+}
+
+fn bill(m: Month) -> i64
+    requires {
+        m.minutes >= 0;
+        m.abroad >= 0;
+        m.minutes + m.abroad <= 44640;
+    }
+    ensures {
+        full_price(m) <= 6000 ==> result == full_price(m);
+        full_price(m) > 6000 ==> result == 6000;
+    }
+{
+    let mut price: i64 = 1000;
+    if m.student {
+        price = 500;
+    }
+    if m.minutes > 100 {
+        price = price + (m.minutes - 100) * 10;
+    }
+    price = price + m.abroad * 50;
+    if price > 6000 {
+        return 6000;
+    }
+    return price;
+}

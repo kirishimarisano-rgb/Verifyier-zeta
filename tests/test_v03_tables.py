@@ -7,6 +7,7 @@ import json
 import shutil
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -213,9 +214,11 @@ def test_whole_number_roots():
 @pytest.mark.skipif(shutil.which("node") is None, reason="needs Node.js")
 def test_the_page_shows_one_table_with_every_value(tmp_path):
     """Nothing about a situation may be hidden: what is the same in all rows is listed above them."""
-    source = fee("amount >= 0; amount <= 1000000; days >= 0;", "member ==> result == amount * 2 / 100; !member ==> result == amount * 3 / 100;", "amount: i64, member: bool, days: i64")
-    program = load(source)
+    source = fee("amount >= 0; amount <= 1000000; days >= 0; branch == 7;", "member ==> result == amount * 2 / 100; !member ==> result == amount * 3 / 100;",
+                 "amount: i64, member: bool, days: i64, branch: i64")
+    program, names = load(source), ("amount", "member", "days", "branch")
     asked = deck(program)
+    asked = replace(asked, questions=[q for q in asked.questions if not isinstance(q, Case) or q.inputs["branch"] == 7])
     rows = [q for q in asked.questions if isinstance(q, Case)]
     shim = PAGE + """eval(pick(/<script>(.*?)<\\/script>/s) + `
   const at_ = STEPS.findIndex(rows => rows.length > 1), press = (row, text) => row.all("button").find(b => b.textContent === text).on.click();
@@ -240,10 +243,10 @@ def test_the_page_shows_one_table_with_every_value(tmp_path):
     seen = json.loads(done.stdout)
     assert sorted(seen["steps"]) == [1] * (len(asked.questions) - len(rows)) + [len(rows)] and len(rows) >= 8
     shown = {(r[0].replace(",", ""), *r[1 : len(seen["head"]) - 2]) for r in seen["rows"]}
-    varied = [name for name in ("amount", "member", "days") if len({str(q.inputs[name]) for q in rows}) > 1]
-    assert seen["head"][: len(varied)] == varied
+    varied = [name for name in names if len({str(q.inputs[name]) for q in rows}) > 1]
+    assert seen["head"][: len(varied)] == varied and "branch" not in varied
     assert shown == {tuple({"True": "是", "False": "否"}.get(str(q.inputs[n]), str(q.inputs[n])) for n in varied) for q in rows}
-    assert [n in "".join(seen["fixed"]) for n in ("amount", "member", "days")] == [n not in varied for n in ("amount", "member", "days")]
+    assert [n in "".join(seen["fixed"]) for n in names] == [n not in varied for n in names] and "branch7" in "".join(seen["fixed"])
     amounts = [int(r[0].replace(",", "")) for r in seen["rows"]]
     assert amounts == sorted(amounts) and seen["typed"] and seen["undone"] and not seen["cleared"] and seen["reopened"] == 1 and seen["alone"] == 0 and seen["back"]
     texts = [text for *_, text in seen["after"]]

@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 import pytest
+import z3
 
 from zeta import cli, keys, review
 from zeta.ast_nodes import Program
@@ -104,6 +105,18 @@ def all_rules(document) -> set[str]:
 
 
 #: A page without a browser, for Node.js: enough of a document to press buttons and read the text. Continue with "eval(...)".
+def doubt_the_meaning(monkeypatch) -> None:
+    """The solver cannot tell whether every clause has a meaning, but it knows everything else."""
+    original = Explorer._undefined
+
+    def undefined(self, models):
+        with monkeypatch.context() as m:
+            m.setattr(Explorer, "_find", lambda *a: z3.unknown)
+            return original(self, models)
+
+    monkeypatch.setattr(Explorer, "_undefined", undefined)
+
+
 PAGE = """
 const fs = require("fs"), page = fs.readFileSync(process.argv[2], "utf8"), pick = r => r.exec(page)[1], ids = {};
 class Node { constructor(tag) { this.tag = tag; this.kids = []; this.style = {}; this.attributes = {}; this.on = {}; }

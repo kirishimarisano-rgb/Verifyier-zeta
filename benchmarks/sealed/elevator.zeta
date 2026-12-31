@@ -1,0 +1,44 @@
+// One step of an elevator with the floors 0 to 9. It moves one floor towards the target, with the door closed. It stays with an
+// open door if it is there already or if there are more than 600 kg inside. In case of fire it goes down to floor 0 and opens
+// the door there. The answer says whether it has moved.
+
+struct Lift {
+    floor: i64,
+    door_open: bool,
+}
+
+fn step(mut l: Lift, target: i64, kg: i64, fire: bool) -> bool
+    requires {
+        l.floor >= 0;
+        l.floor <= 9;
+        target >= 0;
+        target <= 9;
+        kg >= 0;
+        kg <= 5000;
+    }
+    ensures {
+        fire && old(l.floor) > 0 ==> l.floor == old(l.floor) - 1 && !l.door_open && result;
+        fire && old(l.floor) == 0 ==> l.floor == 0 && l.door_open && !result;
+        !fire && (kg > 600 || target == old(l.floor)) ==> l.floor == old(l.floor) && l.door_open && !result;
+        !fire && kg <= 600 && target > old(l.floor) ==> l.floor == old(l.floor) + 1 && !l.door_open && result;
+        !fire && kg <= 600 && target < old(l.floor) ==> l.floor == old(l.floor) - 1 && !l.door_open && result;
+    }
+{
+    let mut goal: i64 = target;
+    if fire {
+        goal = 0;
+    } else if kg > 600 {
+        goal = l.floor;
+    }
+    if goal == l.floor {
+        l.door_open = true;
+        return false;
+    }
+    l.door_open = false;
+    if goal > l.floor {
+        l.floor = l.floor + 1;
+    } else {
+        l.floor = l.floor - 1;
+    }
+    return true;
+}

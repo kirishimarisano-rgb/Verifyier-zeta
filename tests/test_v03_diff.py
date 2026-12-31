@@ -7,7 +7,7 @@ import json
 import pytest
 import z3
 
-from v03_shared import ACCOUNT, SPEC, all_rules, ideal, load, pems, project, questions, run, session  # noqa: F401
+from v03_shared import ACCOUNT, SPEC, all_rules, doubt_the_meaning, ideal, load, pems, project, questions, run, session  # noqa: F401
 from zeta.contract_diff import compare_contracts
 from zeta.mutate import contract_items
 from zeta.review import Record, deck, opinion_of, question_id, read_question, record_text, standing, unhinted
@@ -70,6 +70,14 @@ def test_contracts_without_a_meaning_are_not_compared():
     outside = load("fn f(a: Array<int>) -> int ensures { result == a[3]; };")
     result = compare_contracts(outside, outside)
     assert not result.same and "outside an array" in result.undecided[0]
+
+
+def test_contracts_that_may_have_no_meaning_are_not_called_equal(monkeypatch):
+    first = load("fn f(a: Array<int>) -> int requires { len(a) >= 1; } ensures { result == a[0]; };")
+    assert compare_contracts(first, first).same
+    doubt_the_meaning(monkeypatch)
+    result = compare_contracts(first, first)
+    assert not result.same and "may read outside an array" in result.undecided[0]
 
 
 def test_another_interface_is_reported():
