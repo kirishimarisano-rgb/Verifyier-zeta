@@ -217,6 +217,23 @@ def test_a_cap_or_a_minimum_is_written_down_from_the_answers(formula, limit, op)
     assert result.settled and same_meaning(Program(result.repairs[0].items), right)
 
 
+@pytest.mark.parametrize("rule", ["country != 3 || amount <= 700", "member || amount <= 200", "country != 5 || days <= 60 || member"])
+def test_a_condition_on_several_inputs_is_written_down_from_the_answers(rule):
+    """All the reviewer said was that some of the data has to be compared. The next questions make them say how."""
+    source = """fn fee(amount: i64, country: u32, days: i64, member: bool) -> i64
+        requires { amount >= 0; amount <= 1000; country <= 9; days >= 0; days <= 90; RULE; } ensures { result == amount * 3 / 100 + days; };"""
+    wrong, right = load(source.replace("RULE", "true")), load(source.replace("RULE", rule))
+    person, record = Explorer(contract_items(right)), answered(wrong, right)
+    for _ in range(4):
+        result = propose(wrong, record)
+        if result.settled:
+            break
+        more = result.questions() if result.repairs else result.follow_ups()
+        assert more and len(more) <= 8
+        record = Record((*record.sessions, make_session("Ming", contract_sha256(wrong), [(q, person.reply(q)) for q in more], follows=[record.sessions[-1].digest])))
+    assert result.settled and same_meaning(Program(result.repairs[0].items), right)
+
+
 def test_the_further_questions_go_to_the_reviewer(tmp_path, capsys):
     wrong, right = (load(SHOP.replace("RULES", rules_)) for rules_ in ("amount <= 500", "amount <= 500 && old(b.age) >= 18"))
     spec, answers, page = tmp_path / "shop.zeta.spec", tmp_path / "answers.json", tmp_path / "ask.html"

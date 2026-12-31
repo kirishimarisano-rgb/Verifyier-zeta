@@ -12,10 +12,11 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import itertools
 import json
 import random
 from dataclasses import dataclass, field
-from typing import Any, Iterator, Optional
+from typing import Any, Callable, Iterator, Optional
 
 import z3
 
@@ -38,9 +39,13 @@ from zeta.ast_nodes import (
 from zeta.contract_checks import ValueMismatch, from_model
 from zeta.interp import CallOutcome, Env, EvalError, Fault, Interpreter, Undecided, conforms
 from zeta.plugins import Budget
+from zeta.smt2 import NotPrintable, script
 from zeta.verifier import ProofObligation, Verifier
 
 MAX_LENGTH = 8
+MAX_WISHES = 60
+
+Sized = tuple[z3.ArithRef, Callable[[int], list[z3.ExprRef]]]
 
 
 @dataclass
@@ -148,43 +153,100 @@ class Sampler:
     # ------------------------------------------------------------------
 
     def _from_solver(self, fn: FnDecl, budget: Budget) -> Iterator[Env]:
+        """One input for every way through the function, then some that a random change would not find.
+
+        With one element a lot of mistakes are invisible: `i + 1` and `i` are the same place in a ring of size 1. Changing
+        one thing at a time does not get away from there if several numbers have to fit together. The same is true if all
+        elements are equal, or if a search never finds anything."""
         entry, reg = self.verifier.entry.get(fn.name), self.verifier.reg
         if entry is None or reg is None:
             return
-        lengths = [reg.array_sort_info(t).len_acc(term) <= MAX_LENGTH for term, t in self._arrays(fn, entry)]
+        arrays, numbers = self._parts([(entry[p.name], p.type_ann) for p in fn.params])
+        sizes = [size for size, _ in arrays]
+
+        def solve(path: list[z3.BoolRef], *wish: z3.BoolRef) -> Optional[Env]:
+            """Which of the possible values Z3 picks depends on every name and on everything that was written down in the same
+            context before. So the conditions are printed with plain names and read again in a context of their own."""
+            fresh = z3.Context()
+            try:
+                named, conditions = [entry[p.name] == entry[p.name] for p in fn.params], [*path, *wish]
+                asserted = z3.parse_smt2_string(script([*named, *conditions]), ctx=fresh)
+            except NotPrintable:
+                return None
+            solver = z3.SimpleSolver(ctx=fresh)
+            solver.set("timeout", 5000)
+            solver.set("rlimit", 200_000)  # about 200 ms, but the same inputs on every computer
+            solver.add(asserted)
+            if solver.check() != z3.sat:
+                return None
+            try:
+                return {p.name: from_model(reg, solver.model(), same.arg(0), p.type_ann) for p, same in zip(fn.params, asserted)}
+            except ValueMismatch:
+                return None
+
+        short, start = [size <= MAX_LENGTH for size in sizes], None
         for path in self.verifier.paths[fn.name]:
             if budget.left_ms() <= 0:
                 return
-            solver = z3.Solver()
-            solver.set("timeout", 200)
-            solver.add(*path)
-            solver.push()
-            solver.add(*lengths)
-            if solver.check() != z3.sat:
-                solver.pop()
-                if solver.check() != z3.sat:
-                    continue
-            try:
-                yield {p.name: from_model(reg, solver.model(), entry[p.name], p.type_ann) for p in fn.params}
-            except ValueMismatch:
-                continue
+            inputs = solve(path, *short) or solve(path)
+            if inputs is not None:
+                yield inputs
+                if (start is None or len(path) < len(start)) and self._accepts(fn, inputs):
+                    start = path  # here every requires clause is known, and hardly anything else
+        if start is None or not sizes:
+            return
+        small = [[a == m, b == n] for a, b in itertools.combinations([*sizes, *numbers], 2) for m in range(4) for n in range(4)]
+        listed = [wish for array in arrays for wish in self._lists(array, numbers)]
+        self.rng.shuffle(small)
+        self.rng.shuffle(listed)
+        wishes = [wish for pair in itertools.zip_longest(small, listed) for wish in pair if wish is not None]
+        found = 0
+        for wish in wishes[:4 * MAX_WISHES]:
+            if budget.left_ms() <= 0 or found == MAX_WISHES:
+                return
+            if (inputs := solve(start, *short, *wish)) is not None:
+                found += 1
+                yield inputs
 
-    def _arrays(self, fn: FnDecl, entry: dict[str, z3.ExprRef]) -> Iterator[tuple[z3.ExprRef, ArrayType]]:
-        assert self.verifier.reg is not None
-        pending: list[tuple[z3.ExprRef, TypeNode]] = [(entry[p.name], p.type_ann) for p in fn.params]
+    def _accepts(self, fn: FnDecl, inputs: Env) -> bool:
+        try:
+            return self.reference.accepts_input(fn, inputs)
+        except EvalError:
+            return False
+
+    def _parts(self, pending: list[tuple[z3.ExprRef, TypeNode]]) -> tuple[list[Sized], list[z3.ExprRef]]:
+        """The arrays in these values, each with its size and its numbers at some position, and the numbers outside of arrays."""
+        reg = self.verifier.reg
+        assert reg is not None
+        arrays: list[Sized] = []
+        numbers: list[z3.ExprRef] = []
         while pending:
             term, t = pending.pop()
             if isinstance(t, ArrayType):
-                yield term, t
+                info = reg.array_sort_info(t)
+                arrays.append((info.len_acc(term), lambda i, data=info.data_acc(term), of=t.elem: self._parts([(z3.Select(data, i), of)])[1]))
             elif isinstance(t, StructType):
-                info = self.verifier.reg.struct_sort_info(t.name)
-                pending += [(info.accessors[f.name](term), f.type_ann) for f in info.decl.fields]
+                accessors = reg.struct_sort_info(t.name).accessors
+                pending += [(accessors[f.name](term), f.type_ann) for f in self.structs[t.name].fields]
+            elif z3.is_int(term):
+                numbers.append(term)
+        return arrays, numbers
+
+    @staticmethod
+    def _lists(array: Sized, numbers: list[z3.ExprRef]) -> Iterator[list[z3.BoolRef]]:
+        """Neighbours differ. In most of these wishes one of the numbers in the input is also an element."""
+        size, at = array
+        if at(0):
+            for n in range(2, 6):
+                differ = [z3.Or(*[a != b for a, b in zip(at(i), at(i + 1))]) for i in range(n - 1)]
+                yield [size == n, *differ]
+                yield from ([size == n, *differ, number == part] for i in range(n) for part in at(i) for number in numbers)
 
     def samples(self, fn: FnDecl, count: int, budget: Budget, known: Optional[list[Env]] = None) -> Samples:
         result, reference = Samples(), self.reference
         types = {p.name: p.type_ann for p in fn.params}
         seen: set[str] = set()
-        pool: list[Env] = []
+        pool: dict[tuple[int, ...], list[Env]] = {}  # by the sizes of the arrays, so that no size crowds out the others
         news: list[Env] = []  # did something for the first time
         habits: set[tuple[tuple[int, int, bool], int]] = set()  # branches with 1, 2, 3 or more passes in one run
 
@@ -210,7 +272,7 @@ class Sampler:
                 result.undecided += 1
                 return
             result.accepted.append(Sample(inputs, outcome, reference.wide))
-            pool.append(inputs)
+            pool.setdefault(tuple(_sizes(inputs)), []).append(inputs)
             result.branches |= reference.branches.keys()
             behaviour = {(place, min(times, 4)) for place, times in reference.branches.items()}
             if not behaviour <= habits:
@@ -226,7 +288,7 @@ class Sampler:
             if not pool or self.rng.random() < 0.1:
                 inputs = {name: self.value(t) for name, t in types.items()}
             else:
-                inputs = copy.deepcopy(self.rng.choice(news if news and self.rng.random() < 0.6 else pool))
+                inputs = copy.deepcopy(self.rng.choice(news if news and self.rng.random() < 0.4 else pool[self.rng.choice(list(pool))]))
                 near = tuple(_literal_values(inputs))
                 for _ in range(self.rng.choice((1, 1, 2, 3)) if types else 0):
                     name = self.rng.choice(list(types))
@@ -250,6 +312,14 @@ def _literal_values(value: Any) -> Iterator[int]:
             yield from _literal_values(item)
     elif not isinstance(value, bool):
         yield value
+
+
+def _sizes(value: Any) -> Iterator[int]:
+    if isinstance(value, dict):
+        for v in value.values():
+            yield from _sizes(v)
+    elif isinstance(value, list):
+        yield min(len(value), MAX_LENGTH)
 
 
 def branches_of(fn: FnDecl) -> set[tuple[int, int, bool]]:

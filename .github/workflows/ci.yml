@@ -13,7 +13,7 @@ jobs:
   test:
     name: Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -43,4 +43,4 @@ jobs:
           python -c "import z3; print('Z3:', z3.get_version_string())"
 
       - name: Run full pytest suite
-        run: python -m pytest -v tests
+        run: python -m pytest -v -n auto tests

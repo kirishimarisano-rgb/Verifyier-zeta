@@ -56,7 +56,9 @@ Report only what you reproduced, with the input, the command and the observed ou
    - Can a record contain a `span` answer about a situation that is not borderline, or about values that hide the problem, and still count? Can a doubt of the solver be taken for a yes?
    - Find a wrong contract that a truthful, complete reviewer approves. `benchmarks/contract_errors.py` lists the kinds of mistakes that were tried; look for kinds that are missing there, above all things a contract never mentions.
    - `influence.py` decides whether a contract contradicts "the age can change what comes out". Find a contract that ignores an input and still agrees, or one that uses it and is said to ignore it: values read only after the call, copies, spec fns that call each other, arrays, inputs that cannot vary alone. `benchmarks/fuzz_influence.py` compares it with all inputs of small random contracts.
-   - Is a near miss ever called harmless although it is not (`equivalent`, `undefined`)? That verdict rests on Z3 alone.
+   - `compared` asks which inputs have to be checked against each other. Z3 decides what the contract says (`Influence.mixtures`). Find a condition on two inputs that it overlooks. Known: if the forgotten condition only involves inputs that are compared anyway, this question cannot see it.
+   - Is a near miss ever called harmless although it is not (`equivalent`, `undefined`)? That verdict rests on Z3 alone. `src/zeta/instances.py` proves such claims from a few instances of the quantifiers. Is what it hands to Z3 ever stronger than the original?
+   - Limits on Z3 count work, not time (`limit_work` in `scenes.py`), so that a verdict does not depend on how busy the computer is. Find a record that passes on one computer and fails on another.
    - Do the reference interpreter and Z3 ever disagree about the same clause? `benchmarks/fuzz_same_meaning.py` and `fuzz_prover.py` look for this in small random programs. Which language features, large numbers or long arrays do they never produce?
    - Does a page, a file name, the order of options or the choice of repeated questions tell the reviewer what the contract says?
 11. **Review Records (`src/zeta/review.py`, `review_page.*`, `keys.py`)**:
@@ -69,7 +71,7 @@ Report only what you reproduced, with the input, the command and the observed ou
 13. **Second Opinions (`src/zeta/smt2.py`, `smt_worker.py`, `cross_check.py`, `translation_check.py`, `sampling.py`)**:
    - Is a script ever `unsat` although the obligation is false? Look at the printer, name reuse, triggers, and the weaker scripts.
    - Can cvc5's answer be missing, late, reordered or made up without a failure?
-   - Which code generator mistakes survive `translation-check`? `benchmarks/broken_tools.py` counts them.
+   - Which code generator mistakes survive `translation-check`? `benchmarks/broken_tools.py` counts them. It only sees what the inputs from `sampling.py` reach: find a kind of input that they never contain.
 14. **Code Without Checks (`src/zeta/proved_rust.py`)** — a mistake here is undefined behaviour:
    - Find a verified program and legal inputs for which `proved_f` reads out of bounds, overflows in `unchecked_*`, reaches a false `assert_unchecked`, or gets two references to one object where one can write.
    - Is an `int` operation ever unchecked on a path that `fitting` did not see?

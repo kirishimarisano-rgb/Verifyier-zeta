@@ -23,7 +23,7 @@ import itertools
 import json
 import time
 from dataclasses import dataclass, field
-from typing import Callable, Iterable, Iterator, Optional
+from typing import Any, Callable, Iterable, Iterator, Optional
 
 from zeta.ast_nodes import (
     ArrayType,
@@ -62,7 +62,7 @@ from zeta.typecheck import typecheck_program
 
 MAX_CHANGES = 3
 _BEAM = 6
-_GENERAL = ("reach", "matters")  # facts about all situations at once: the quick search leaves them to Z3
+_GENERAL = ("reach", "matters", "compared")  # facts about all situations at once: the quick search leaves them to Z3
 _COMPARISONS = ("<", "<=", "==", "!=", ">=", ">")
 
 
@@ -133,6 +133,7 @@ class Proposal:
         facts = [f for g in self.disagreeing if g.answer is not None and fits(explorer, g.question, g.answer)
                  for f in facts_of(g.question, explorer.settled(g.question, g.answer)) if explorer.agrees(f) is False]
         for name, model in explorer.models.items():
+            found += self._about_validity(name, [f for f in facts if f.function == name and f.kind in ("compared", "limit")], known)
             here = [f for f in facts if f.function == name and f.kind in ("matters", "span")]
             try:
                 corners, codes, used = explorer.edges.corners(name) if here else [], explorer.codes(name), explorer.edges.paths(name) if here else []
@@ -167,6 +168,42 @@ class Proposal:
                         found += [about(there, path) for path in dict.fromkeys([*used, *unknown]) if path != f.path]
         return list({i: q for q in found if (i := question_id(q)) not in known}.values())[:most]
 
+    def _about_validity(self, name: str, facts: list[Fact], known: set[str]) -> list[Question]:
+        """Some data is only wrong together, and the contract does not know that. First: which values are acceptable if all
+        the others are as large or as small as they can be? Then, with one of the values that are refused: what about the rest?"""
+        explorer, model, example = self.explorer, self.explorer.models[name], self.explorer.examples[name]
+        types = {path: t for path, t in explorer._leaves(model) if not isinstance(t, ArrayType)}
+        together = [f.path for f in facts if f.kind == "compared" and f.says and f.path in types]
+        if example is None or len(together) < 2:
+            return []
+
+        def ends(path: Path) -> list[Any]:
+            if is_bool_type(types[path]):
+                return [False, True]
+            line = explorer.edges.line(name, example, path, valid=True)
+            low, high = (line.low, line.high) if line is not None and line.allowed and not line.other else (None, None)
+            bottom = type_range(types[path])[0]
+            return [low if low is not None else bottom if bottom is not None else -10**6, high if high is not None else 10**6]
+
+        def limits(there: Env, skip: Path = ()) -> list[Question]:
+            return [Limit(name, there, path) for path in together if path != skip and not is_bool_type(types[path])] if explorer._accepts(name, there) else []
+
+        found: list[Question] = []
+        for f in facts:
+            if f.kind == "limit" and f.path in together and (v := self._differs(f)) is not None:
+                found += limits(put(f.inputs, f.path, v), f.path)
+        try:
+            corners = list(itertools.islice(itertools.product(*map(ends, together)), 8))
+        except Undecided:
+            corners = []
+        if all(question_id(q) in known for q in found):
+            for values in sorted(corners, reverse=True, key=lambda c: [int(v) for v in c]):
+                there = example
+                for path, value in zip(together, values):
+                    there = put(there, path, value)
+                found += limits(there)
+        return found
+
     def said(self, question: Span, value: int) -> list[bool]:
         """Did anybody say whether this value can be right, in this situation?"""
         return [Edges.claims(a, value, q.values) for q, a in self.given if question_id(q) == question_id(question)
@@ -175,7 +212,7 @@ class Proposal:
     def _differs(self, fact: Fact) -> Optional[int]:
         """A value close to the borderline case for which the person says something else than the contract."""
         try:
-            mine = self.explorer.edges.line(fact.function, fact.inputs, fact.path, None if fact.of is None else list(fact.of))
+            mine = self.explorer.edges.line(fact.function, fact.inputs, fact.path, None if fact.of is None else list(fact.of), valid=fact.kind == "limit")
         except Undecided:
             return None
         if mine is None or mine.other or fact.says.other:
@@ -240,11 +277,11 @@ def _limits(items: list[Item], facts: Iterable[Fact]) -> Iterator[Mutant]:
     for index, item in enumerate(items):
         if isinstance(item, FnDecl):
             for fact in facts:
-                if fact.kind == "limit" and fact.function == item.name and fact.says:
+                if fact.kind == "limit" and fact.function == item.name and fact.says.allowed and not fact.says.other:
                     e: Expr = VarExpr(fact.path[0], item.span)
                     for name in fact.path[1:]:
                         e = FieldExpr(e, name, item.span)
-                    for op, end in ((">=", fact.says[0]), ("<=", fact.says[1])):
+                    for op, end in ((">=", fact.says.low), ("<=", fact.says.high)):
                         if end is not None:
                             new = BinOp(op, e, _literal(end, e), item.span)
                             yield from _finish(items, index, "requires", -1, None, new, "gap", "missing-limit", new, None, seen)
@@ -254,7 +291,7 @@ def _conditions(item: FnDecl, fact: Fact, structs: dict[str, StructDecl]) -> lis
     """What somebody said about the values of one input, written as conditions."""
     param, span = next(p for p in item.params if p.name == fact.path[0]), item.span
     e: Expr = VarExpr(param.name, span)
-    e = OldExpr(e, span) if param.mutable else e
+    e = OldExpr(e, span) if param.mutable and fact.kind == "span" else e
     for name in fact.path[1:]:
         e = FieldExpr(e, name, span)
     answer = fact.says
@@ -292,6 +329,25 @@ def _further_rules(items: list[Item], facts: Iterable[Fact]) -> Iterator[Mutant]
                                            "gap", "missing-exception", exception, None, seen)
 
 
+def _valid_together(items: list[Item], facts: Iterable[Fact]) -> Iterator[Mutant]:
+    """Someone said for which values the data is acceptable, in two situations: `country != 3 || amount <= 700`."""
+    seen: set[str] = set()
+    facts, structs = [f for f in facts if f.kind == "limit" and f.says.allowed and not f.says.other], {it.name: it for it in items if isinstance(it, StructDecl)}
+    for index, item in enumerate(items):
+        if not isinstance(item, FnDecl):
+            continue
+        said = [(f.path, c) for f in facts if f.function == item.name for c in _conditions(item, f, structs)][:12]
+        for p in item.params:  # a flag has no limits, but it may be the exception
+            for path, t in scalar_paths(p.name, p.type_ann, structs):
+                if is_bool_type(t):
+                    said += [(path, _conditions(item, Fact("limit", item.name, {}, Answer(True, values=frozenset({v})), path=path), structs)[0]) for v in (0, 1)]
+        for n in (2, 3):
+            for some in itertools.combinations(said, n):
+                if len({path for path, _ in some}) == n:
+                    new = functools.reduce(lambda a, b: BinOp("||", a, b, item.span), [c for _, c in some])
+                    yield from _finish(items, index, "requires", -1, None, new, "gap", "missing-condition", new, None, seen)
+
+
 def _loosened(e: Expr, exception: Expr) -> Iterator[Expr]:
     """`e` with an alternative next to one of its conditions."""
     if isinstance(e, BinOp) and e.op in ("&&", "||"):
@@ -317,11 +373,12 @@ def _candidates(items: list[Item], wrong: list[Fact]) -> Iterator[Mutant]:
     said = set()
     for f in wrong:
         near = numbers({"o": f.outcome or {}, **({} if f.path else f.inputs)}) if f.kind not in _GENERAL else set()
-        named = [f.says.low, f.says.high, *f.says.gaps, *f.says.values] if f.kind == "span" else (f.says or []) if f.kind in ("limit", "reach") else []
+        named = [f.says.low, f.says.high, *f.says.gaps, *f.says.values] if f.kind in ("span", "limit") else (f.says or []) if f.kind == "reach" else []
         ends = {v for v in named if v is not None}
         example = {get(f.inputs, f.path)} if f.kind in ("limit", "span") and f.inputs else set()
         said |= near | {v + d for v in ends for d in (-1, 0, 1)} | example
     yield from _limits(items, wrong)
+    yield from _valid_together(items, wrong)
     yield from _further_rules(items, wrong)
     yield from edit_mutants(items, _corrections(said, (n for f in wrong if f.kind == "case" and f.says for n in numbers(f.outcome or {}))))
     yield from gap_mutants(items)

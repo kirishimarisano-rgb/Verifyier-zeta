@@ -18,6 +18,11 @@ difference. Where people cannot be expected to see it the way the contract does,
   - all other inputs together leave one acceptable value, so that nothing can be compared: RESULT is as good as VALID,
   - it only has to be valid: NOTHING is as good as VALID. Which values are valid is what other questions ask.
 
+A second question is about validity alone: "Which of these have to be compared with each other before anybody can say
+whether the data is valid?" Without it nobody notices that "country 3 only up to 700" is missing: every country is fine and
+every amount is fine, only not together. An input takes part if one of its values is fine in one situation and refused in
+another one, where a different value would be fine. The solver finds two such situations or proves that there are none.
+
 Whatever the solver cannot settle is reported as undecided, never as agreement.
 """
 
@@ -53,6 +58,7 @@ class Mentions:
     requires: set[Path] = field(default_factory=set)
     ensures: set[Path] = field(default_factory=set)
     copied: set[Path] = field(default_factory=set)  # stands on one side of `==`, with a part of the outcome on the other
+    compared: set[Path] = field(default_factory=set)  # stands in a requires clause that looks at another input as well
 
 
 class _Reader:
@@ -62,9 +68,12 @@ class _Reader:
         self.copies: list[tuple[Path, Path]] = []  # (input, part of the outcome that is equal to it)
         before: dict[str, Optional[Place]] = {p.name: ("in", (p.name,)) for p in fn.params}
         after: dict[str, Optional[Place]] = {**before, **{p.name: ("out", (p.name,)) for p in fn.params if p.mutable}, "result": ("out", ("result",))}
-        self.into, self.before = self.found.requires, before
+        self.before = before
         for clause in fn.requires:
+            self.into = set()
             self.visit(clause, before)
+            self.found.requires |= self.into
+            self.found.compared |= self.into if len(self.into) > 1 else set()
         self.into = self.found.ensures
         for clause in fn.ensures:
             self.visit(clause, after)
@@ -220,6 +229,24 @@ class Influence:
             model = self.explorer.models[function]
             self._known[key] = self._exists(model, *self.pairs(model, path, what))
         return self._known[key]
+
+    def compared(self, function: str, path: Path) -> Optional[bool]:
+        """Does it depend on other inputs which values are acceptable here? None if the solver cannot tell."""
+        if path not in self.mentions(function).compared:
+            return False
+        key = (function, path, "compared")
+        if key not in self._known:
+            model = self.explorer.models[function]
+            self._known[key] = self._exists(model, *self.mixtures(model, path))
+        return self._known[key]
+
+    def mixtures(self, model: ContractModel, path: Path) -> tuple[Typed, list[z3.BoolRef]]:
+        """Two acceptable situations such that the first one is refused with the value that the second one has at `path`."""
+        reg, t = self.explorer.reg, dict(self.explorer._leaves(model))[path]
+        leaf, elsewhere = Leaf(path[0], path[1:], t), {n: reg.fresh_const(reg.fresh_name("elsewhere"), u) for n, u in model.param_types.items()}
+        mixed = model.replace(model.inputs, leaf, model.get(elsewhere, leaf))
+        fine, refused = (z3.And(*[model.clause(r, env, env) for r in model.fn.requires]) for env in (elsewhere, mixed))
+        return [*model.typed(model.inputs), *model.typed(elsewhere)], [model.requires, fine, z3.Not(refused)]
 
     def pairs(self, model: ContractModel, path: Path, what: str | int) -> tuple[Typed, list[z3.BoolRef]]:
         """Pairs of situations that differ only at `path`, as variables and claims.

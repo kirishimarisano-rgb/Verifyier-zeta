@@ -70,6 +70,13 @@ def test_what_makes_a_difference_really_does():
     assert claims["result"] >= 5 and claims["nothing"] >= 5 and claims["valid or nothing"] >= 5 and not [c for c in claims if "?" in c]
 
 
+def test_what_has_to_be_compared_really_has_to_be():
+    rows = [fuzz_influence.judge_validity(seed) for seed in range(9000, 9040)]
+    assert not [r["wrong"] for r in rows if r["verdict"] == "WRONG"]
+    claims = sum((r["claims"] for r in rows if r["verdict"] != "skipped"), Counter())
+    assert claims["compared"] >= 10 and claims["judged alone"] >= 10 and not claims["compared?"]
+
+
 def test_ranges_are_what_they_are_said_to_be():
     rows = [fuzz_edges.judge(seed) for seed in range(8000, 8040)]
     assert not [r["wrong"] for r in rows if r["wrong"]]
@@ -88,3 +95,10 @@ def test_a_mistake_about_ranges_is_noticed(kind, monkeypatch):
 def test_a_mistake_about_differences_is_noticed(monkeypatch):
     monkeypatch.setattr(influence._Reader, "_overlaps", influence._Reader._overlaps)
     assert fuzz_influence.damaged("values after the call are overlooked", range(1_000_066, 1_000_070)) is not None
+
+
+@pytest.mark.parametrize("kind", fuzz_influence.DAMAGE[-2:])
+def test_a_mistake_about_comparisons_is_noticed(kind, monkeypatch):
+    for name in ("compared", "mixtures"):
+        monkeypatch.setattr(influence.Influence, name, influence.Influence.__dict__[name])  # put back afterwards
+    assert fuzz_influence.damaged(kind, range(9000, 9040)) is not None

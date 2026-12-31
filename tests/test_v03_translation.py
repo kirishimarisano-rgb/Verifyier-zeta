@@ -230,6 +230,46 @@ def test_a_crash_is_a_failure(project, tmp_path, capsys, monkeypatch):
     assert code == 1 and "PLUGIN_CRASHED" in all_rules(out) and not (tmp_path / "out.py").exists()
 
 
+def test_a_ring_is_tried_in_more_than_one_size(tmp_path):
+    """In a ring of size 1 every position is 0. When the computer was busy, 195 of 200 inputs looked like that, and three
+    wrong versions of the Rust code went through."""
+    program = load((ROOT / "examples" / "ring_buffer.zeta").read_text(encoding="utf-8"))
+    trial = prepare(program, "python", {}, None, Budget(60_000))
+    for call in trial.calls:
+        sizes = [len(inputs["rb"]["buf"]) for inputs in call.cases]
+        assert max(map(sizes.count, set(sizes))) <= len(sizes) // 2 and {2, 3} <= set(sizes), (call.name, sizes)
+    code = generate(program, "python")
+    step = "_zeta_local_1.value = (_zeta_local_1.value + 1)"
+    assert code.count(step) == 1
+    assert problems(trial, code.replace(step, step.replace("+ 1", "+ 2")), tmp_path) == {"TRANSLATION_MISMATCH"}
+
+
+def test_a_search_is_tried_with_elements_that_differ(tmp_path):
+    """If all elements are equal, or the number is hardly ever in the array, a search may skip an element and nobody sees it."""
+    program = load((ROOT / "examples" / "binary_search.zeta").read_text(encoding="utf-8"))
+    trial = prepare(program, "python", {}, None, Budget(60_000))
+    cases = [inputs for call in trial.calls for inputs in call.cases]
+    assert len({inputs["a"].index(inputs["target"]) for inputs in cases if inputs["target"] in inputs["a"]}) >= 4
+    code = generate(program, "python")
+    step = "_zeta_local_1.value = (_zeta_local_3.value + 1)"
+    assert code.count(step) == 1
+    assert problems(trial, code.replace(step, step.replace("+ 1", "+ 2")), tmp_path) == {"TRANSLATION_MISMATCH"}
+
+
+def test_what_was_verified_before_does_not_change_the_inputs():
+    """Z3 picks other values when the same formula has other names, or comes after other formulas. Then a wrong translation
+    is found on one day and not on the next."""
+    program = load((ROOT / "examples" / "ring_buffer.zeta").read_text(encoding="utf-8"))
+
+    def inputs() -> list[str]:
+        sampler = Sampler(program)
+        return [json.dumps(i, sort_keys=True) for i in sampler._from_solver(sampler.reference.fns["rb_peek_at"], Budget(60_000))]
+
+    first = inputs()
+    Sampler(load(ZOO))
+    assert len(first) > 40 and inputs() == first
+
+
 def test_inputs_are_reproducible_and_reach_loops_and_twins():
     first, second = (Sampler(load(ZOO)) for _ in range(2))
     for fn in [it for it in first.program.items if isinstance(it, FnDecl)]:

@@ -1,0 +1,67 @@
+"""Proofs about "for all" and "there is" without waiting for the solver to guess the right value.
+
+Two contracts often say the same thing in two ways: "if the marker is somewhere, the result is not -1", and "if the result
+is -1, the marker is nowhere". To see that, the value that breaks one clause has to be put into the other one. Z3 finds
+such values by search, which takes a moment or a minute, depending on luck.
+
+ground() does the obvious ones first. Every "there is a k" gets a name, and every "for all k" is replaced by what it says
+about these names and about the numbers that the claims mention. That is weaker than the claims, so if it cannot hold, the
+claims cannot hold either. If it can hold, that means nothing.
+"""
+
+from __future__ import annotations
+
+import itertools
+from typing import Iterable, Optional
+
+import z3
+
+MAX_TERMS = 8
+MAX_INSTANCES = 64  # of one quantifier
+MAX_DEPTH = 2  # of quantifiers inside each other
+
+
+def _parts(formulas: Iterable[z3.ExprRef]) -> Iterable[z3.ExprRef]:
+    """Every different sub-term once, without looking into quantifiers."""
+    seen, todo = set(), list(formulas)
+    while todo:
+        e = todo.pop()
+        if e.get_id() not in seen:
+            seen.add(e.get_id())
+            yield e
+            if z3.is_app(e):
+                todo += e.children()
+
+
+def ground(claims: Iterable[z3.BoolRef]) -> Optional[list[z3.BoolRef]]:
+    """Consequences of the claims without quantifiers, or None if there are no quantifiers in them anyway."""
+    claims = list(claims)
+    if not any(z3.is_quantifier(e) for e in _parts(claims)):
+        return None
+    goal = z3.Goal()
+    goal.add(*claims)
+    # Afterwards every "for all" is something that has to hold, and every "there is" has become a new constant.
+    formulas = [f for f in z3.Tactic("snf")(goal)[0]]
+    numbers = [e for e in _parts(formulas) if z3.is_int(e) and z3.is_const(e) and e.decl().kind() == z3.Z3_OP_UNINTERPRETED]
+    terms = [*sorted(numbers, key=lambda e: ("!" not in e.decl().name(), e.decl().name()))[:MAX_TERMS - 1], z3.IntVal(0)]
+    done: dict[tuple[int, int], z3.ExprRef] = {}
+
+    def without(e: z3.ExprRef, depth: int) -> z3.ExprRef:
+        key = (e.get_id(), depth)
+        if key not in done:
+            done[key] = _without(e, depth)
+        return done[key]
+
+    def _without(e: z3.ExprRef, depth: int) -> z3.ExprRef:
+        if z3.is_quantifier(e):
+            sorts = [e.var_sort(i) for i in range(e.num_vars())]
+            if not e.is_forall() or depth == MAX_DEPTH or any(s != z3.IntSort() for s in sorts):
+                return z3.BoolVal(True)
+            values = itertools.islice(itertools.product(terms, repeat=len(sorts)), MAX_INSTANCES)
+            return z3.And(*[without(z3.substitute_vars(e.body(), *v), depth + 1) for v in values])
+        if z3.is_and(e) or z3.is_or(e):
+            parts = [without(c, depth) for c in e.children()]
+            return z3.And(*parts) if z3.is_and(e) else z3.Or(*parts)
+        return e if not any(z3.is_quantifier(p) for p in _parts([e])) else z3.BoolVal(True)
+
+    return [without(f, 0) for f in formulas]

@@ -5,6 +5,9 @@ contracts have few inputs, so the reference interpreter can take pairs of inputs
 what the contract accepts and permits for both. Many clauses only pass values along or keep them, because that is where the analysis
 (src/zeta/influence.py) has to be careful.
 
+The same for "this value can be judged without looking at anything else": two acceptable inputs trade one value, and the
+interpreter says whether they are still acceptable.
+
     python benchmarks/fuzz_influence.py --count 500 --jobs 6
     python benchmarks/fuzz_influence.py --damage       would this experiment notice mistakes in the analysis?
 """
@@ -30,11 +33,11 @@ from fuzz_same_meaning import guesses, verdicts  # noqa: E402
 from zeta import influence, scenes  # noqa: E402
 from zeta.ast_nodes import Program  # noqa: E402
 from zeta.influence import NOTHING, RESULT, VALID  # noqa: E402
-from zeta.interp import Interpreter, conforms, same  # noqa: E402
+from zeta.interp import EvalError, Interpreter, Undecided, conforms, same  # noqa: E402
 from zeta.lexer import LexError  # noqa: E402
 from zeta.mutate import contract_items  # noqa: E402
 from zeta.parser import ParseError  # noqa: E402
-from zeta.scenes import Explorer, Fact, get, put, variations  # noqa: E402
+from zeta.scenes import Compared, Explorer, Fact, Matters, get, put, variations  # noqa: E402
 from zeta.typecheck import TypeCheckError  # noqa: E402
 
 
@@ -84,7 +87,7 @@ def judge(seed: int) -> dict[str, Any]:
     fn, numbers = base.fns["f"], sorted({v for given in inputs for v in scenes.numbers(given)} | set(range(-2, 5)))
     types = {**{p.name: p.type_ann for p in fn.params if p.mutable}, "result": fn.return_type}
     wrong, claims, pairs = [], Counter(), 0
-    for path in explorer.unasked("f", []):
+    for path in explorer.unasked("f", [], Matters):
         groups: dict[str, list[dict[str, Any]]] = {}
         for given in inputs:
             groups.setdefault(json.dumps(put(given, path, None), sort_keys=True), []).append(given)
@@ -145,6 +148,85 @@ def judge(seed: int) -> dict[str, Any]:
     return {**row, "verdict": "WRONG" if wrong else "fine", "wrong": wrong, "pairs": pairs, "claims": claims}
 
 
+def condition(writer: Writer, scope: dict[str, str]) -> str:
+    """Something about one to three inputs that is true for some of their values and not for others."""
+    rng, compare = writer.rng, ("<", "<=", ">", ">=", "==", "!=")
+    places = [(p, t) for t in (*INTS, "bool", "Array<i64>") for p in writer.places(scope, t)]
+
+    def literal(v: int) -> str:
+        return str(v) if v >= 0 else f"(-{-v})"
+
+    def about(place: str, t: str) -> str:
+        if t == "bool":
+            return rng.choice((place, f"!{place}"))
+        if t == "Array<i64>":
+            most, low = writer.ranges[place]
+            return rng.choice((f"len({place}) {rng.choice(compare)} {rng.randint(0, most)}", f"(forall |k: int| 0 <= k && k < len({place}) ==> {place}[k] == {literal(low + rng.randint(0, 1))})",
+                               f"(exists |k: int| 0 <= k && k < len({place}) && {place}[k] == {literal(low + rng.randint(0, 1))})"))
+        return f"{place} {rng.choice(compare)} {literal(rng.randint(*writer.ranges[place]))}"
+
+    some = rng.sample(places, min(len(places), rng.randint(1, 3)))
+    numbers = [(p, t) for p, t in some if t in INTS]
+    if len(numbers) > 1 and rng.random() < 0.5:
+        (a, _), (b, _) = numbers[:2]
+        (low, high), (start, _) = writer.ranges[a], writer.ranges[b]
+        return f"({a} as int) - {literal(rng.randint(low, high))} {rng.choice(compare)} ({b} as int) - {literal(start)}"
+    text = about(*some[0])
+    for place in some[1:]:
+        text = f"({text} {rng.choice(('||', '||', '&&', '==>'))} {about(*place)})"
+    return text
+
+
+def judge_validity(seed: int) -> dict[str, Any]:
+    """Conditions about several inputs. Which of these inputs have to be compared, and is that so?"""
+    row: dict[str, Any] = {"seed": seed}
+    rng = random.Random(seed)
+    writer = Writer(rng, False)
+    head, _, _ = writer.program()
+    scope = {n: t for n, t, _ in writer.params}
+    more = [condition(writer, scope) for _ in range(rng.randint(1, 2))]
+    head = f"{head[:head.index('fn f(')]}fn f({', '.join(f'{n}: {t}' for n, t in scope.items())}) -> bool\n    requires {{ {' '.join(f'{r};' for r in [*writer.requires, *more])} }}\n"
+    try:
+        items = contract_items(parsed(full(head, ["result"], "    return true;")))
+    except (ParseError, TypeCheckError, LexError):
+        return {**row, "verdict": "skipped", "why": "not a contract"}
+    base, explorer = Interpreter(items, fuel=20_000), Explorer(items)
+    if explorer._undefined(explorer.models):
+        return {**row, "verdict": "skipped", "why": "no meaning"}
+    fn, model, sees = base.fns["f"], explorer.models["f"], explorer.influence
+
+    def accepts(given: dict[str, Any]) -> Optional[bool]:
+        try:
+            return base.accepts_input(fn, given)
+        except (EvalError, Undecided):
+            return None
+
+    wrong, claims = [], Counter()
+    try:
+        fine = [given for given in writer.inputs(600) if accepts(given)]
+    except Skip as skip:
+        return {**row, "verdict": "skipped", "why": str(skip)}
+    for path in explorer.unasked("f", [], Compared):
+        couples = itertools.product(fine, fine) if len(fine) <= 30 else ((rng.choice(fine), rng.choice(fine)) for _ in range(900))
+        apart = next(((a, b) for a, b in couples if accepts(put(a, path, get(b, path))) is False), None)
+        mine, name = sees.compared("f", path), ".".join(path)
+        claims["compared?" if mine is None else "compared" if mine else "judged alone"] += 1
+        if apart and mine is False:
+            wrong.append(f"{name} is said to be judged alone: {apart}")
+        if mine and not apart:
+            variables, facts = sees.mixtures(model, path)
+            shown = explorer._find(variables, *facts)
+            if not isinstance(shown, list):
+                claims["a mixture without an example"] += 1
+                continue
+            a, b = (dict(zip(model.inputs, shown[i:])) for i in (0, len(model.inputs)))
+            claims["a mixture from Z3"] += 1
+            said = [accepts(a), accepts(b), accepts(put(a, path, get(b, path)))]
+            if None not in said and said != [True, True, False]:
+                wrong.append(f"{name} is said to be compared: {a}, {b}: {said}")
+    return {**row, "verdict": "WRONG" if wrong else "fine", "wrong": wrong, "pairs": 0, "claims": claims}
+
+
 def _damage(kind: str) -> None:
     if kind == "values after the call are overlooked":
         influence._Reader._overlaps = staticmethod(lambda path, others: False)  # type: ignore[method-assign, assignment]
@@ -157,15 +239,23 @@ def _damage(kind: str) -> None:
     elif kind == "old is overlooked":
         part = influence._Reader.part
         influence._Reader.part = lambda self, e, env: part(self, e.expr if isinstance(e, influence.OldExpr) else e, env)  # type: ignore[method-assign]
+    elif kind == "a refused situation counts as one of the two":
+        mixtures = influence.Influence.mixtures
+        influence.Influence.mixtures = lambda self, model, path: (lambda v, c: (v, [c[0], c[2]]))(*mixtures(self, model, path))  # type: ignore[method-assign]
+    elif kind == "parts of a struct are never compared":
+        compared = influence.Influence.compared
+        influence.Influence.compared = lambda self, f, path: False if len(path) > 1 else compared(self, f, path)  # type: ignore[method-assign]
 
 
-DAMAGE = ("values after the call are overlooked", "not found quickly means none", "calls are not followed", "old is overlooked")
+DAMAGE = ("values after the call are overlooked", "not found quickly means none", "calls are not followed", "old is overlooked",
+          "a refused situation counts as one of the two", "parts of a struct are never compared")
 
 
 def damaged(kind: str, seeds: range) -> Optional[int]:
     """How many contracts does it take to notice this mistake? None if all of them look fine."""
     _damage(kind)
-    return next((n for n, seed in enumerate(seeds, 1) if judge(seed)["verdict"] == "WRONG"), None)
+    check = judge_validity if DAMAGE.index(kind) > 3 else judge
+    return next((n for n, seed in enumerate(seeds, 1) if check(seed)["verdict"] == "WRONG"), None)
 
 
 def main() -> int:
@@ -184,7 +274,7 @@ def main() -> int:
         return 0 if all(found) else 1
     rows = []
     with ProcessPoolExecutor(args.jobs) as pool:
-        for row in pool.map(judge, seeds):
+        for row in itertools.chain(pool.map(judge, seeds), pool.map(judge_validity, seeds)):
             rows.append(row)
             if row["verdict"] == "WRONG":
                 print(f"WRONG, seed {row['seed']}: " + "\n    ".join(row["wrong"]), flush=True)

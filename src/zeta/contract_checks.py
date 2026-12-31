@@ -76,16 +76,17 @@ def to_z3(reg: Z3TypeRegistry, value: Any, t: TypeNode, where: str) -> z3.ExprRe
 
 
 def from_model(reg: Z3TypeRegistry, model: z3.ModelRef, term: z3.ExprRef, t: TypeNode) -> Any:
-    """Read a term out of a model as a plain value. Raises ValueMismatch when it has no small literal form."""
+    """Read a term out of a model as a plain value. Raises ValueMismatch when it has no small literal form.
+
+    The parts are found by position, so the term may come from another z3 context than the registry."""
+    part = lambda i: term.sort().accessor(0, i)(term)  # noqa: E731
     if isinstance(t, ArrayType):
-        info = reg.array_sort_info(t)
-        length = from_model(reg, model, info.len_acc(term), PrimitiveType("int", t.span))
+        data, length = part(0), from_model(reg, model, part(1), PrimitiveType("int", t.span))
         if not 0 <= length <= MAX_CONCRETE_ARRAY:
             raise ValueMismatch(f"array of length {length}")
-        return [from_model(reg, model, z3.Select(info.data_acc(term), i), t.elem) for i in range(length)]
+        return [from_model(reg, model, z3.Select(data, i), t.elem) for i in range(length)]
     if isinstance(t, StructType):
-        info = reg.struct_sort_info(t.name)
-        return {f.name: from_model(reg, model, info.accessors[f.name](term), f.type_ann) for f in info.decl.fields}
+        return {f.name: from_model(reg, model, part(i), f.type_ann) for i, f in enumerate(reg.structs[t.name].fields)}
     value = model.eval(term, model_completion=True)
     if z3.is_true(value) or z3.is_false(value):
         return z3.is_true(value)

@@ -146,8 +146,10 @@ class Edges:
     # One line through a situation
     # ------------------------------------------------------------------
 
-    def _on_line(self, model: ContractModel, inputs: Env, path: Path) -> tuple[z3.ArithRef, Any, Any]:
-        """x, and two functions: can the answer be yes for some x with these properties, and can it be anything else?"""
+    def _on_line(self, model: ContractModel, inputs: Env, path: Path, valid_only: bool = False) -> tuple[z3.ArithRef, Any, Any]:
+        """x, and two functions: can the answer be yes for some x with these properties, and can it be anything else?
+
+        With `valid_only` the question is whether the input is acceptable, whatever comes out."""
         ex = self.explorer
         x = z3.Int(ex.reg.fresh_name("line"))
         if not inputs:
@@ -156,8 +158,9 @@ class Edges:
         env = model.replace(ex.constants(model, inputs), Leaf(path[0], path[1:], t), x == 1 if is_bool_type(t) else x)
         flag = [x >= 0, x <= 1] if is_bool_type(t) else []
         valid = z3.And(*[model.clause(r, env, env) for r in model.fn.requires])
-        post: Outcome = model.outcome("line")
-        permitted, variables = model.ensures(post, env), [(x, PrimitiveType("int", None) if flag else t), *model.typed(post)]  # type: ignore[arg-type]
+        post: Outcome = {"result": z3.BoolVal(True)} if valid_only else model.outcome("line")
+        permitted = z3.BoolVal(True) if valid_only else model.ensures(post, env)
+        variables = [(x, PrimitiveType("int", None) if flag else t), *([] if valid_only else model.typed(post))]  # type: ignore[arg-type]
 
         def exists(claims: Iterable[z3.BoolRef], *where: z3.BoolRef) -> Optional[bool]:
             never = ex._never(variables, *[z3.simplify(c) for c in claims], *flag, *where)
@@ -200,13 +203,13 @@ class Edges:
         result: Optional[list[Answer]] = found
         first = [value == v for v in ends]
         while True:
-            more = yes(*(z3.Not(self._inside(x, part)) for part in found))
+            more = yes(*(z3.Not(self.inside(x, part)) for part in found))
             if more is None:
                 raise Undecided(f"Z3 cannot tell for which values of {'.'.join(path)} {function} can say yes")
             if not more:
                 break
-            claims = [model.requires, model.ensures(post), post["result"], *(z3.Not(self._inside(value, part)) for part in found)]
-            while first and yes(x == first[0].arg(1), *(z3.Not(self._inside(x, part)) for part in found)) is not True:
+            claims = [model.requires, model.ensures(post), post["result"], *(z3.Not(self.inside(value, part)) for part in found)]
+            while first and yes(x == first[0].arg(1), *(z3.Not(self.inside(x, part)) for part in found)) is not True:
                 first.pop(0)
             claims += [first.pop(0)] if first else []
             inputs = ex._find([*model.typed(model.inputs), *model.typed(post)], *claims) if len(found) < _MAX_PARTS else None
@@ -221,7 +224,7 @@ class Edges:
         return result
 
     @staticmethod
-    def _inside(x: z3.ArithRef, says: Answer, of: Optional[Iterable[int]] = None) -> z3.BoolRef:
+    def inside(x: z3.ArithRef, says: Answer, of: Optional[Iterable[int]] = None) -> z3.BoolRef:
         """x is one of the values for which this answer says yes."""
         if of is not None:
             return z3.Or(*[x == v for v in sorted(says.values)])
@@ -231,17 +234,18 @@ class Edges:
     def _type(self, model: ContractModel, path: Path) -> TypeNode:
         return next(t for p, t in self.explorer._leaves(model) if p == path)
 
-    def line(self, function: str, inputs: Env, path: Path, values: Optional[list[int]] = None) -> Optional[Answer]:
+    def line(self, function: str, inputs: Env, path: Path, values: Optional[list[int]] = None, valid: bool = False) -> Optional[Answer]:
         """For which values the answer is yes, or can be yes if there are no `inputs`. Raises Undecided.
+        With `valid`: which values are acceptable.
 
         None if the contract permits both answers somewhere, or if there is no simple way to tell."""
         from zeta.scenes import Answer, get, type_range
 
-        key = repr((function, inputs, path, values))
+        key = repr((function, inputs, path, values, valid))
         if key in self._lines:
             return self._lines[key]
         model = self.explorer.models[function]
-        x, yes, no = self._on_line(model, inputs, path)
+        x, yes, no = self._on_line(model, inputs, path, valid)
 
         def sure(answer: Optional[bool]) -> bool:
             if answer is None:
@@ -279,7 +283,7 @@ class Edges:
                 if parts is None:
                     self._lines[key] = None
                     return None
-                refused = [z3.Not(self._inside(x, part)) for part in parts]
+                refused = [z3.Not(self.inside(x, part)) for part in parts]
 
                 def no(*where: z3.BoolRef) -> Optional[bool]:  # all other values are refused, whatever the rest is
                     return self.explorer._attempts([], [*refused, *where], [(0, 1000)]) == z3.sat
@@ -329,12 +333,12 @@ class Edges:
             if model is not None:
                 return None
             try:
-                line = self.line(function, fact.inputs, fact.path)
+                line = self.line(function, fact.inputs, fact.path, valid=fact.kind == "limit")
                 return None if line is None else line.other
             except Undecided:
                 return None
         x, yes, no = self._on_line(self.explorer.models[function] if model is None else model, fact.inputs, fact.path)
-        claimed = self._inside(x, says, fact.of)
+        claimed = self.inside(x, says, fact.of)
         asked = [z3.Or(*[x == v for v in fact.of])] if fact.of is not None else []
         wrong = [yes(*asked, z3.Not(claimed))]
         if fact.inputs:
@@ -352,7 +356,7 @@ class Edges:
                 if mine is None or mine.other:
                     return None
                 bounds = self.explorer.reg.type_bounds(x, self._type(self.explorer.models[function], fact.path))
-                same = self.explorer._never([], *bounds, z3.Xor(claimed, self._inside(x, mine)))
+                same = self.explorer._never([], *bounds, z3.Xor(claimed, self.inside(x, mine)))
                 wrong.append(None if same is None else not same)
         return False if True in wrong else None if None in wrong else True
 
@@ -405,7 +409,7 @@ class Edges:
                 answer = self.line(function, {}, path, values)
                 if answer is not None and not answer.other:
                     x, _, acceptable = self._on_line(model, {}, path)
-                    refused = acceptable(z3.Not(self._inside(x, answer, values)))
+                    refused = acceptable(z3.Not(self.inside(x, answer, values)))
                     if refused is None:
                         raise Undecided(f"Z3 cannot tell whether {function} always refuses some values of {'.'.join(path)}")
                     if refused:  # otherwise nothing is refused for this reason alone

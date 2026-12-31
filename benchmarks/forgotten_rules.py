@@ -5,12 +5,15 @@ questions that look for such rules: "which of these can change what comes out?" 
 passes; for which values of this one is the answer still yes?" (src/zeta/edges.py). With --strict the contract has the rule,
 but not the exceptions to it: it refuses country 3, and the person knows that small amounts are fine there. With --numbers
 the contract calculates a fee, and the person knows a cap, a minimum, a step or a discount that it lacks. There the first
-column leaves out the table with small, medium and large numbers (src/zeta/scales.py).
+column leaves out the table with small, medium and large numbers (src/zeta/scales.py). With --valid the person knows that
+some data must never be sent in, such as more than 700 for country 3, and the contract accepts it. There the first column
+leaves out "which of these have to be compared?" and the exceptions within a range.
 
     python benchmarks/forgotten_rules.py                       rules written by hand
     python benchmarks/forgotten_rules.py --random 60 --seed 1  random contracts that lack a random rule
     python benchmarks/forgotten_rules.py --random 60 --strict  random contracts that lack a random exception
     python benchmarks/forgotten_rules.py --numbers [--random 60]
+    python benchmarks/forgotten_rules.py --valid --random 60
 """
 
 from __future__ import annotations
@@ -19,9 +22,9 @@ import argparse
 import random
 import sys
 from concurrent.futures import ProcessPoolExecutor
-from contextlib import nullcontext
+from contextlib import ExitStack
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -33,7 +36,7 @@ from zeta.mutate import contract_items  # noqa: E402
 from zeta.parser import parse_source  # noqa: E402
 from zeta.review import Record, check, deck, make_session  # noqa: E402
 from zeta.scales import Scales  # noqa: E402
-from zeta.scenes import Explorer  # noqa: E402
+from zeta.scenes import Answer, Compared, Explorer, Limit, Matters  # noqa: E402
 
 SALE = """
 struct Buyer { id: i64, country: u32, age: u32, blocked: bool, score: i64, }
@@ -92,20 +95,36 @@ def parsed(rules: str) -> Program:
     return parse_source((FEE if "result" in rules else SALE).replace("RULES", rules))
 
 
-def noticed(written: str, meant: str) -> Optional[tuple[bool, bool, int, int]]:
+_unasked = Explorer.unasked
+
+
+def without(kind: type) -> Any:
+    return patch.object(Explorer, "unasked", lambda self, name, questions, k: [] if k is kind else _unasked(self, name, questions, k))
+
+
+def noticed(written: str, meant: str, condition: str = "") -> Optional[tuple[bool, bool, int, int]]:
     """(without the questions this is about, with them, and how many questions that makes); None if both mean the same."""
-    contract, complete, numbers = parsed(written), contract_items(parsed(meant)), "result" in written
+    contract, wanted, numbers = parsed(written), parsed(meant), "result" in written
+    if condition:
+        wanted = parse_source((FEE if numbers else SALE).replace("RULES", meant).replace("requires {", f"requires {{ {condition};"))
+    complete = contract_items(wanted)
     person, explorer = Explorer(complete), Explorer(contract_items(contract))
     (model,) = explorer.models.values()
     if explorer._same_meaning(model, explorer._twin(model, complete)):
         return None
     found, asked = [], []
+    nothing = lambda *a: iter(())  # noqa: E731
+    left_out = [without(Compared)] if condition else [patch.object(Scales, "missing", nothing)] if numbers else [patch.object(Edges, "missing", nothing), without(Matters)]
     for general in (False, True):
-        with (nullcontext() if general else patch.object(Scales if numbers else Edges, "missing", lambda *a: iter(()))), (
-                nullcontext() if general or numbers else patch.object(Explorer, "unasked", lambda *a: [])):
+        with ExitStack() as stack:
+            for each in left_out if not general else ():
+                stack.enter_context(each)
             questions = deck(contract).questions
-        said = [(q, person.reply(q)) for q in questions]
-        findings = check(contract, Record((make_session("Somebody", "0" * 64, said),))).findings
+            said = [(q, person.reply(q)) for q in questions]
+            if condition and not general:  # somebody who is only asked for the ends of a range names the ends of the range
+                said = [(q, Answer(True, low=itself.low, high=itself.high) if isinstance(q, Limit) and a is not None and a.allowed and (a.gaps or a.other)
+                         and (itself := explorer.reply(q)) is not None else a) for q, a in said]
+            findings = check(contract, Record((make_session("Somebody", "0" * 64, said),))).findings
         found.append(any(f.rule == "REVIEW_DISAGREES" for f in findings))
         asked.append(len(questions))
     return found[0], found[1], asked[0], asked[1]
@@ -153,7 +172,27 @@ def random_fee(seed: int) -> tuple[str, str, str, str]:
     return kind, f"{who}{when}: {then}", written, instead(written, who + when, then)
 
 
-def run(case: tuple[str, str, str, str]) -> Optional[tuple[bool, bool, int, int]]:
+def random_condition(seed: int) -> tuple[str, str, str, str, str]:
+    """Data that must never be sent in, described by one, two or three conditions, and a contract that accepts all of it."""
+    rng = random.Random(seed)
+    fee = rng.random() < 0.5
+    written = (random_fee(seed) if fee else random_case(seed))[2]
+    names = ["amount", "days", "country", "member"] if fee else ["amount", "b.age", "b.score", "b.id", "b.country", "b.blocked"]
+
+    def condition(name: str) -> str:
+        if name in ("b.blocked", "member"):
+            return rng.choice((name, f"!{name}"))
+        if "country" in name:
+            return f"{name} {rng.choice(('!=', '!=', '=='))} {rng.randint(1, 9)}"
+        most = {"amount": 1000, "b.age": 90, "b.score": 1000, "b.id": 10**6, "days": 365}[name]
+        return f"{name} {rng.choice(('<=', '<', '>=', '>'))} {rng.randint(1, most)}"
+
+    many = rng.randint(1, 3)
+    valid = " || ".join(condition(n) for n in rng.sample(names, many))
+    return f"{'a fee' if fee else 'yes or no'}, {many} condition(s)", valid, written, written, valid
+
+
+def run(case: tuple[str, ...]) -> Optional[tuple[bool, bool, int, int]]:
     return noticed(*case[2:])
 
 
@@ -162,10 +201,13 @@ def main() -> int:
     parser.add_argument("--random", type=int, default=0)
     parser.add_argument("--strict", action="store_true")
     parser.add_argument("--numbers", action="store_true")
+    parser.add_argument("--valid", action="store_true")
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--jobs", type=int, default=4)
     args = parser.parse_args()
-    make = random_fee if args.numbers else lambda seed: random_case(seed, args.strict)
+    if args.valid and not args.random:
+        parser.error("--valid needs --random")
+    make = random_condition if args.valid else random_fee if args.numbers else lambda seed: random_case(seed, args.strict)
     cases = [make(args.seed * 1_000_000 + i) for i in range(args.random)]
     if not cases and args.numbers:
         cases = [("a calculated number", name, written, instead(written, when, value)) for written, rules in NUMBERS.items() for name, when, value in rules]
@@ -173,7 +215,7 @@ def main() -> int:
         cases = [(name, rule, written, f"{written} && ({rule})") for name, (written, rules) in SETS.items() for rule in rules]
     missed, sets = 0, {}
     with ProcessPoolExecutor(args.jobs) as pool:
-        for (name, rule, written, _), row in zip(cases, pool.map(run, cases)):
+        for (name, rule, written, *_), row in zip(cases, pool.map(run, cases)):
             if row is not None:
                 sets.setdefault(name, []).append(row)
                 missed += not row[1]
@@ -182,7 +224,7 @@ def main() -> int:
                     print(f"  {rule:34} before: {before:8} now: {after:8}" + (f" contract: {written}" if args.random else ""), flush=True)
     for name, rows in sorted(sets.items()):
         n = len(rows)
-        print(f"{name}: noticed without {'the table' if args.numbers else 'the two questions'} {sum(r[0] for r in rows)} of {n}, with them {sum(r[1] for r in rows)} of {n}; "
+        print(f"{name}: noticed without {'the table' if args.numbers else 'the question' if args.valid else 'the two questions'} {sum(r[0] for r in rows)} of {n}, with them {sum(r[1] for r in rows)} of {n}; "
               f"{sum(r[2] for r in rows) / n:.1f} questions without, {sum(r[3] for r in rows) / n:.1f} with them")
     return 1 if missed else 0
 

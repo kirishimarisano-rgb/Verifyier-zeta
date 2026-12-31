@@ -12,6 +12,7 @@ const T = {
     choice: "下面每一種結果分別是對還是不對？可能不只一種是對的。", right: "對", wrong: "不對", option: "結果",
     limit: "其他都不變，這一項最小和最大可以是多少，資料才算合理？", limit_yes: "有合理的範圍", limit_no: "填什麼都不合理", low: "最小的合理值", high: "最大的合理值", nolow: "沒有下限", nohigh: "沒有上限", storable: "（系統存得下就可以）", varies: "可以變動的是這一項",
     matters: "下面的資料，如果只有這一項不一樣，結果會不同嗎？", mattersnote: "「結果」包含成功或失敗，也包含處理之後變成什麼樣子。只是照原樣記下來或帶過去，不算不同。",
+    compared: "想知道送進來的資料合不合理，哪些項目必須互相對照？", comparednote: "例如訂票：每個去程日期都可以，每個回程日期也都可以，可是回程不能比去程早，所以這兩項要互相對照。結果不同不算，只看資料本身合不合理。", links: { alone: "單獨看就能判斷", others: "要和其他項對照" }, single: "只有一項沒辦法互相對照，請再選出跟它有關的項目。",
     effects: { result: "結果可能不同", valid: "有些值不能用，除此之外沒差", nothing: "沒差" },
     span: r => `其他都不變，只有這一項可以變動。什麼時候「${r}」會是「是」？`, spannote: "先看其他資料本身過不過得了：只要有一項已經會被擋下來，就選「填什麼都不會」。填了就不合理的值，也算「不會」。",
     ever: r => `哪些值有可能讓「${r}」是「是」？`, evernote: "其他資料你可以自由想像，填成最有利的樣子。只要有一種情況會是「是」，就算有可能；不管怎麼樣都會被拒絕的值，才算「不可能」。",
@@ -33,6 +34,7 @@ const T = {
     choice: "Is each of these results right or wrong? More than one can be right.", right: "Right", wrong: "Wrong", option: "Outcome",
     limit: "Everything else stays the same. What is the smallest and the largest valid value of this one?", limit_yes: "There is a valid range", limit_no: "No value is valid", low: "Smallest valid value", high: "Largest valid value", nolow: "No lower limit", nohigh: "No upper limit", storable: " (as far as the system can store it)", varies: "this is the one that varies",
     matters: "If only this one item were different, could something else come out?", mattersnote: "What comes out includes success or failure, and how things are afterwards. Being stored or passed along unchanged does not count.",
+    compared: "To see whether the data is valid, which items have to be compared with each other?", comparednote: "Think of booking a flight. Any departure date is fine and any return date is fine, but the return cannot be before the departure, so these two have to be compared. Different results do not count, only whether the data itself is valid.", links: { alone: "Can be judged on its own", others: "Has to be compared with others" }, single: "One item alone cannot be compared. Please also mark what it depends on.",
     effects: { result: "The result can differ", valid: "Some values are invalid, otherwise no difference", nothing: "No difference" },
     span: r => `Everything else stays the same. For which values of this one is “${r}” yes?`, spannote: "First look at everything else: if any of it is already a reason to refuse, choose “Never”. Values that would be invalid count as not yes.",
     ever: r => `For which values can “${r}” be yes at all?`, evernote: "Imagine everything else as favourable as you like. If there is any case in which it is yes, the value counts. Only values that are always refused count as not yes.",
@@ -162,15 +164,21 @@ function complete(i) {
   const q = D.questions[i], a = state.answers[q.id];
   if (!a) return false;
   if (a.unsure) return true;
-  if (q.kind === "span" && a.complex) return !q.values;
+  if ((q.kind === "span" || q.kind === "limit") && a.complex) return !q.values;
   if (q.kind === "reach" || q.kind === "span" && q.values) return q.values.every(v => a.codes && typeof a.codes[v] === "boolean");
   if (q.kind === "matters") return q.paths.every(p => a.matters && t("effects")[a.matters[p.join(".")]]);
+  if (q.kind === "compared") return q.paths.every(p => a.links && t("links")[a.links[p.join(".")]]) && !lonely(q, a);
   if (a.allowed === false) return true;
   if (a.allowed !== true) return false;
   if (q.kind === "case" && a.vague) return true;
   if (q.kind === "limit" || q.kind === "span") return !limitProblem(q, a);
   if (q.kind === "choice") return q.options.every((_, k) => a.right && typeof a.right[k] === "boolean");
   return parts(q).every(p => { const s = (a.parts || {})[p.path.join(".")]; return s && (s.open || !problem(s.value, p.type)); });
+}
+/** Exactly one item marked, although all items are shown. */
+function lonely(q, a) {
+  const count = type => type.t === "struct" ? type.fields.reduce((n, [, ft]) => n + count(ft), 0) : 1;
+  return q.paths.filter(p => a.links && a.links[p.join(".")] === "others").length === 1 && q.paths.length === D.functions[q.function].params.reduce((n, [, type]) => n + count(type), 0);
 }
 function limitWords(q, path = q.path) {
   let type = Object.fromEntries(D.functions[q.function].params)[path[0]], w = words(words(D.words.functions, q.function).inputs, path[0]);
@@ -182,7 +190,7 @@ function limitProblem(q, a) {
   const wide = { t: "int", min: null, max: null };
   for (const [v, none] of [[a.low, a.nolow], [a.high, a.nohigh]]) if (!none) { const p = problem(v, wide); if (p) return p; }
   if (!a.nolow && !a.nohigh && BigInt(a.low) > BigInt(a.high)) return t("order");
-  return q.kind === "span" ? gapProblem(a) : null;
+  return gapProblem(a);
 }
 const gapsOf = a => (a.gaps || "").replace(/[０-９]/g, d => String.fromCharCode(d.charCodeAt(0) - 0xFEE0)).replace(/[−－]/g, "-").split(/[,，、;\s]+/).filter(Boolean);
 function gapProblem(a) {
@@ -191,10 +199,10 @@ function gapProblem(a) {
   const all = gaps.map(BigInt);
   return new Set(all).size < all.length || all.some(g => !a.nolow && g <= BigInt(a.low) || !a.nohigh && g >= BigInt(a.high)) ? t("gap") : null;
 }
-function verdict(a, redraw, yes = t("yes"), no = t("no")) {
+function verdict(a, redraw) {
   const set = change => { Object.assign(a, change); redraw(); };
-  return h("div", { class: "row" }, choose(yes, a.allowed === true && !a.unsure, () => set({ allowed: true, unsure: false })),
-    choose(no, a.allowed === false && !a.unsure, () => set({ allowed: false, unsure: false })), choose(t("unsure"), !!a.unsure, () => set({ unsure: true, allowed: undefined })));
+  return h("div", { class: "row" }, choose(t("yes"), a.allowed === true && !a.unsure, () => set({ allowed: true, unsure: false })),
+    choose(t("no"), a.allowed === false && !a.unsure, () => set({ allowed: false, unsure: false })), choose(t("unsure"), !!a.unsure, () => set({ unsure: true, allowed: undefined })));
 }
 function outcomeForm(q, a, redraw) {
   a.parts = a.parts || {};
@@ -224,30 +232,26 @@ function body(q, a, redraw) {
       choose(t(will), !a.unsure && a.codes[v] === true, () => { a.unsure = false; a.codes[v] = true; redraw(); }), choose(t(wont), !a.unsure && a.codes[v] === false, () => { a.unsure = false; a.codes[v] = false; redraw(); }))))),
       h("p", {}, choose(t("unsure"), !!a.unsure, () => { a.unsure = !a.unsure; redraw(); }))];
   }
-  if (q.kind === "matters") {
-    a.matters = a.matters || {};
-    const pick = (id, v) => () => { a.unsure = false; a.matters[id] = v; redraw(); };
-    return [h("h3", {}, t("matters")), h("p", { class: "soft" }, t("mattersnote")), h("div", { class: "codes" }, q.paths.map(p => {
+  if (q.kind === "matters" || q.kind === "compared") {
+    const [key, options] = q.kind === "matters" ? ["matters", "effects"] : ["links", "links"], said = a[key] = a[key] || {};
+    const pick = (id, v) => () => { a.unsure = false; said[id] = v; redraw(); };
+    return [h("h3", {}, t(q.kind)), h("p", { class: "soft" }, t(q.kind + "note")), h("div", { class: "codes" }, q.paths.map(p => {
       const [w, name] = limitWords(q, p), id = p.join(".");
       return h("div", { class: "code" }, h("span", {}, name, w.text ? h("div", { class: "hint" }, w.text) : null), h("div", { class: "row" },
-        Object.entries(t("effects")).map(([k, text]) => choose(text, !a.unsure && a.matters[id] === k, pick(id, k)))));
-    })), h("p", {}, choose(t("unsure"), !!a.unsure, () => { a.unsure = !a.unsure; redraw(); }))];
+        Object.entries(t(options)).map(([k, text]) => choose(text, !a.unsure && said[id] === k, pick(id, k)))));
+    })), q.kind === "compared" && !a.unsure && lonely(q, a) ? h("p", { class: "error", role: "alert" }, t("single")) : null, h("p", {}, choose(t("unsure"), !!a.unsure, () => { a.unsure = !a.unsure; redraw(); }))];
   }
   if (q.kind === "limit" || q.kind === "span") {
     const [w, name, type] = limitWords(q), vast = end => end && (BigInt(end) > 10n ** 15n || BigInt(end) < -(10n ** 15n)) ? t("storable") : "", end = (key, none, title, noneText) => h("div", { class: "leaf" }, h("span", { class: "name" }, title),
       a[none] ? null : numberInput(a[key], { t: "int", min: null, max: null }, w, v => { a[key] = v; save(); progress(); }, title), h("label", { class: "soft" }, box(!!a[none], v => { a[none] = v; redraw(); }), " " + noneText));
-    if (q.kind === "span") {
-      const set = (allowed, complex, unsure) => () => { Object.assign(a, { allowed, complex, unsure }); redraw(); }, error = h("span", { class: "error", role: "alert" });
-      const check = () => { error.textContent = a.gaps && !problem(a.nolow ? "0" : a.low, { t: "int", min: null, max: null }) && !problem(a.nohigh ? "0" : a.high, { t: "int", min: null, max: null }) ? gapProblem(a) || "" : ""; };
-      check();
-      return [about(), h("h3", {}, `${name}: ${asks()}`), note(),
-        h("div", { class: "row" }, choose(t("span_yes"), a.allowed === true, set(true, false, false)), choose(t("span_no"), a.allowed === false, set(false, false, false)),
-          choose(t("span_other"), !!a.complex, set(undefined, true, false)), choose(t("unsure"), !!a.unsure, set(undefined, false, true))),
-        a.allowed ? [end("low", "nolow", t("span_low"), t("nolow") + vast(type.min)), end("high", "nohigh", t("span_high"), t("nohigh") + vast(type.max)),
-          h("div", { class: "leaf" }, h("span", { class: "name" }, t("gaps")), h("div", { class: "row" }, h("input", { type: "text", autocomplete: "off", "aria-label": t("gaps"), value: a.gaps || "", oninput: e => { a.gaps = e.target.value; save(); progress(); check(); } }), error))] : null];
-    }
-    return [situation(q, q.path.join(".")), h("h3", {}, `${name}: ${t("limit")}`), verdict(a, redraw, t("limit_yes"), t("limit_no")),
-      a.allowed && !a.unsure ? [end("low", "nolow", t("low"), t("nolow") + vast(type.min)), end("high", "nohigh", t("high"), t("nohigh") + vast(type.max))] : null];
+    const span = q.kind === "span", set = (allowed, complex, unsure) => () => { Object.assign(a, { allowed, complex, unsure }); redraw(); }, error = h("span", { class: "error", role: "alert" });
+    const check = () => { error.textContent = a.gaps && !problem(a.nolow ? "0" : a.low, { t: "int", min: null, max: null }) && !problem(a.nohigh ? "0" : a.high, { t: "int", min: null, max: null }) ? gapProblem(a) || "" : ""; };
+    check();
+    return [span ? about() : situation(q, q.path.join(".")), h("h3", {}, `${name}: ${span ? asks() : t("limit")}`), span ? note() : null,
+      h("div", { class: "row" }, choose(t(span ? "span_yes" : "limit_yes"), a.allowed === true, set(true, false, false)), choose(t(span ? "span_no" : "limit_no"), a.allowed === false, set(false, false, false)),
+        choose(t("span_other"), !!a.complex, set(undefined, true, false)), choose(t("unsure"), !!a.unsure, set(undefined, false, true))),
+      a.allowed ? [end("low", "nolow", t(span ? "span_low" : "low"), t("nolow") + vast(type.min)), end("high", "nohigh", t(span ? "span_high" : "high"), t("nohigh") + vast(type.max)),
+        h("div", { class: "leaf" }, h("span", { class: "name" }, t("gaps")), h("div", { class: "row" }, h("input", { type: "text", autocomplete: "off", "aria-label": t("gaps"), value: a.gaps || "", oninput: e => { a.gaps = e.target.value; save(); progress(); check(); } }), error))] : null];
   }
   const ask = [situation(q), h("h3", {}, t("ask")), verdict(a, redraw)];
   if (!a.allowed || a.unsure) return ask;
@@ -353,16 +357,15 @@ function write(value, type) {
 function filler(type) { return type.t === "bool" ? false : type.t === "int" ? "0" : type.t === "array" ? [] : null; }
 function answerText(q, a) {
   if (a.unsure) return '{"unsure":true}';
-  if (q.kind === "span" && a.complex) return '{"other":true}';
+  if ((q.kind === "span" || q.kind === "limit") && a.complex) return '{"other":true}';
   if (q.kind === "reach" || q.kind === "span" && q.values) return `{"values":[${q.values.filter(v => a.codes[v]).join(",")}]}`;
   if (q.kind === "matters") {
     const [matters, limited] = ["result", "valid"].map(k => JSON.stringify(q.paths.filter(p => a.matters[p.join(".")] === k)));
     return `{"matters":${matters},"limited":${limited}}`;
   }
+  if (q.kind === "compared") return `{"compared":${JSON.stringify(q.paths.filter(p => a.links[p.join(".")] === "others"))}}`;
   if (!a.allowed) return '{"allowed":false}';
-  const ends = () => `"allowed":true,"low":${a.nolow ? "null" : BigInt(a.low)},"high":${a.nohigh ? "null" : BigInt(a.high)}`;
-  if (q.kind === "limit") return `{${ends()}}`;
-  if (q.kind === "span") return `{${ends()},"gaps":[${gapsOf(a).map(BigInt).join(",")}]}`;
+  if (q.kind === "limit" || q.kind === "span") return `{"allowed":true,"low":${a.nolow ? "null" : BigInt(a.low)},"high":${a.nohigh ? "null" : BigInt(a.high)},"gaps":[${gapsOf(a).map(BigInt).join(",")}]}`;
   if (q.kind === "choice") return `{"allowed":true,"right":[${q.options.map((_, k) => k).filter(k => a.right[k]).join(",")}]}`;
   const f = D.functions[q.function], ps = parts(q), open = [];
   if (a.vague || !ps.length && !f.result && !f.mutable.length) return '{"allowed":true}';

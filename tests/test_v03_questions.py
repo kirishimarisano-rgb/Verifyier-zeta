@@ -287,7 +287,7 @@ def test_the_smallest_set_loses_nothing():
 def test_limits_are_exact_and_proved():
     explorer, _, _ = explored(CLAMP)
     limits = {q.path: f[0].says for q, f in zip(explorer.questions, explorer.facts) if isinstance(q, Limit)}
-    assert limits == {("x",): [None, None], ("top",): [1, 100]}
+    assert limits == {("x",): Answer(True), ("top",): Answer(True, low=1, high=100)}
     assert explorer.interval("clamp", {"x": 0, "top": 5}, ("top",)) == (1, 100)
     holes = Explorer(contract_items(load("fn f(x: i64) -> bool requires { x != 7; x > 0; } ensures { result == (x > 9); };")))
     assert holes.interval("f", {"x": 3}, ("x",)) is None  # 7 is missing, so there is no "from 1 on"
@@ -321,7 +321,7 @@ def test_solver_unknown_is_never_coverage(monkeypatch):
     assert not coverage.separated and not coverage.equivalent and not coverage.undefined and coverage.undecided
 
 
-@pytest.mark.parametrize("name, most", [("bank_transfer", 17), ("binary_search", 12)])  # 13 of the 17 are rows of one table, see scales.py
+@pytest.mark.parametrize("name, most", [("bank_transfer", 18), ("binary_search", 12)])  # 13 of the 18 are rows of one table, see scales.py
 def test_small_examples_need_few_questions(name, most):
     items = contract_items(example(name))
     explorer = Explorer(items)
@@ -610,4 +610,5 @@ def test_functions_with_one_input_are_not_asked_about():
     one = Explorer(contract_items(load("fn f(x: i64) -> i64 ensures { result == x; };")))
     two = Explorer(contract_items(load("fn f(x: i64, y: i64) -> i64 ensures { result == x; };")))
     asked = scenes.Matters("f", [("x",)])
-    assert one.unasked("f", []) == [] and two.unasked("f", [asked]) == [("y",)]
+    assert one.unasked("f", [], scenes.Matters) == [] and two.unasked("f", [asked], scenes.Matters) == [("y",)]
+    assert one.unasked("f", [], scenes.Compared) == [] and two.unasked("f", [asked], scenes.Compared) == [("x",), ("y",)]

@@ -30,7 +30,7 @@ from two_authors import meaningful  # noqa: E402
 from zeta.ast_nodes import BinOp, FnDecl, IntLit, Item, OldExpr, Program, StructDecl, VarExpr, is_int_type  # noqa: E402
 from zeta.mutate import leaves, with_clause  # noqa: E402
 from zeta.review import Record, check, contract_sha256, deck, make_session, question_id  # noqa: E402
-from zeta.scenes import Answer, Case, Choice, Explorer, Limit, Matters, Question, Reach, Span, flat, shaped, variations  # noqa: E402
+from zeta.scenes import Answer, Case, Choice, Compared, Explorer, Limit, Matters, Question, Reach, Span, flat, shaped, variations  # noqa: E402
 from zeta.typecheck import TypeCheckError, typecheck_program  # noqa: E402
 
 
@@ -81,6 +81,8 @@ def careless(kind: str) -> Callable[[Explorer, Question], Optional[Answer]]:
             return Answer(True, values=frozenset(q.values))
         if isinstance(q, Matters):
             return Answer(True, matters=frozenset(() if kind == "refuses everything" else q.paths))
+        if isinstance(q, Compared):
+            return Answer(True, compared=frozenset(q.paths if kind == "refuses everything" else ()))
         if isinstance(q, Limit) or isinstance(q, Span) and q.values is None:
             return Answer(True)
         if isinstance(q, Span):
@@ -110,7 +112,9 @@ def sloppy(truth: Explorer, q: Question, rng: random.Random, rate: float) -> Opt
         path, sets = rng.choice(q.paths), {"matters": right.matters, "limited": right.limited, "neither": frozenset(q.paths) - right.matters - right.limited}
         other = rng.choice([k for k, v in sets.items() if path not in v])
         return Answer(True, **{k: (v | {path} if k == other else v - {path}) for k, v in sets.items() if k != "neither"})
-    if isinstance(q, Span) and rng.random() < 0.5 and right.allowed and (right.gaps or None not in (right.low, right.high) and right.high - right.low > 1):
+    if isinstance(q, Compared):
+        return Answer(True, compared=right.compared ^ {rng.choice(q.paths)})
+    if isinstance(q, (Limit, Span)) and rng.random() < 0.5 and right.allowed and (right.gaps or None not in (right.low, right.high) and right.high - right.low > 1):
         return replace(right, gaps=right.gaps ^ {rng.choice(sorted(right.gaps)) if right.gaps else rng.randint(right.low + 1, right.high - 1)})
     if not right.allowed:
         return Answer(True) if not isinstance(q, Choice) else Answer(True, right=frozenset({0}))
