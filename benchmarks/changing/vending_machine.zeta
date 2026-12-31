@@ -1,0 +1,43 @@
+// Buy one drink. The answer is the money that comes back. Nothing is sold if there are no drinks, if the money is not enough,
+// or if the machine cannot give the change from the cash it had before. Then all of the money comes back.
+
+struct Machine {
+    drinks: i64,
+    price: i64,
+    cash: i64,
+}
+
+spec fn sells(m: Machine, paid: i64) -> bool {
+    m.drinks > 0 && paid >= m.price && paid - m.price <= m.cash
+}
+
+fn buy(mut m: Machine, paid: i64) -> i64
+    requires {
+        m.drinks >= 0;
+        m.drinks <= 50;
+        m.price >= 1;
+        m.price <= 10000;
+        m.cash >= 0;
+        m.cash <= 1000000;
+        paid >= 0;
+        paid <= 100000;
+    }
+    ensures {
+        sells(old(m), paid) ==> result == paid - old(m.price);
+        sells(old(m), paid) ==> m.drinks == old(m.drinks) - 1;
+        sells(old(m), paid) ==> m.cash == old(m.cash) + old(m.price);
+        !sells(old(m), paid) ==> result == paid && m == old(m);
+        m.price == old(m.price);
+    }
+{
+    if m.drinks == 0 || paid < m.price {
+        return paid;
+    }
+    let change: i64 = paid - m.price;
+    if change > m.cash {
+        return paid;
+    }
+    m.drinks = m.drinks - 1;
+    m.cash = m.cash + m.price;
+    return change;
+}

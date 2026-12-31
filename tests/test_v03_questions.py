@@ -498,8 +498,12 @@ def test_an_input_that_cannot_vary_alone():
 
 
 def test_a_doubt_about_differences_stays_a_doubt(monkeypatch):
-    explorer = Explorer(contract_items(load(BOX.replace("CLAUSES", "result == (x <= b.limit);"))))
+    program = contract_items(load(BOX.replace("CLAUSES", "result == (x <= b.limit);")))
     monkeypatch.setattr(Explorer, "_attempts", lambda *a: z3.unknown)
+    # An example that was checked is no doubt, wherever it comes from.
+    assert [Explorer(program).influence.agrees("f", ("x",), says) for says in ("result", "nothing")] == [True, False]
+    monkeypatch.setattr(Explorer, "_find", lambda *a: z3.unknown)
+    explorer = Explorer(program)
     assert {explorer.influence.agrees("f", path, says) for path in (("x",), ("b", "limit")) for says in ("result", "valid", "nothing")} == {None}
 
 
@@ -595,6 +599,35 @@ def test_each_kind_of_person_is_shown_at_every_limit(rule, forgotten):
     facts = [f for q, _ in asked for f in scenes.facts_of(q, person.reply(q))]
     assert any(wrong.agrees(f) is False for f in facts)
     assert not list(wrong.edges.missing("open", [f for q, a in asked for f in scenes.facts_of(q, a)]))
+
+
+def test_ranges_are_compared_with_near_misses_without_a_mistake():
+    """Outcomes that an unchanged clause refuses are not looked at. That must never change the answer, only save time."""
+    explorer = Explorer(contract_items(load("""
+        struct Purse { coins: i64, gold: bool }
+        spec fn enough(p: Purse, price: i64) -> bool { p.coins >= price || p.gold && p.coins >= price / 2 }
+        spec fn known(kind: u32) -> bool { kind <= 2 }
+        fn pay(mut p: Purse, price: i64, kind: u32) -> u32
+            requires { known(kind); price >= 1; price <= 900; p.coins >= 0; }
+            ensures {
+                result <= 2;
+                (result == 0) == (kind == 2 || !enough(old(p), price));
+                (result == 2) == (kind != 2 && enough(old(p), price) && price > 500);
+                p.gold == old(p.gold);
+                p.coins == old(p.coins) - (if result == 1 { price } else { 0 });
+            };""")))
+    explorer.start()
+    near, seen = near_misses(explorer.items), {True: 0, False: 0}
+    spans = [i for i, facts in enumerate(explorer.facts) if facts[-1].kind == "span"]
+    for mutant in near:
+        other = scenes.Contract(mutant.items)
+        for i in spans:
+            answer = explorer.tells_apart(i, mutant, other)
+            assert answer == other.contradicts(scenes.affected(mutant, explorer.facts[i])), (mutant.after, i)
+            seen[answer] += explorer._same_inputs(mutant, "pay")
+    assert min(seen.values()) > 50
+    owners = {(m.owner, m.part): explorer._same_inputs(m, "pay") for m in near}
+    assert owners == {("enough", "body"): True, ("known", "body"): False, ("pay", "requires"): False, ("pay", "ensures"): True}
 
 
 def test_what_is_never_refused_is_not_asked_about():

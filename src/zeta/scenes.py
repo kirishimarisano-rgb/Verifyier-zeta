@@ -8,6 +8,7 @@ A question shows plain values and never the contract. There are six kinds:
   - Span:   "Nothing else changes. For which ages is the answer still yes?" for one more rule, and "for which ages can it be
             yes at all?" for a rule that is too strict; see edges.py.
   - Matters: "Which of these inputs can change what comes out?" for requirements the contract never mentions.
+  - Decides: "Which of them can change the answer?" where the function changes data as well.
   - Compared: "Which of these have to be compared with each other to see whether the data is valid?" for the same reason.
 
 Each answer yields facts, such as "refund(o, 0) must be refused". A fact mentions no contract, so it can be held
@@ -143,6 +144,17 @@ class Compared:
 
 
 @dataclass
+class Decides:
+    function: str
+    paths: list[Path]  # like Matters
+
+    inputs: Env = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"kind": "decides", "function": self.function, "paths": [list(p) for p in self.paths]}
+
+
+@dataclass
 class Span:
     function: str
     inputs: Env  # a borderline situation in which the answer is yes; empty: everything else is as favourable as can be
@@ -155,8 +167,8 @@ class Span:
                 **({} if self.aim is None else {"result": self.aim})}
 
 
-Question = Case | Choice | Limit | Reach | Matters | Compared | Span
-GENERAL = (Reach, Matters, Compared)  # about all situations at once
+Question = Case | Choice | Limit | Reach | Matters | Decides | Compared | Span
+GENERAL = (Reach, Matters, Decides, Compared)  # about all situations at once
 
 
 @dataclass(frozen=True)
@@ -173,11 +185,12 @@ class Answer:
     gaps: frozenset[int] = frozenset()  # Limit and Span: exceptions between `low` and `high`
     other: bool = False  # Limit and Span: "it is more complicated than a range with exceptions"
     compared: frozenset[Path] = frozenset()  # Compared: the inputs that cannot be judged without looking at others
+    decides: frozenset[Path] = frozenset()  # Decides: the inputs that can change the answer
 
 
 @dataclass
 class Fact:
-    kind: str  # "input" | "case" | "outcome" | "limit" | "reach" | "matters" | "compared" | "span"
+    kind: str  # "input" | "case" | "outcome" | "limit" | "reach" | "matters" | "decides" | "compared" | "span"
     function: str
     inputs: Env
     says: Any  # bool; for reach the possible values; for a limit and a span the answer itself
@@ -198,6 +211,8 @@ def facts_of(question: Question, answer: Answer) -> list[Fact]:
         return [Fact("span", f, question.inputs, answer, path=question.path, of=None if question.values is None else tuple(question.values), aim=question.aim)]
     if isinstance(question, Matters):
         return [Fact("matters", f, {}, RESULT if path in answer.matters else VALID if path in answer.limited else NOTHING, path=path) for path in question.paths]
+    if isinstance(question, Decides):
+        return [Fact("decides", f, {}, path in answer.decides, path=path) for path in question.paths]
     if isinstance(question, Compared):
         return [Fact("compared", f, {}, path in answer.compared, path=path) for path in question.paths]
     facts = [Fact("input", f, inputs, answer.allowed)]
@@ -295,7 +310,7 @@ class Contract:
         if fn is None:
             return False
         try:
-            if fact.kind in ("reach", "matters", "compared"):
+            if fact.kind in ("reach", "matters", "decides", "compared"):
                 return None  # a statement about all inputs, see Explorer.agrees
             if fact.kind == "limit":
                 return self._agrees_limit(fn, fact)
@@ -330,8 +345,16 @@ class Contract:
 
     def _agrees_span(self, fn: FnDecl, fact: Fact) -> Optional[bool]:
         """False if one of a few values is certainly treated otherwise. The outcome is not known, so nothing else is certain."""
+        return False if any(self.refutes(fn, *probe) for probe in self.probes(fn, fact)) else None
+
+    def refutes(self, fn: FnDecl, inputs: Env, yes: bool, others: list[Env]) -> bool:
+        """The person says yes to inputs that are refused, or one of these outcomes is permitted although they rule it out."""
+        return any(self.interp.accepts_outcome(fn, inputs, o) for o in others) if self.interp.accepts_input(fn, inputs) else yes
+
+    def probes(self, fn: FnDecl, fact: Fact) -> Iterator[tuple[Env, bool, list[Env]]]:
+        """Inputs with some of the values that a range is about, whether the person says yes to them, and outcomes that this rules out."""
         if not fact.inputs:
-            return None
+            return
         t = next(t for p in fn.params for path, t in scalar_paths(p.name, p.type_ann, self.interp.structs) if path == fact.path)
         bottom, top = type_range(t)
         ends = {v for v in (get(fact.inputs, fact.path), fact.says.low, fact.says.high, *fact.says.gaps, *numbers(fact.inputs)) if v is not None}
@@ -339,16 +362,10 @@ class Contract:
             if fact.says.other or abs(v) >= _VAST or (bottom is not None and v < bottom) or (top is not None and v > top):
                 continue
             inputs, yes = put(fact.inputs, fact.path, bool(v) if is_bool_type(t) else v), Edges.claims(fact.says, v, fact.of)
-            if not self.interp.accepts_input(fn, inputs):
-                if yes:
-                    return False
-            else:
-                others = [not yes] if fact.aim is None else [fact.aim] if not yes else [
-                    r for r in range(-1, MAX_CODES + 1) if r != fact.aim and conforms(r, fn.return_type, self.interp.structs)]
-                after = {p.name: inputs[p.name] for p in fn.params if p.mutable}
-                if any(self.interp.accepts_outcome(fn, inputs, {**after, "result": r}) for r in others):
-                    return False
-        return None
+            others = [not yes] if fact.aim is None else [fact.aim] if not yes else [
+                r for r in range(-1, MAX_CODES + 1) if r != fact.aim and conforms(r, fn.return_type, self.interp.structs)]
+            after = {p.name: inputs[p.name] for p in fn.params if p.mutable}
+            yield inputs, yes, [{**after, "result": r} for r in others]
 
     def contradicts(self, facts: Iterable[Fact]) -> bool:
         return any(self.agrees(f) is False for f in facts)
@@ -424,6 +441,8 @@ class Explorer:
         self._inputs_near: dict[str, list[tuple[Env, bool]]] = {}
         self._outcomes_near: dict[str, list[tuple[Env, frozenset[int]]]] = {}
         self._touched: dict[str, dict[str, frozenset[int]]] = {}
+        self._apart: dict[tuple[str, str], bool] = {}
+        self._ruled_out: dict[int, tuple[Fact, list[tuple[Env, Env, frozenset[int]]]]] = {}  # with the fact, so its id stays taken
         self._answers: dict[str, Optional[tuple[Question, Answer]]] = {}
         self._storable: dict[str, Optional[int]] = {}
         self._bounds: dict[tuple[int, str], tuple[z3.ExprRef, list[z3.BoolRef]]] = {}
@@ -808,6 +827,8 @@ class Explorer:
     def tells_apart(self, i: int, mutant: Mutant, other: Contract) -> bool:
         """Do the facts of question `i` contradict the near miss? Quick and certain if True."""
         facts = self.facts[i]
+        if facts[-1].kind == "span" and self._same_inputs(mutant, facts[-1].function):
+            return self._span_tells(facts[-1], mutant, other)
         if other.contradicts(affected(mutant, facts)):
             return True
         if facts[-1].kind != "case" or mutant.part == "requires":
@@ -817,6 +838,42 @@ class Explorer:
         touched, function, inputs = self._touched_clauses(mutant, facts[-1].function), facts[-1].function, facts[-1].inputs
         return any(other.agrees(Fact("outcome", function, inputs, not broken, shaped(values))) is False
                    for values, broken in self._near_outcomes(facts[-1]) if broken <= touched)
+
+    def _same_inputs(self, mutant: Mutant, function: str) -> bool:
+        """The near miss accepts exactly the same inputs, because no requires clause has anything to do with the change."""
+        if mutant.part == "ensures":
+            return True
+        if any(isinstance(it, SpecFnDecl) and it.name == mutant.owner for it in self.items):
+            if (mutant.owner, function) not in self._apart:
+                reaches = _reaching(self.items, mutant.owner)
+                self._apart[mutant.owner, function] = not any(map(reaches, self.models[function].fn.requires))
+            return self._apart[mutant.owner, function]
+        return False
+
+    def _span_tells(self, fact: Fact, mutant: Mutant, other: Contract) -> bool:
+        """Like Contract.agrees() for a range, for a near miss that accepts the same inputs. An outcome that a clause refuses
+        which is the same in both contracts does not have to be looked at. False means nothing."""
+        if id(fact) not in self._ruled_out:
+            self._ruled_out[id(fact)] = fact, self._outcomes_ruled_out(fact)
+        touched, fn = self._touched_clauses(mutant, fact.function), other.interp.fns[fact.function]
+        try:
+            return any(other.interp.accepts_outcome(fn, inputs, outcome) for inputs, outcome, broken in self._ruled_out[id(fact)][1] if broken <= touched)
+        except Undefined:
+            return True
+        except Undecided:
+            return False
+
+    def _outcomes_ruled_out(self, fact: Fact) -> list[tuple[Env, Env, frozenset[int]]]:
+        """Acceptable inputs and an outcome that is wrong according to the fact, with the ensures clauses that refuse it."""
+        interp, fn, found = self.contract.interp, self.models[fact.function].fn, []
+        for inputs, _, outcomes in self.contract.probes(fn, fact):
+            for outcome in outcomes if self._accepts(fact.function, inputs) else ():
+                try:
+                    broken = frozenset(i for i, clause in enumerate(fn.ensures) if not interp.value(clause, {**inputs, **outcome}, inputs))
+                except (Undefined, Undecided):
+                    broken = frozenset()  # it has to be looked at every time
+                found.append((inputs, outcome, broken))
+        return found
 
     def _touched_clauses(self, mutant: Mutant, function: str) -> frozenset[int]:
         if mutant.part == "ensures" and mutant.owner == function:
@@ -1184,7 +1241,7 @@ class Explorer:
         """Questions that are useful for every contract, before looking at any near miss."""
         for name, model in self.models.items():
             example = self.examples[name]
-            for kind in (Matters, Compared):
+            for kind in (Matters, Decides, Compared):
                 if (left := self.unasked(name, [*self.questions, *self.again], kind)) and (answer := self.reply(general := kind(name, left))) is not None:
                     self.must.add(self.add(general, answer))
             if example is not None:
@@ -1206,13 +1263,16 @@ class Explorer:
                         self.add(*asked)
 
     def unasked(self, function: str, questions: Iterable[Question], kind: type) -> list[Path]:
-        """The inputs of a fn about which nobody was asked whether they matter, or whether they have to be compared. With one
-        input there is nothing to ask."""
+        """The inputs of a fn about which nobody was asked whether they matter, whether they can change the answer, or whether
+        they have to be compared. With one input there is nothing to ask."""
         model = self.models[function]
         leaves = self._leaves(model)
-        paths = aspects(leaves) if kind is Matters else [path for path, _ in leaves]
+        paths = [path for path, _ in leaves] if kind is Compared else aspects(leaves)
         known = {path for q in questions if isinstance(q, kind) and q.function == function for path in q.paths}
-        return [path for path in paths if path not in known] if len(paths) > 1 and (model.output_types or kind is Compared) else []
+        left = [path for path in paths if path not in known] if len(paths) > 1 and (model.output_types or kind is Compared) else []
+        if kind is Decides and not (left and model.returns_value and len(model.output_types) > 1 and self.influence.one_answer(function) is not False):
+            return []
+        return left
 
     def reply(self, question: Question) -> Optional[Answer]:
         """What someone would answer who wants exactly this contract. None if the question cannot express it."""
@@ -1225,6 +1285,9 @@ class Explorer:
         if isinstance(question, Matters):
             said = {path: self.influence.expected(name, path) for path in question.paths}
             return Answer(True, matters=frozenset(p for p in said if said[p] == RESULT), limited=frozenset(p for p in said if said[p] == VALID))
+        if isinstance(question, Decides):
+            told = {path: self.influence.decides(name, path) for path in question.paths} if self.influence.one_answer(name) else {(): None}
+            return None if None in told.values() else Answer(True, decides=frozenset(p for p in told if told[p]))
         if isinstance(question, Compared):
             found = {path: self.influence.compared(name, path) for path in question.paths}
             return None if None in found.values() else Answer(True, compared=frozenset(p for p in found if found[p]))
@@ -1344,6 +1407,8 @@ class Explorer:
                 return (self.reach(fact.function, fact.path) or []) == fact.says
             if fact.kind == "matters":
                 return self.influence.agrees(fact.function, fact.path, fact.says)
+            if fact.kind == "decides":
+                return self.influence.agrees_about_answer(fact.function, fact.path, fact.says)
             if fact.kind == "compared":
                 mine = self.influence.compared(fact.function, fact.path)
                 return None if mine is None else mine == fact.says

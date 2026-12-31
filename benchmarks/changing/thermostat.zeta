@@ -1,0 +1,37 @@
+// One tick of a heating. It goes on below the target minus 0.5 degrees, off above the target plus 0.5 degrees, and stays as
+// it is in between. Below 5 degrees it is always on, against frost. An open window switches it off unless there is frost.
+// Temperatures are in tenths of a degree.
+
+struct Heating {
+    on: bool,
+    target: i64,
+    window_open: bool,
+}
+
+fn tick(mut h: Heating, temperature: i64)
+    requires {
+        h.target >= 50;
+        h.target <= 300;
+        temperature >= -500;
+        temperature <= 600;
+    }
+    ensures {
+        h.target == old(h.target);
+        h.window_open == old(h.window_open);
+        temperature < 50 ==> h.on;
+        temperature >= 50 && old(h.window_open) ==> !h.on;
+        temperature >= 50 && !old(h.window_open) && temperature < old(h.target) - 5 ==> h.on;
+        temperature >= 50 && !old(h.window_open) && temperature > old(h.target) + 5 ==> !h.on;
+        temperature >= 50 && !old(h.window_open) && temperature >= old(h.target) - 5 && temperature <= old(h.target) + 5 ==> h.on == old(h.on);
+    }
+{
+    if temperature < 50 {
+        h.on = true;
+    } else if h.window_open {
+        h.on = false;
+    } else if temperature < h.target - 5 {
+        h.on = true;
+    } else if temperature > h.target + 5 {
+        h.on = false;
+    }
+}

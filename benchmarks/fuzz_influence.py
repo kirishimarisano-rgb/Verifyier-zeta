@@ -8,6 +8,9 @@ what the contract accepts and permits for both. Many clauses only pass values al
 The same for "this value can be judged without looking at anything else": two acceptable inputs trade one value, and the
 interpreter says whether they are still acceptable.
 
+And for "this item can change the answer", asked about functions that change data as well: two acceptable inputs that differ
+at one place, and an outcome that is right for each.
+
     python benchmarks/fuzz_influence.py --count 500 --jobs 6
     python benchmarks/fuzz_influence.py --damage       would this experiment notice mistakes in the analysis?
 """
@@ -37,7 +40,7 @@ from zeta.interp import EvalError, Interpreter, Undecided, conforms, same  # noq
 from zeta.lexer import LexError  # noqa: E402
 from zeta.mutate import contract_items  # noqa: E402
 from zeta.parser import ParseError  # noqa: E402
-from zeta.scenes import Compared, Explorer, Fact, Matters, get, put, variations  # noqa: E402
+from zeta.scenes import Compared, Decides, Explorer, Fact, Matters, get, put, variations  # noqa: E402
 from zeta.typecheck import TypeCheckError  # noqa: E402
 
 
@@ -230,6 +233,107 @@ def judge_validity(seed: int) -> dict[str, Any]:
     return {**row, "verdict": "WRONG" if wrong else "fine", "wrong": wrong, "pairs": 0, "claims": claims}
 
 
+def judge_answers(seed: int) -> dict[str, Any]:
+    """A function that changes its data and answers something. Which inputs can change the answer, and is that so?"""
+    row: dict[str, Any] = {"seed": seed}
+    rng = random.Random(seed)
+    writer = Writer(rng, False)
+    head, _, _ = writer.program()
+    changed = {n: t for n, t, mutable in writer.params if mutable} or dict([rng.choice(writer.params)[:2]])
+    before, result = {n: t for n, t, _ in writer.params}, rng.choice(("bool", "bool", "i64"))
+    types = (*INTS, "bool", "Array<i64>")
+
+    def known() -> str:
+        return re.sub(r"\b(" + "|".join(changed) + r")\b(?!\s*:)", r"old(\1)", condition(writer, before))
+
+    def told() -> str:
+        """The answer: something about the inputs, or about what became of them."""
+        about = known() if rng.random() < 0.8 else condition(writer, changed)
+        return f"result == ({about})" if result == "bool" else f"(result == {rng.randint(0, 1)}) == ({about}); (result == 2) == !({about})"
+
+    def kept() -> str:
+        """What happens to the data, perhaps only after one of the answers, or for some inputs."""
+        t = rng.choice([t for t in types if writer.places(changed, t)])
+        place, source = rng.choice(writer.places(changed, t)), rng.choice([p for p in writer.places(before, t)])
+        text = f"{place} == old({place if rng.random() < 0.6 else source})"
+        return rng.choice((text, f"({'result' if result == 'bool' else 'result == 2'} ==> {text})", f"(({known()}) ==> {text})"))
+
+    params = ", ".join(f"{'mut ' if n in changed else ''}{n}: {t}" for n, t in before.items())
+    clauses = [*told().split("; "), *(kept() for _ in range(rng.randint(0, 2)))]
+    head = f"{head[:head.index('fn f(')]}fn f({params}) -> {result}\n    requires {{ {' '.join(f'{r};' for r in writer.requires) or 'true;'} }}\n"
+    try:
+        items = contract_items(parsed(full(head, clauses, f"    return {'true' if result == 'bool' else '0'};")))
+    except (ParseError, TypeCheckError, LexError):
+        return {**row, "verdict": "skipped", "why": "not a contract"}
+    base, explorer = Interpreter(items, fuel=20_000), Explorer(items)
+    if explorer._undefined(explorer.models):
+        return {**row, "verdict": "skipped", "why": "no meaning"}
+    fn, model, sees = base.fns["f"], explorer.models["f"], explorer.influence
+    outputs = {**{p.name: p.type_ann for p in fn.params if p.mutable}, "result": fn.return_type}
+    try:
+        inputs = writer.inputs(600)
+    except Skip as skip:
+        return {**row, "verdict": "skipped", "why": str(skip)}
+    numbers = sorted({v for given in inputs for v in scenes.numbers(given)} | set(range(-2, 5)))
+    wrong, claims, pairs, right = [], Counter(), 0, {}
+
+    def answers(given: dict[str, Any]) -> set[Any]:
+        """Some of the answers that are right. None at all if the input is not acceptable."""
+        key = json.dumps(given, sort_keys=True)
+        if key not in right:
+            after = [{n: given[m] for n, m in zip(changed, some)} for some in itertools.product(given, repeat=len(changed))
+                     if all(conforms(given[m], outputs[n], base.structs) for n, m in zip(changed, some))]
+            after += [{n: guesses(outputs[n], base.structs, numbers, rng) for n in changed} for _ in range(6)]
+            tried = [{**a, "result": r} for a in after[:20] for r in ((True, False) if result == "bool" else (0, 1, 2, 3))]
+            valid, *good = verdicts(base, fn, given, tried)
+            right[key] = {o["result"] for o, v in zip(tried, good) if v is True} if valid is True else set()
+        return right[key]
+
+    def example(path: Any) -> None:
+        """Z3 says that there are two answers. The interpreter has to agree with its example."""
+        shown = explorer._find(*(lambda variables, facts: (variables, *facts))(*sees.answers(model, path, model.fn.ensures)))
+        if not isinstance(shown, list):
+            if shown == influence.z3.unsat:
+                wrong.append(f"{path}: there are said to be two answers, but Z3 proves that there are none")
+            claims["two answers without an example"] += 1
+            return
+        given, rest, there = dict(zip(model.inputs, shown)), shown[len(model.inputs):], None
+        if path is not None:
+            there, *rest = rest
+        other = given if path is None else put(given, whole(path), there)
+        one, two = dict(zip(model.output_types, rest)), dict(zip(model.output_types, rest[len(model.output_types):]))
+        said = [*verdicts(base, fn, given, [one]), *verdicts(base, fn, other, [two])]
+        claims["two answers from Z3"] += 1
+        if "undecided" not in said and (said != [True] * 4 or one["result"] == two["result"]):
+            wrong.append(f"{path}: {given} and {other} are said to have the answers {one} and {two}: {said}")
+
+    single, several = sees.one_answer("f"), next((g for g in inputs if len(answers(g)) > 1), None)
+    claims["one answer" if single else "several answers" if single is False else "one answer?"] += 1
+    if several and single:
+        wrong.append(f"there is said to be one answer to {several}, but these are right: {answers(several)}")
+    if single is False and not several:
+        example(None)
+    for path in explorer.unasked("f", [], Decides):
+        place, found = whole(path), None
+        for given in rng.sample(inputs, min(len(inputs), 60)):
+            twin = put(given, place, get(rng.choice(inputs), place))
+            if place != path and len(get(twin, place)) != len(get(given, place)) or same(twin, given):
+                continue
+            pairs += 1
+            if len(answers(given) | answers(twin)) > 1 and answers(given) and answers(twin):
+                found = given, twin
+                break
+        mine, name = sees.decides("f", path), ".".join(path)
+        claims["decides?" if mine is None else "decides" if mine else "decides nothing"] += 1
+        if found and (mine is False or sees.agrees_about_answer("f", path, False) is True or sees.agrees_about_answer("f", path, True) is False):
+            wrong.append(f"{name} is said to change no answer: {found}")
+        if mine and not found:
+            example(path)
+        if mine is not None and explorer.agrees(Fact("decides", "f", {}, mine, path=path)) is not True:
+            wrong.append(f"{name}: the contract contradicts its own answer")
+    return {**row, "verdict": "WRONG" if wrong else "fine", "wrong": wrong, "pairs": pairs, "claims": claims}
+
+
 def _damage(kind: str) -> None:
     if kind == "values after the call are overlooked":
         influence._Reader._overlaps = staticmethod(lambda path, others: False)  # type: ignore[method-assign, assignment]
@@ -251,17 +355,23 @@ def _damage(kind: str) -> None:
     elif kind == "more items count as other items":
         pairs = influence.Influence.pairs
         influence.Influence.pairs = lambda self, model, path, what: pairs(self, model, whole(path), what)  # type: ignore[method-assign]
+    elif kind == "the data afterwards counts as the answer":
+        influence._only_answer = lambda clause, fn: True
+        influence.Influence.decides = lambda self, function, path: self.exists("outcome", function, path)  # type: ignore[method-assign]
+    elif kind == "a promise about the data is a promise about the answer":
+        influence.Influence.answers = (lambda answers: lambda self, model, path, clauses: answers(self, model, path, clauses[:1]))(influence.Influence.answers)  # type: ignore[method-assign]
 
 
 DAMAGE = ("values after the call are overlooked", "not found quickly means none", "calls are not followed", "old is overlooked",
           "more items count as other items",
-          "a refused situation counts as one of the two", "parts of a struct are never compared")
+          "a refused situation counts as one of the two", "parts of a struct are never compared",
+          "the data afterwards counts as the answer", "a promise about the data is a promise about the answer")
 
 
 def damaged(kind: str, seeds: range) -> Optional[int]:
     """How many contracts does it take to notice this mistake? None if all of them look fine."""
     _damage(kind)
-    check = judge_validity if DAMAGE.index(kind) > 4 else judge
+    check = judge_answers if DAMAGE.index(kind) > 6 else judge_validity if DAMAGE.index(kind) > 4 else judge
     return next((n for n, seed in enumerate(seeds, 1) if check(seed)["verdict"] == "WRONG"), None)
 
 
@@ -281,7 +391,7 @@ def main() -> int:
         return 0 if all(found) else 1
     rows = []
     with ProcessPoolExecutor(args.jobs) as pool:
-        for row in itertools.chain(pool.map(judge, seeds), pool.map(judge_validity, seeds)):
+        for row in itertools.chain(pool.map(judge, seeds), pool.map(judge_validity, seeds), pool.map(judge_answers, seeds)):
             rows.append(row)
             if row["verdict"] == "WRONG":
                 print(f"WRONG, seed {row['seed']}: " + "\n    ".join(row["wrong"]), flush=True)

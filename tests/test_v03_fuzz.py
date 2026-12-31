@@ -103,7 +103,7 @@ def test_a_mistake_about_differences_is_noticed(monkeypatch):
     assert fuzz_influence.damaged("values after the call are overlooked", range(1_000_066, 1_000_070)) is not None
 
 
-@pytest.mark.parametrize("kind", fuzz_influence.DAMAGE[-2:])
+@pytest.mark.parametrize("kind", fuzz_influence.DAMAGE[5:7])
 def test_a_mistake_about_comparisons_is_noticed(kind, monkeypatch):
     for name in ("compared", "mixtures"):
         monkeypatch.setattr(influence.Influence, name, influence.Influence.__dict__[name])  # put back afterwards

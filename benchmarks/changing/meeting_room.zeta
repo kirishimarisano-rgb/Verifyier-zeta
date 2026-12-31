@@ -1,0 +1,41 @@
+// Is a room free from start to end? One meeting can begin when another one ends. Cancelled meetings do not count.
+// Times are minutes since the beginning of the week.
+
+struct Meeting {
+    start: i64,
+    end: i64,
+    cancelled: bool,
+}
+
+spec fn apart(m: Meeting, start: i64, end: i64) -> bool {
+    m.cancelled || m.end <= start || m.start >= end
+}
+
+fn is_free(meetings: Array<Meeting>, start: i64, end: i64) -> bool
+    requires {
+        len(meetings) <= 50;
+        start >= 0;
+        start < end;
+        end <= 10080;
+    }
+    ensures {
+        result == (forall |k: int| 0 <= k && k < len(meetings) ==> apart(meetings[k], start, end));
+    }
+{
+    let mut i: i64 = 0;
+    while i < len(meetings) as i64
+        invariant {
+            i >= 0;
+            i <= len(meetings);
+            forall |k: int| 0 <= k && k < i ==> apart(meetings[k], start, end);
+        }
+        decreases { len(meetings) - i }
+    {
+        let m: Meeting = meetings[i];
+        if !m.cancelled && m.end > start && m.start < end {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}

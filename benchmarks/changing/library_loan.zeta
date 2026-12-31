@@ -1,0 +1,63 @@
+// Lend a book. 0 = done, 1 = somebody else has it, 2 = the reader owes 10.00 or more, 3 = the reader has too many books.
+// Children can have 5 books for 28 days, adults 20 books for 14 days. Without a loan nothing changes.
+
+struct Book {
+    lent: bool,
+    due: i64,
+    loans: i64,
+}
+
+struct Reader {
+    books: i64,
+    owes: i64,
+    child: bool,
+}
+
+spec fn full(r: Reader) -> bool {
+    if r.child { r.books >= 5 } else { r.books >= 20 }
+}
+
+fn lend(mut b: Book, mut r: Reader, today: i64) -> u32
+    requires {
+        b.loans >= 0;
+        b.loans <= 100000;
+        r.books >= 0;
+        r.books <= 20;
+        r.owes >= 0;
+        r.owes <= 1000000;
+        today >= 0;
+        today <= 100000;
+    }
+    ensures {
+        result <= 3;
+        (result == 1) == old(b.lent);
+        (result == 2) == (!old(b.lent) && old(r.owes) >= 1000);
+        (result == 3) == (!old(b.lent) && old(r.owes) < 1000 && full(old(r)));
+        result == 0 ==> b.lent && b.due == today + (if old(r.child) { 28 } else { 14 });
+        result == 0 ==> b.loans == old(b.loans) + 1 && r.books == old(r.books) + 1;
+        result != 0 ==> b == old(b) && r.books == old(r.books);
+        r.owes == old(r.owes);
+        r.child == old(r.child);
+    }
+{
+    if b.lent {
+        return 1;
+    }
+    if r.owes >= 1000 {
+        return 2;
+    }
+    let mut most: i64 = 20;
+    let mut days: i64 = 14;
+    if r.child {
+        most = 5;
+        days = 28;
+    }
+    if r.books >= most {
+        return 3;
+    }
+    b.lent = true;
+    b.due = today + days;
+    b.loans = b.loans + 1;
+    r.books = r.books + 1;
+    return 0;
+}

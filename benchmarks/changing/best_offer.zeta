@@ -1,0 +1,43 @@
+// Which offer wins? The highest one of at least `minimum`, and the earliest of several equal ones. -1 if there is none.
+
+fn best_offer(offers: Array<i64>, minimum: i64) -> i64
+    requires {
+        len(offers) <= 30;
+        minimum >= 1;
+        forall |k: int| 0 <= k && k < len(offers) ==> offers[k] >= 0;
+    }
+    ensures {
+        result >= -1;
+        result < len(offers);
+        result == -1 ==> (forall |k: int| 0 <= k && k < len(offers) ==> offers[k] < minimum);
+        result >= 0 ==> offers[result] >= minimum;
+        result >= 0 ==> (forall |k: int| 0 <= k && k < len(offers) ==> offers[k] <= offers[result]);
+        result >= 0 ==> (forall |k: int| 0 <= k && k < result ==> offers[k] < offers[result]);
+    }
+{
+    let mut best: i64 = -1;
+    let mut i: i64 = 0;
+    while i < len(offers) as i64
+        invariant {
+            i >= 0;
+            i <= len(offers);
+            best >= -1;
+            best < i;
+            best == -1 ==> (forall |k: int| 0 <= k && k < i ==> offers[k] < minimum);
+            best >= 0 ==> offers[best] >= minimum;
+            best >= 0 ==> (forall |k: int| 0 <= k && k < i ==> offers[k] <= offers[best]);
+            best >= 0 ==> (forall |k: int| 0 <= k && k < best ==> offers[k] < offers[best]);
+        }
+        decreases { len(offers) - i }
+    {
+        if best == -1 {
+            if offers[i] >= minimum {
+                best = i;
+            }
+        } else if offers[i] > offers[best] {
+            best = i;
+        }
+        i = i + 1;
+    }
+    return best;
+}

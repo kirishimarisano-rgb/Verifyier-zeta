@@ -6,23 +6,26 @@ what is wanted. The question is who notices:
   v0.2    zeta audit, the deep plugins, the golden cases, and the existing implementation failing to verify
   review  zeta review ask for the BROKEN contract, answered as the ORIGINAL demands, and then zeta review check
 
-Four sets of errors are used, because a tool that only finds the errors it was built for proves little:
+Five sets of errors are used, because a tool that only finds the errors it was built for proves little:
 
-  near      the near misses of zeta.mutate, from which the review itself is built
-  heldout   random errors from operators that zeta.mutate does not have, one third of them at two places at once
-  business  misunderstandings written by hand (business_errors.json)
-  forgotten the author never thought of one field or parameter: every condition about it is gone
+  near        the near misses of zeta.mutate, from which the review itself is built
+  heldout     random errors from operators that zeta.mutate does not have, one third of them at two places at once
+  business    misunderstandings written by hand (business_errors.json)
+  forgotten   the author never thought of one field or parameter: every condition about it is gone
+  consistent  the author believes something wrong and writes it in every place, so nothing looks odd
 
 The simulated person knows what is wanted and nothing else. "Harmless" are contracts that are stricter than the original:
 whoever keeps them also keeps the original.
 
     python benchmarks/contract_errors.py                    a sample, about one minute
     python benchmarks/contract_errors.py --full -o out.json everything (about an hour on 12 cores)
-    python benchmarks/contract_errors.py --group sealed     other contracts, which the review was not developed with
+    python benchmarks/contract_errors.py --group changing   other contracts, which the review was not developed with
 
 The contracts in unseen/ were written when the review was finished and showed one more gap, which was closed. Those in fresh/
 were written before that and not looked at until the end. They showed a forgotten exception, which is why there are
-exception_mutants now. Those in sealed/ were written after that. For an honest number, write new ones.
+exception_mutants now. Those in sealed/ were written after that and showed two gaps, and those in changing/ after those were
+closed: they are about data that changes, lists and several people. They showed rules that forgot something which is counted
+anyway, which is why the review asks what can change the answer. For an honest number, write new ones.
 """
 
 from __future__ import annotations
@@ -30,6 +33,7 @@ from __future__ import annotations
 import argparse
 import copy
 import dataclasses
+import itertools
 import json
 import multiprocessing
 import os
@@ -38,7 +42,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Any, Iterator, Optional
+from typing import Any, Callable, Iterator, Optional
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
@@ -61,11 +65,12 @@ from zeta.ast_nodes import (  # noqa: E402
     StructDecl,
     UnaryOp,
     VarExpr,
+    types_equal,
 )
 from zeta.auditor import audit_program  # noqa: E402
 from zeta.cases import load_cases  # noqa: E402
 from zeta.contract_checks import ambiguity_check, frame_check, golden_cases  # noqa: E402
-from zeta.mutate import _finish, amount_mutants, contract_items, edit_mutants, gap_mutants, inner_gap_mutants, replace_at, walk, with_clause, _parts  # noqa: E402
+from zeta.mutate import _finish, amount_mutants, children, contract_items, edit_mutants, gap_mutants, inner_gap_mutants, replace_at, walk, with_clause, _parts  # noqa: E402
 from zeta.parser import parse_source  # noqa: E402
 from zeta.plugins import Budget, PluginContext  # noqa: E402
 from zeta.pretty import format_expr  # noqa: E402
@@ -75,7 +80,7 @@ from zeta.typecheck import TypeCheckError, typecheck_program  # noqa: E402
 from zeta.verifier import verify_program  # noqa: E402
 
 EXAMPLES = ("bank_transfer", "binary_search", "rbac_state_machine", "ring_buffer", "order_settlement")
-GROUPS = {"examples": EXAMPLES, **{g: tuple(sorted(p.stem for p in (ROOT / "benchmarks" / g).glob("*.zeta"))) for g in ("unseen", "fresh", "sealed")}}
+GROUPS = {"examples": EXAMPLES, **{g: tuple(sorted(p.stem for p in (ROOT / "benchmarks" / g).glob("*.zeta"))) for g in ("unseen", "fresh", "sealed", "changing")}}
 Error = tuple[str, str, list[Item]]  # (set, description, broken contract)
 
 
@@ -205,6 +210,56 @@ def forgotten_errors(items: list[Item]) -> Iterator[Error]:
             yield "forgotten", f"{name} forgotten in {items[where[0]].name if len(where) == 1 else 'all of it'}", changed
 
 
+def rewrite(e: Expr, change: Callable[[Expr], Optional[Expr]]) -> Expr:
+    """`change` applied everywhere, from the inside out."""
+    for step, child in list(children(e)):
+        new = rewrite(child, change)
+        if new is not child:
+            e = replace_at(e, (step,), new)
+    return change(e) or e
+
+
+def consistent_errors(items: list[Item]) -> Iterator[Error]:
+    """A number, the edge of a comparison or the meaning of a field, wrong in the same way wherever it is written (at least twice)."""
+    def plain(e: Expr) -> str:  # helpers and clauses write the same thing about different names
+        return format_expr(e).replace("old(", "(")
+
+    clauses = [(i, part, pos, c) for i, it in enumerate(items) for part, pos, c in _parts(it)]
+    nodes = [n for _, _, _, c in clauses for _, n, _, _ in walk(c)]
+    strict = {"<": "<=", "<=": "<", ">": ">=", ">=": ">"}
+    changes: list[tuple[str, Callable[[Expr], Optional[Expr]]]] = []
+    for v in sorted({n.value for n in nodes if isinstance(n, IntLit)}):
+        for w in sorted({v + 1, max(0, v - 1), v * 2, v * 10} - {v}):
+            changes.append((f"{v} is {w}", lambda e, v=v, w=w: IntLit(w, e.span) if isinstance(e, IntLit) and e.value == v else None))
+    for text in sorted({plain(n) for n in nodes if isinstance(n, BinOp) and n.op in strict}):
+        changes.append((f"the edge of {text}", lambda e, text=text: dataclasses.replace(e, op=strict[e.op]) if isinstance(e, BinOp) and e.op in strict and plain(e) == text else None))
+    for item in items:
+        named = [(f.name, f.type_ann) for f in item.fields] if isinstance(item, StructDecl) else [(p.name, p.type_ann) for p in item.params] if isinstance(item, FnDecl) else []
+        for (a, t), (b, u) in itertools.combinations(named, 2):
+            swap = {a: b, b: a}
+            if types_equal(t, u):
+                changes.append((f"{a} and {b} are mixed up", (lambda e, s=swap: dataclasses.replace(e, field=s[e.field]) if isinstance(e, FieldExpr) and e.field in s else None)
+                                if isinstance(item, StructDecl) else (lambda e, s=swap: dataclasses.replace(e, name=s[e.name]) if isinstance(e, VarExpr) and e.name in s else None)))
+    for text, change in changes:
+        changed, places = list(items), 0
+
+        def counted(e: Expr) -> Optional[Expr]:
+            nonlocal places
+            new = change(e)
+            places += new is not None
+            return new
+
+        for i, part, pos, clause in clauses:
+            if (new := rewrite(clause, counted)) is not clause:
+                changed = with_clause(changed, i, part, pos, copy.deepcopy(new))
+        try:
+            typecheck_program(Program(changed))
+        except TypeCheckError:
+            continue
+        if places >= 2:
+            yield "consistent", f"{text}, in {places} places", changed
+
+
 def business_errors(name: str) -> Iterator[Error]:
     source = source_of(name, ".zeta.spec")
     for entry in json.loads((Path(__file__).parent / "business_errors.json").read_text(encoding="utf-8")):
@@ -323,7 +378,7 @@ def isolated(job: tuple[str, str, str, list[Item], frozenset[str]], limit_s: int
 def summary(rows: list[dict[str, Any]]) -> str:
     lines = ["| set | contract | wrong contracts | noticed by v0.2 | noticed only by the old implementation | silent in v0.2 | an answer contradicts it | only left open | silent with review | of these harmless | questions (median) |",
              "|---|---|---|---|---|---|---|---|---|---|---|"]
-    groups = sorted({(r["set"], r["example"]) for r in rows}, key=lambda g: (("near", "heldout", "business", "forgotten").index(g[0]), sum(GROUPS.values(), ()).index(g[1])))
+    groups = sorted({(r["set"], r["example"]) for r in rows}, key=lambda g: (("near", "heldout", "business", "forgotten", "consistent").index(g[0]), sum(GROUPS.values(), ()).index(g[1])))
     for group in [*groups, *((s, "all") for s in dict.fromkeys(g[0] for g in groups))]:
         mine = [r for r in rows if r["set"] == group[0] and group[1] in ("all", r["example"]) and r["relation"] in ("wrong", "safe")]
         early = [r for r in mine if set(r["v02"]) - {"old implementation"}]
@@ -356,7 +411,7 @@ def main() -> int:
         items = contract_items(read(name, ".zeta.spec"))
         useless = frozenset(k for k, v in v02_checks(name, items).items() if v)  # a check that rejects the original says nothing
         for group, errors in (("near", list(near_errors(items))), ("heldout", heldout_errors(items, args.heldout if args.full else args.sample, 20261230 + args.seed)),
-                              ("business", list(business_errors(name))), ("forgotten", list(forgotten_errors(items)))):
+                              ("business", list(business_errors(name))), ("forgotten", list(forgotten_errors(items))), ("consistent", list(consistent_errors(items)))):
             if group in args.sets:
                 if not args.full and group != "business":
                     errors = random.Random(args.seed).sample(errors, min(args.sample, len(errors)))

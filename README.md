@@ -184,7 +184,7 @@ src/zeta/
 docs/            # zeta-lang.md: language cheat sheet, executed by the tests
 examples/        # 5 verified specs, lockfiles, and implementations; golden cases for order_settlement
 benchmarks/      # Reproducible experiments: wrong contracts, attacks, random programs, broken tools, missing defences, speed
-  unseen/, fresh/, sealed/  # Contracts from other fields. PROGRESS_V03.md has the first result with each, before anything was improved with it
+  unseen/, fresh/, sealed/, changing/  # Contracts from other fields. PROGRESS_V03.md has the first result with each, before anything was improved with it
 prompts/         # Role prompts: spec interviewer, implementer, security auditor
-tests/           # 1156 pytest tests (functional, bug-injection, rustc execution, red-team, plugins)
+tests/           # 1185 pytest tests (functional, bug-injection, rustc execution, red-team, plugins)
 ```

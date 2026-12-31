@@ -1,0 +1,60 @@
+// Two people swap their shifts. 0 = done, 1 = not allowed. Both have to agree, nobody may work more than 48 hours a week, and
+// a night shift needs somebody of at least 18 years who has had the training. If it is not allowed, nothing changes.
+
+struct Worker {
+    age: i64,
+    trained: bool,
+    hours: i64,
+    shift_hours: i64,
+    night: bool,
+    agrees: bool,
+}
+
+spec fn can_take(w: Worker, other: Worker) -> bool {
+    w.agrees && w.hours - w.shift_hours + other.shift_hours <= 48 && (!other.night || w.age >= 18 && w.trained)
+}
+
+spec fn valid(w: Worker) -> bool {
+    w.age >= 15 && w.age <= 99 && w.shift_hours >= 1 && w.shift_hours <= 12 && w.hours >= w.shift_hours && w.hours <= 48
+}
+
+fn swap(mut a: Worker, mut b: Worker) -> u32
+    requires {
+        valid(a);
+        valid(b);
+    }
+    ensures {
+        result == (if can_take(old(a), old(b)) && can_take(old(b), old(a)) { 0 } else { 1 });
+        result == 0 ==> a.shift_hours == old(b.shift_hours) && b.shift_hours == old(a.shift_hours);
+        result == 0 ==> a.night == old(b.night) && b.night == old(a.night);
+        result == 0 ==> a.hours == old(a.hours) - old(a.shift_hours) + old(b.shift_hours);
+        result == 0 ==> b.hours == old(b.hours) - old(b.shift_hours) + old(a.shift_hours);
+        result == 1 ==> a == old(a) && b == old(b);
+        a.age == old(a.age) && a.trained == old(a.trained) && a.agrees == old(a.agrees);
+        b.age == old(b.age) && b.trained == old(b.trained) && b.agrees == old(b.agrees);
+    }
+{
+    if !a.agrees || !b.agrees {
+        return 1;
+    }
+    let a_hours: i64 = a.hours - a.shift_hours + b.shift_hours;
+    let b_hours: i64 = b.hours - b.shift_hours + a.shift_hours;
+    if a_hours > 48 || b_hours > 48 {
+        return 1;
+    }
+    if b.night && (a.age < 18 || !a.trained) {
+        return 1;
+    }
+    if a.night && (b.age < 18 || !b.trained) {
+        return 1;
+    }
+    let hours: i64 = a.shift_hours;
+    let night: bool = a.night;
+    a.shift_hours = b.shift_hours;
+    a.night = b.night;
+    a.hours = a_hours;
+    b.shift_hours = hours;
+    b.night = night;
+    b.hours = b_hours;
+    return 0;
+}

@@ -26,6 +26,11 @@ whether the data is valid?" Without it nobody notices that "country 3 only up to
 every amount is fine, only not together. An input takes part if one of its values is fine in one situation and refused in
 another one, where a different value would be fine. The solver finds two such situations or proves that there are none.
 
+A third question is only for functions that answer something and change data as well: "Which of these can change the
+answer?" Whoever lends a book counts it, so the number of books matters in any case, also if the contract forgot that nobody
+can have more than 20. Here YES is right as well if a clause about nothing but the answer says so when it is read alone, or if
+nothing can be compared. It is not asked if the contract permits several answers, because then there is no "the answer".
+
 Whatever the solver cannot settle is reported as undecided, never as agreement.
 """
 
@@ -38,7 +43,7 @@ import z3
 
 from zeta.ast_nodes import ArrayType, BinOp, CallExpr, Expr, FieldExpr, FnDecl, IndexExpr, OldExpr, QuantifierExpr, SpecFnDecl, TypeNode, VarExpr
 from zeta.contract_checks import ContractModel, Leaf, Outcome, Typed, differ
-from zeta.mutate import children
+from zeta.mutate import children, walk
 
 if TYPE_CHECKING:
     from zeta.scenes import Explorer
@@ -197,6 +202,13 @@ def _any(answers: Iterable[Optional[bool]]) -> Optional[bool]:
     return result
 
 
+def _only_answer(clause: Expr, fn: FnDecl) -> bool:
+    """The clause speaks about the result and not about what happens to the data."""
+    changed = {p.name for p in fn.params if p.mutable}
+    names = [(node.name, old) for _, node, old, _ in walk(clause) if isinstance(node, VarExpr)]
+    return any(name == "result" for name, _ in names) and not any(name in changed and not old for name, old in names)
+
+
 class Influence:
     """Answers for one contract, remembered per input."""
 
@@ -246,6 +258,50 @@ class Influence:
             self._known[key] = self._exists(model, *self.pairs(model, path, what))
         return self._known[key]
 
+    def one_answer(self, function: str) -> Optional[bool]:
+        """Is there at most one right answer to every acceptable input, whatever happens to the data?"""
+        return _not(self._different_answers(function, None))
+
+    def decides(self, function: str, path: Path) -> Optional[bool]:
+        """Can the answer be another one if only this input is different?"""
+        seen = self.mentions(function)
+        return self._different_answers(function, path) if path in seen.ensures | seen.copied else False
+
+    def answers(self, model: ContractModel, path: Optional[Path], clauses: list[Expr]) -> tuple[Typed, list[z3.BoolRef]]:
+        """Two acceptable situations that differ only at `path`, or not at all, with different answers that these ensures
+        clauses permit."""
+        other, variables, claims = model.inputs, model.typed(model.inputs), [model.requires]
+        if path is not None:
+            _, _, other, variables, apart = self._twins(model, path)
+            claims += [apart, *(model.clause(r, other, other) for r in model.fn.requires)]
+        one, two = model.outcome("a"), model.outcome("b")
+        claims.append(differ(self.explorer.reg, one["result"], two["result"], model.output_types["result"]))
+        claims += [model.clause(e, {**inputs, **outcome}, inputs) for inputs, outcome in ((model.inputs, one), (other, two)) for e in clauses]
+        return [*variables, *model.typed(one), *model.typed(two)], claims
+
+    def _different_answers(self, function: str, path: Optional[Path]) -> Optional[bool]:
+        key = (function, path or (), "answer")
+        if key not in self._known:
+            model = self.explorer.models[function]
+            # What cannot be found with fewer promises cannot be found with all of them, and that is often much easier to prove.
+            few = [e for e in model.fn.ensures if _only_answer(e, model.fn)]
+            variables, claims = self.answers(model, path, few)
+            never = bool(few) and self.explorer._impossible(variables, *claims)
+            self._known[key] = False if never else self._exists(model, *self.answers(model, path, model.fn.ensures))
+        return self._known[key]
+
+    def agrees_about_answer(self, function: str, path: Path, says: bool) -> Optional[bool]:
+        """Is it true of the contract that this input can change the answer, or that it cannot? None if that could not be determined."""
+        seen, model = self.mentions(function), self.explorer.models[function]
+        if not says:
+            return _not(self.decides(function, path))
+        ways = [lambda: self.decides(function, path)]
+        if path in seen.ensures:
+            ways += [lambda i=i: self.exists(i, function, path) for i, clause in enumerate(model.fn.ensures) if _only_answer(clause, model.fn)]
+        if path in seen.requires:
+            ways.append(lambda: _not(self.exists("both", function, path)))
+        return _any(way() for way in ways)
+
     def compared(self, function: str, path: Path) -> Optional[bool]:
         """Does it depend on other inputs which values are acceptable here? None if the solver cannot tell."""
         if path not in self.mentions(function).compared:
@@ -264,6 +320,19 @@ class Influence:
         fine, refused = (z3.And(*[model.clause(r, env, env) for r in model.fn.requires]) for env in (elsewhere, mixed))
         return [*model.typed(model.inputs), *model.typed(elsewhere)], [model.requires, fine, z3.Not(refused)]
 
+    def _twins(self, model: ContractModel, path: Path) -> tuple[Leaf, z3.ExprRef, Outcome, Typed, z3.BoolRef]:
+        """Two inputs that differ only at `path`: the place, its other value, the second input, the variables of both, and
+        the claim that the two values are different."""
+        reg, place = self.explorer.reg, whole(path)
+        t = dict(self.explorer._leaves(model))[place]
+        leaf = Leaf(place[0], place[1:], t)
+        one, two = model.get(model.inputs, leaf), reg.fresh_const(reg.fresh_name("else"), t)
+        apart = differ(reg, one, two, t)
+        if place != path:
+            length = reg.array_sort_info(t).len_acc
+            apart = z3.And(apart, length(one) == length(two))
+        return leaf, two, model.replace(model.inputs, leaf, two), [*model.typed(model.inputs), (two, t)], apart
+
     def pairs(self, model: ContractModel, path: Path, what: str | int) -> tuple[Typed, list[z3.BoolRef]]:
         """Pairs of situations that differ only at `path`, as variables and claims.
 
@@ -271,16 +340,10 @@ class Influence:
         one that may not in the second, and this is still so if the two values are exchanged in what comes out.
         Otherwise the input only keeps its value. A number: the same for this ensures clause alone, in any situations.
         """
-        reg, place = self.explorer.reg, whole(path)
-        t = dict(self.explorer._leaves(model))[place]
-        leaf = Leaf(place[0], place[1:], t)
-        one, two = model.get(model.inputs, leaf), reg.fresh_const(reg.fresh_name("else"), t)
-        changed = model.replace(model.inputs, leaf, two)
+        reg = self.explorer.reg
+        leaf, two, changed, both, apart = self._twins(model, path)
+        one, t = model.get(model.inputs, leaf), leaf.type_ann
         accepted = z3.And(*[model.clause(r, changed, changed) for r in model.fn.requires])
-        apart, both = differ(reg, one, two, t), [*model.typed(model.inputs), (two, t)]
-        if place != path:
-            length = reg.array_sort_info(t).len_acc
-            apart = z3.And(apart, length(one) == length(two))
         if what == "both":
             return both, [apart, model.requires, accepted]
         if what == "valid":
@@ -312,7 +375,9 @@ class Influence:
             here = [(model.inputs[name], term) for name, term in self.explorer.constants(model, inputs).items()]
             if self.explorer._attempts(variables[len(here):], [z3.simplify(z3.substitute(c, *here)) for c in claims], [(0, 200)]) == z3.sat:
                 return True
-        return _not(self.explorer._never(variables, *claims))
+        found = _not(self.explorer._never(variables, *claims))
+        # With arrays of a given length there is nothing left to say about "every index". What is found is checked again.
+        return True if found is None and isinstance(self.explorer._find(variables, *claims), list) else found
 
     def _situations(self, model: ContractModel) -> Iterable[dict]:
         example = self.explorer.examples[model.fn.name]
