@@ -277,7 +277,9 @@ def test_a_question_that_is_not_borderline_does_not_count():
         harmless = replace(question, inputs={"age": 50, "zone": 1, "day": 30})
         # Everybody of 18 is refused in zone 3 anyway, so "never" is a true answer that says nothing about other rules.
         refused = replace(question, inputs={"age": 18, "zone": 3, "day": 365})
-        for bad in ([], [harmless], [refused], [replace(question, values=question.values[:-1])] if question.values else [replace(question, values=[17, 18, 19])]):
+        # Both limits are missed by one. That is borderline too, but "never" is the true answer again.
+        missed = replace(question, inputs={**question.inputs, "age": 17, "day": 366})
+        for bad in ([], [harmless], [refused], [missed], [replace(question, values=question.values[:-1])] if question.values else [replace(question, values=[17, 18, 19])]):
             found = findings([*others, *bad])
             assert {f.rule for f in found} == {"REVIEW_INCOMPLETE", "REVIEW_TOO_FEW"} and any(
                 f"the values of {question.path[0]} for which enter(" in f.message for f in found), (question, bad)

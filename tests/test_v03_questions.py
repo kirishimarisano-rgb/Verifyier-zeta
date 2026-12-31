@@ -653,6 +653,22 @@ def test_a_doubt_about_ranges_stays_a_doubt(monkeypatch):
             call(door("g.age >= 18 && day <= 100").edges)
 
 
+def test_one_doubt_about_borderline_cases_stays_a_doubt(monkeypatch):
+    """If the solver gives up at one limit, the situations found so far must not be taken for all of them."""
+    rule, never, asked, doubts = "g.vip && g.age >= 16 || !g.vip && g.age >= 21 && day <= 100", Explorer._never, [], []
+    monkeypatch.setattr(Explorer, "_never", lambda self, *a: asked.append(1) or never(self, *a))
+    complete = door(rule).edges.corners("open")
+    assert len(complete) == 2
+    for unknown in range(1, len(asked) + 1):
+        count = iter(range(1, 1000))
+        monkeypatch.setattr(Explorer, "_never", lambda self, *a, count=count: None if next(count) == unknown else never(self, *a))
+        try:
+            assert door(rule).edges.corners("open") == complete, unknown
+        except Undecided as exc:
+            doubts.append(str(exc))
+    assert sum("can only just" in doubt for doubt in doubts) >= 2
+
+
 def test_a_doubt_about_exceptions_stays_a_doubt(monkeypatch):
     """40 is always refused. If the solver gave up here, the range would seem to have no exception."""
     rule, attempts = "g.age >= 18 && g.age != 40", Explorer._attempts

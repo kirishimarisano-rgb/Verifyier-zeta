@@ -114,6 +114,20 @@ def test_answers_about_one_result_say_nothing_about_another(program, needed):
         assert question.to_dict() in [q.to_dict() for q, _ in explorer.edges.missing(name, others)], describe(question)
 
 
+def test_a_borderline_case_of_another_result_does_not_count():
+    """101 and 51 miss both limits by one. That is borderline for a 2 as well, but which amounts give a 1 there says nothing about 2."""
+    explorer = Explorer(contract_items(load(text="""fn f(amount: i64, score: i64, closed: bool) -> u32 requires { amount >= 0; score >= 0; }
+        ensures { result == (if closed { 0 } else { if amount <= 100 && score <= 50 { 2 } else { 1 } }); };""")))
+    asked = list(explorer.edges.missing("f", []))
+    (wanted,) = [q for q, _ in asked if isinstance(q, Span) and q.aim == 2 and q.path == ("amount",) and q.inputs]
+    assert wanted.inputs == {"amount": 100, "score": 50, "closed": False}
+    missed = {"amount": 101, "score": 51, "closed": False}
+    assert explorer.edges.met("f", wanted.inputs, 2) <= explorer.edges.met("f", missed, 2)
+    other = replace(wanted, inputs=missed, aim=1)
+    facts = [f for q, a in asked if q is not wanted for f in facts_of(q, a)] + facts_of(other, explorer.reply(other))
+    assert wanted.to_dict() in [q.to_dict() for q, _ in explorer.edges.missing("f", facts)]
+
+
 def test_a_case_with_another_result_confirms_nothing():
     explorer = Explorer(contract_items(load(text="fn f(vip: bool) -> u32 ensures { result == (if vip { 2 } else { 1 }); };")))
     (aim,), yes = explorer.edges.aims("f"), {"vip": True}
@@ -124,6 +138,20 @@ def test_a_case_with_another_result_confirms_nothing():
         return [q.inputs for q, _ in explorer.edges.missing("f", known) if isinstance(q, Case)]
 
     assert cases(other) == [wanted] and cases(wanted) == []
+
+
+def test_the_same_limits_with_another_result_confirm_nothing():
+    """A member with an empty basket gets a 0. That does not show anybody what a member gets otherwise."""
+    explorer = Explorer(contract_items(load(text="""fn f(vip: bool, basket: Array<i64>) -> u32
+        ensures { result == (if len(basket) == 0 { 0 } else { if vip { 2 } else { 1 } }); };""")))
+    aims, empty = [a for a in explorer.edges.aims("f") if a], []
+    assert aims
+    for aim in aims:
+        vip = aim == 2
+        question, answer = explorer.ask("f", {"vip": vip, "basket": empty})
+        assert isinstance(question, Case) and answer.outcome == {"result": 0}
+        asked = [(q.inputs["vip"], a.outcome["result"]) for q, a in explorer.edges.missing("f", facts_of(question, answer)) if isinstance(q, Case)]
+        assert (vip, aim) in asked
 
 
 def test_an_answer_that_is_wrong_by_one():
