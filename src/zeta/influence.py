@@ -10,6 +10,9 @@ certain that this contract never looks at the age. For each input there are thre
   NOTHING it makes no difference.
 
 RESULT and VALID are kept apart because a contract can check that an action is one of the known ones and then ignore it.
+An array is asked about twice: as a whole, and what is in it if the number of items stays the same. "Somebody has the
+right skill" and "somebody is there" differ only in the second answer.
+
 An input that only keeps its own value afterwards (`a.age == old(a.age)`), or is overwritten whatever it was, makes no
 difference. Where people cannot be expected to see it the way the contract does, more than one answer is right:
   - the input is only copied somewhere else (`result.id == id`): RESULT is as good as the others,
@@ -33,7 +36,7 @@ from typing import TYPE_CHECKING, Iterable, Optional
 
 import z3
 
-from zeta.ast_nodes import BinOp, CallExpr, Expr, FieldExpr, FnDecl, IndexExpr, OldExpr, QuantifierExpr, SpecFnDecl, VarExpr
+from zeta.ast_nodes import ArrayType, BinOp, CallExpr, Expr, FieldExpr, FnDecl, IndexExpr, OldExpr, QuantifierExpr, SpecFnDecl, TypeNode, VarExpr
 from zeta.contract_checks import ContractModel, Leaf, Outcome, Typed, differ
 from zeta.mutate import children
 
@@ -44,6 +47,19 @@ RESULT, VALID, NOTHING = "result", "valid", "nothing"
 Path = tuple[str, ...]
 Place = tuple[str, Path]  # ("in" or "out", path): the value before the call, or after it
 _LENGTH, _ELEMENT = "#", "[]"  # further steps of a path into an array: its length says nothing about its elements
+
+
+def aspects(leaves: Iterable[tuple[Path, TypeNode]]) -> list[Path]:
+    """What people are asked about: every input, and for an array also what is in it, apart from how many items there are."""
+    return [p for path, t in leaves for p in ([path, (*path, _ELEMENT)] if isinstance(t, ArrayType) else [path])]
+
+
+def whole(path: Path) -> Path:
+    return path[:-1] if path[-1] == _ELEMENT else path
+
+
+def named(path: Path) -> str:
+    return f"the items in {'.'.join(whole(path))}" if path[-1] == _ELEMENT else ".".join(path)
 
 
 # ---------------------------------------------------------------------------
@@ -73,7 +89,7 @@ class _Reader:
             self.into = set()
             self.visit(clause, before)
             self.found.requires |= self.into
-            self.found.compared |= self.into if len(self.into) > 1 else set()
+            self.found.compared |= self.into if len({whole(p) for p in self.into}) > 1 else set()
         self.into = self.found.ensures
         for clause in fn.ensures:
             self.visit(clause, after)
@@ -192,7 +208,7 @@ class Influence:
     def mentions(self, function: str) -> Mentions:
         if function not in self._mentions:
             model = self.explorer.models[function]
-            self._mentions[function] = _Reader(model.fn, model.spec_fns, [path for path, _ in self.explorer._leaves(model)]).found
+            self._mentions[function] = _Reader(model.fn, model.spec_fns, aspects(self.explorer._leaves(model))).found
         return self._mentions[function]
 
     def agrees(self, function: str, path: Path, says: str) -> Optional[bool]:
@@ -255,12 +271,16 @@ class Influence:
         one that may not in the second, and this is still so if the two values are exchanged in what comes out.
         Otherwise the input only keeps its value. A number: the same for this ensures clause alone, in any situations.
         """
-        reg, t = self.explorer.reg, dict(self.explorer._leaves(model))[path]
-        leaf = Leaf(path[0], path[1:], t)
+        reg, place = self.explorer.reg, whole(path)
+        t = dict(self.explorer._leaves(model))[place]
+        leaf = Leaf(place[0], place[1:], t)
         one, two = model.get(model.inputs, leaf), reg.fresh_const(reg.fresh_name("else"), t)
         changed = model.replace(model.inputs, leaf, two)
         accepted = z3.And(*[model.clause(r, changed, changed) for r in model.fn.requires])
         apart, both = differ(reg, one, two, t), [*model.typed(model.inputs), (two, t)]
+        if place != path:
+            length = reg.array_sort_info(t).len_acc
+            apart = z3.And(apart, length(one) == length(two))
         if what == "both":
             return both, [apart, model.requires, accepted]
         if what == "valid":

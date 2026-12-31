@@ -584,6 +584,19 @@ def test_every_limit_is_shown_where_it_only_just_holds():
         assert question.to_dict() in [q.to_dict() for q, _ in explorer.edges.missing("open", rest)]
 
 
+@pytest.mark.parametrize("rule, forgotten", [
+    ("g.age >= 18 && (g.age <= 60 || !g.vip && g.age <= 68) && (g.vip || day >= 56)", "g.age >= 18 && g.age <= 68 && (g.vip || day >= 56)"),
+    ("g.age >= 18 && (g.age <= 60 || kind != 2 && g.age <= 68) && (kind == 2 || day >= 56)", "g.age >= 18 && g.age <= 68 && (kind == 2 || day >= 56)"),
+])
+def test_each_kind_of_person_is_shown_at_every_limit(rule, forgotten):
+    """A real miss: 60 is the limit for some, but the only person of 68 on the page was somebody for whom 68 is right."""
+    person, wrong = door(rule), door(forgotten)
+    asked = list(wrong.edges.missing("open", []))
+    facts = [f for q, _ in asked for f in scenes.facts_of(q, person.reply(q))]
+    assert any(wrong.agrees(f) is False for f in facts)
+    assert not list(wrong.edges.missing("open", [f for q, a in asked for f in scenes.facts_of(q, a)]))
+
+
 def test_what_is_never_refused_is_not_asked_about():
     explorer = door("(g.age >= 18 || g.vip) && day <= 100")
     asked = [q.path for q, _ in explorer.edges.missing("open", []) if isinstance(q, scenes.Span) and not q.inputs]

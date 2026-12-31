@@ -10,7 +10,7 @@ from typing import Any
 from zeta.anticheat import check_forbidden
 from zeta.ast_nodes import FnDecl, Program
 from zeta.cases import load_cases
-from zeta.influence import RESULT
+from zeta.influence import RESULT, named
 from zeta.keys import Signer, load_signers, new_key
 from zeta.parser import parse_source, read_source
 from zeta.registry import PluginConfigError, ReviewError
@@ -168,7 +168,7 @@ def repair(args: argparse.Namespace) -> Reply:
     if not result.repairs:
         lines.append("  No version with few changes agrees with every answer" + ("" if result.finished else " (the time ran out; raise --timeout-ms)")
                      + ". Either more is wrong, or the answers contradict each other")
-        unused = sorted({f"{f.function}: {'.'.join(f.path)}" for g in result.disagreeing if isinstance(g.question, Matters) and g.answer is not None
+        unused = sorted({f"{f.function}: {named(f.path)}" for g in result.disagreeing if isinstance(g.question, Matters) and g.answer is not None
                          for f in facts_of(g.question, g.answer) if f.says == RESULT and result.explorer.agrees(f) is False})
         if unused:
             payload["unused"] = unused

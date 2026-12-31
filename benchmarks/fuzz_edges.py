@@ -28,7 +28,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
 from zeta.contract_checks import Leaf  # noqa: E402
-from zeta.edges import Edges  # noqa: E402
+from zeta.edges import Edges, z3  # noqa: E402
 from zeta.interp import Undecided  # noqa: E402
 from zeta.mutate import contract_items  # noqa: E402
 from zeta.parser import parse_source  # noqa: E402
@@ -250,7 +250,7 @@ def _damage(kind: str) -> None:
         Edges._first = staticmethod(lambda no, x, inside, gaps, start: None if inside or gaps else first(no, x, inside, gaps, start))  # type: ignore[method-assign]
     elif kind == "one limit is overlooked":
         limits = Edges.limits
-        Edges.limits = lambda self, function, aim=None: limits(self, function, aim)[1:]  # type: ignore[method-assign]
+        Edges.limits = lambda self, function, aim=None: [z3.BoolVal(False), *limits(self, function, aim)[1:]]  # type: ignore[method-assign]
     elif kind == "both answers count as yes":
         on_line = Edges._on_line
 

@@ -65,6 +65,7 @@ class Edges:
         self.explorer = explorer
         self._aims: dict[str, list[Aim]] = {}
         self._limits: dict[tuple[str, Aim], list[z3.BoolRef]] = {}
+        self._kinds: dict[tuple[str, Aim], range] = {}
         self._conditions: dict[str, list[z3.BoolRef]] = {}
         self._corners: dict[tuple[str, Aim], list[Env]] = {}
         self._lines: dict[str, Optional[Answer]] = {}
@@ -157,7 +158,20 @@ class Edges:
         if aim is not None:  # codes are described in many ways; the promises must not allow this result without the comparison
             conditions = [z3.substitute(model.ensures(post), (post["result"], z3.IntVal(aim)))]
         visit(model.ensures(post))
+        self._kinds[function, aim] = range(len(found), len(found) + len(kinds := self._values(function, aim)))
+        found += kinds
         self._limits[function, aim] = found
+        return found
+
+    def _values(self, function: str, aim: Aim) -> list[z3.BoolRef]:
+        """"It is a member", "it is no member", "it is of kind 2": one claim for each value of a flag or code that the promises
+        look at. For a function with several results only flags, since every result has borderline cases of its own."""
+        ex, model = self.explorer, self.explorer.models[function]
+        used, codes, found = ex.influence.mentions(function).ensures, ex.codes(function), []
+        for path, t in ex._leaves(model):
+            if path in used and (is_bool_type(t) or aim is None and path in codes) and ex.influence.changes(function, path) is not False:
+                value = model.get(model.inputs, Leaf(path[0], path[1:], t))
+                found += [value, z3.Not(value)] if is_bool_type(t) else [value == v for v in codes[path]]
         return found
 
     def corners(self, function: str, aim: Aim = None) -> list[Env]:
@@ -169,9 +183,11 @@ class Edges:
                 return self._corners.setdefault((function, aim), [])
             limits, post = self.limits(function, aim), model.after
             variables = [*model.typed(model.inputs), *model.typed(post)]
-            yes, found, left = [model.requires, model.ensures(post), _hits(post, aim)], [], list(range(len(limits)))
+            yes, found, kinds = [model.requires, model.ensures(post), _hits(post, aim)], [], self._kinds[function, aim]
+            # Everything can be borderline for people of one kind only, and the rule that is missing may be about the others.
+            left = [[k, i] for k in kinds for i in range(kinds.start)] + [[i] for i in range(len(limits))]
             while left or not found:
-                held = left[:1]
+                held = left[0] if left else []
                 left = left[1:]
                 never = ex._never(variables, *yes, *(limits[i] for i in held))
                 if never is None:
@@ -190,7 +206,8 @@ class Edges:
                 if not isinstance(inputs, list):
                     raise Undecided(f"Z3 finds no values with which {function} can only just {_named(aim)}")
                 found.append(dict(zip(model.inputs, inputs)))
-                left = [i for i in left if i not in self.met(function, found[-1], aim)]
+                met = self.met(function, found[-1], aim)
+                left = [goal for goal in left if not met.issuperset(goal)]
             self._corners[function, aim] = found
         return self._corners[function, aim]
 

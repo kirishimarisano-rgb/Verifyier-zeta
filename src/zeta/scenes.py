@@ -35,6 +35,7 @@ from zeta.ast_nodes import (
     CallExpr,
     Expr,
     FnDecl,
+    IntLit,
     Item,
     PrimitiveType,
     Program,
@@ -48,7 +49,7 @@ from zeta.ast_nodes import (
 )
 from zeta.contract_checks import ContractModel, Leaf, Outcome, Typed, ValueMismatch, differ, find, from_model, to_z3
 from zeta.edges import Edges, can_answer
-from zeta.influence import NOTHING, RESULT, VALID, Influence
+from zeta.influence import NOTHING, RESULT, VALID, Influence, aspects
 from zeta.instances import ground, limit_work
 from zeta.interp import Env, Interpreter, Undecided, Undefined, conforms, same
 from zeta.mutate import Mutant, amount_mutants, edge_mutants, edit_mutants, exception_mutants, gap_mutants, inner_gap_mutants, walk
@@ -58,6 +59,7 @@ from zeta.typecheck import typecheck_program
 from zeta.verifier import Z3TypeRegistry
 
 MAX_OPTIONS = 4
+MAX_ITEMS = 400  # nobody has to read them one by one: the page shows how many there are, and equal ones together
 MAX_CODES = 12  # a number that can only take this many values is treated as a code, such as the state of an order
 _FUEL = 200_000
 _VAST = 10**15  # nobody expects a limit up here; where a 64-bit number ends is a matter for the system, not for a reviewer
@@ -984,7 +986,23 @@ class Explorer:
                 for inputs, says in self._near_inputs(name):
                     if other.agrees(Fact("input", name, inputs, says)) is False:
                         return self._keep(name, inputs, mutant, other)
+            for name in users:  # "at most 100 items": such long arrays are easy to write down, and hard for the solver
+                for inputs in self._resized(name):
+                    says = self._accepts(name, inputs)
+                    if says is not None and other.agrees(Fact("input", name, inputs, says)) is False:
+                        return self._keep(name, inputs, mutant, other)
         return None
+
+    def _resized(self, function: str) -> Iterator[Env]:
+        """The typical example with one array as long as a number in the contract, or longer or shorter by one."""
+        example, model = self.examples[function], self.models[function]
+        clauses = [c for item in self.items for c in ([item.body] if isinstance(item, SpecFnDecl) else item.requires if isinstance(item, FnDecl) else [])]
+        said = {node.value for c in clauses for _, node, _, _ in walk(c) if isinstance(node, IntLit)}
+        sizes = sorted({n + d for n in said for d in (-1, 0, 1) if 0 <= n + d <= MAX_ITEMS})
+        for path, t in self._leaves(model) if example is not None else ():
+            if isinstance(t, ArrayType):
+                items = get(example, path) or [self._random(t.elem, random.Random(0))]
+                yield from (put(example, path, [*items[:size], *items[-1:] * (size - len(items))]) for size in sizes)
 
     def _known_inputs(self, function: str) -> list[Env]:
         return [q.inputs for q in self.questions if q.function == function and q.inputs.keys() == self.models[function].param_types.keys()]
@@ -1191,7 +1209,8 @@ class Explorer:
         """The inputs of a fn about which nobody was asked whether they matter, or whether they have to be compared. With one
         input there is nothing to ask."""
         model = self.models[function]
-        paths = [path for path, _ in self._leaves(model)]
+        leaves = self._leaves(model)
+        paths = aspects(leaves) if kind is Matters else [path for path, _ in leaves]
         known = {path for q in questions if isinstance(q, kind) and q.function == function for path in q.paths}
         return [path for path in paths if path not in known] if len(paths) > 1 and (model.output_types or kind is Compared) else []
 

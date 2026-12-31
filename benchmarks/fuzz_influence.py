@@ -32,7 +32,7 @@ from fuzz_prover import INTS, Skip, Writer, full, parsed  # noqa: E402
 from fuzz_same_meaning import guesses, verdicts  # noqa: E402
 from zeta import influence, scenes  # noqa: E402
 from zeta.ast_nodes import Program  # noqa: E402
-from zeta.influence import NOTHING, RESULT, VALID  # noqa: E402
+from zeta.influence import NOTHING, RESULT, VALID, whole  # noqa: E402
 from zeta.interp import EvalError, Interpreter, Undecided, conforms, same  # noqa: E402
 from zeta.lexer import LexError  # noqa: E402
 from zeta.mutate import contract_items  # noqa: E402
@@ -89,12 +89,13 @@ def judge(seed: int) -> dict[str, Any]:
     wrong, claims, pairs = [], Counter(), 0
     for path in explorer.unasked("f", [], Matters):
         groups: dict[str, list[dict[str, Any]]] = {}
-        for given in inputs:
-            groups.setdefault(json.dumps(put(given, path, None), sort_keys=True), []).append(given)
+        place = whole(path)
+        for given in inputs:  # what is in an array: the same number of items
+            groups.setdefault(json.dumps(put(given, place, None if place == path else len(get(given, place))), sort_keys=True), []).append(given)
         couples = [rng.sample(g, 2) for g in rng.sample(list(groups.values()), min(len(groups), 12)) if len(g) > 1]
         valid = outcome = both = None
         for a, b in couples:
-            here, there = get(a, path), get(b, path)
+            here, there = get(a, place), get(b, place)
             outcomes = [{n: guesses(t, base.structs, numbers, rng) for n, t in types.items()} for _ in range(12)]
             guess = {n: b[n] if n in b else guesses(t, base.structs, numbers, rng) for n, t in types.items()}
             for given in (a, b):  # what the clauses pass along
@@ -104,7 +105,7 @@ def judge(seed: int) -> dict[str, Any]:
             good = [o for o, v in zip(outcomes, verdicts(base, fn, a, outcomes)[1:]) if v is True][:2]
             outcomes += [{**o, n: v} for o in good for n in types for v in itertools.islice(variations(o[n]), 8) if conforms(v, types[n], base.structs)]
             # An input that keeps its own value makes no difference: then the outcome of the second one has its value there.
-            moved = [put(o, path, there if same(get(o, path), here) else here if same(get(o, path), there) else get(o, path))
+            moved = [put(o, place, there if same(get(o, place), here) else here if same(get(o, place), there) else get(o, place))
                      if path[0] in types else o for o in outcomes]
             one, same_there, moved_there = verdicts(base, fn, a, outcomes), verdicts(base, fn, b, outcomes), verdicts(base, fn, b, moved)
             pairs += 1
@@ -136,13 +137,15 @@ def judge(seed: int) -> dict[str, Any]:
                 claims["a difference without an example"] += 1
                 continue
             given, there, rest = dict(zip(model.inputs, shown)), shown[len(model.inputs)], shown[len(model.inputs) + 1:]
-            here, post, second = get(given, path), dict(zip(types_ := model.output_types, rest)), dict(zip(types_, rest[len(types_):]))
-            shows = [verdicts(base, fn, given, [post])[-1], verdicts(base, fn, put(given, path, there), [post])[-1]]
+            here, post, second = get(given, place), dict(zip(types_ := model.output_types, rest)), dict(zip(types_, rest[len(types_):]))
+            shows = [verdicts(base, fn, given, [post])[-1], verdicts(base, fn, put(given, place, there), [post])[-1]]
             if second:
-                own = get(second, path)
-                moved_ = put(second, path, there if same(own, here) else here if same(own, there) else own)
-                shows += [verdicts(base, fn, given, [second])[-1] != verdicts(base, fn, put(given, path, there), [moved_])[-1]]
+                own = get(second, place)
+                moved_ = put(second, place, there if same(own, here) else here if same(own, there) else own)
+                shows += [verdicts(base, fn, given, [second])[-1] != verdicts(base, fn, put(given, place, there), [moved_])[-1]]
             claims["an example from Z3"] += 1
+            if place != path and len(here) != len(there):
+                wrong.append(f"{name} is said to change something, but in the example the number of items differs: {given}, {there}")
             if shows not in ([True, False], [True, False, True]) and "undecided" not in shows:
                 wrong.append(f"{name} is said to change something: {given}, {there}, {post}, {second}: {shows}")
     return {**row, "verdict": "WRONG" if wrong else "fine", "wrong": wrong, "pairs": pairs, "claims": claims}
@@ -245,16 +248,20 @@ def _damage(kind: str) -> None:
     elif kind == "parts of a struct are never compared":
         compared = influence.Influence.compared
         influence.Influence.compared = lambda self, f, path: False if len(path) > 1 else compared(self, f, path)  # type: ignore[method-assign]
+    elif kind == "more items count as other items":
+        pairs = influence.Influence.pairs
+        influence.Influence.pairs = lambda self, model, path, what: pairs(self, model, whole(path), what)  # type: ignore[method-assign]
 
 
 DAMAGE = ("values after the call are overlooked", "not found quickly means none", "calls are not followed", "old is overlooked",
+          "more items count as other items",
           "a refused situation counts as one of the two", "parts of a struct are never compared")
 
 
 def damaged(kind: str, seeds: range) -> Optional[int]:
     """How many contracts does it take to notice this mistake? None if all of them look fine."""
     _damage(kind)
-    check = judge_validity if DAMAGE.index(kind) > 3 else judge
+    check = judge_validity if DAMAGE.index(kind) > 4 else judge
     return next((n for n, seed in enumerate(seeds, 1) if check(seed)["verdict"] == "WRONG"), None)
 
 

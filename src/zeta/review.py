@@ -26,7 +26,7 @@ from zeta.anticheat import extract_contract_surface, sha256_canonical
 from zeta.ast_nodes import ArrayType, Program, is_bool_type
 from zeta.cases import strict_json
 from zeta.edges import can_answer
-from zeta.influence import NOTHING, RESULT, VALID
+from zeta.influence import NOTHING, RESULT, VALID, aspects, named
 from zeta.interp import Env, Undecided, conforms
 from zeta.keys import REVIEW_DOMAIN, Signer, Signers, load_signers, person, valid
 from zeta.mutate import Mutant, contract_items
@@ -387,7 +387,7 @@ def _short(value: Any) -> str:
 
 
 def _names(paths: Iterable[Path]) -> str:
-    return ", ".join(sorted(".".join(p) for p in paths)) or "nothing"
+    return ", ".join(sorted(map(named, paths))) or "nothing"
 
 
 def describe(question: Question) -> str:
@@ -448,7 +448,9 @@ def fits(explorer: Explorer, question: Question, answer: Optional[Answer]) -> bo
             return False
     if isinstance(question, Reach):
         return True
-    if isinstance(question, (Matters, Compared)):
+    if isinstance(question, Matters):
+        return set(question.paths) <= set(aspects(leaves.items()))
+    if isinstance(question, Compared):
         return set(question.paths) <= leaves.keys()
     if isinstance(question, Span) and not question.inputs:
         return can_answer(model, question.aim)
