@@ -280,6 +280,16 @@ def test_instances_never_prove_something_wrong():
     assert proved > 20 and possible > 100
 
 
+def test_what_cannot_be_simplified_says_nothing():
+    """A "for all" inside something else than "and" and "or" is left out. As anything but "true" it could prove whatever one likes."""
+    x, k = z3.Ints("x k")
+    each = z3.ForAll([k], z3.Select(TABLE, k) >= 0)
+    for odd in (z3.Not(each), z3.If(each, x, z3.IntVal(0)) == 1, z3.Xor(each, x > 0), z3.Implies(each, x > 0)):
+        solver = z3.Solver()
+        solver.add(*instances.instances([odd, x > 0]))
+        assert solver.check() == z3.sat, odd
+
+
 def test_an_instance_is_never_taken_from_another_formula():
     """Z3 reuses the number of an expression that is gone. A memory that only keeps numbers then answers with something else,
     and two contracts that differ were "proved" to mean the same."""
