@@ -16,10 +16,12 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "benchmarks"))
 
 import contract_errors  # noqa: E402
+import forgotten_rules  # noqa: E402
 from defences import DEFENCES  # noqa: E402
 
 from zeta.mutate import contract_items  # noqa: E402
 from zeta.pretty import format_expr  # noqa: E402
+from zeta.typecheck import typecheck_program  # noqa: E402
 from zeta.verifier import verify_program  # noqa: E402
 
 
@@ -55,3 +57,12 @@ def test_a_consistent_error_is_the_same_everywhere():
     assert "1000 " not in f"{later} " and later.count("1001") == 2 and words(items).count("1001") == 0
     mixed = words(found["books and owes are mixed up, in 14 places"])
     assert mixed.count("owes") == words(items).count("books") and mixed.count("books") == words(items).count("owes")
+
+
+def test_a_fee_of_200_is_no_code():
+    """`result == 200` begins like `result == 2`. The experiment then took another contract, in which nobody knows `member`."""
+    typecheck_program(forgotten_rules.parsed("member && result == 200 || !member && result == amount"))
+    for seed in range(4_000_000, 4_000_040):
+        for make in (forgotten_rules.random_fee, forgotten_rules.random_check, forgotten_rules.random_part, forgotten_rules.random_own):
+            for rules in make(seed)[2:]:
+                typecheck_program(forgotten_rules.parsed(rules))

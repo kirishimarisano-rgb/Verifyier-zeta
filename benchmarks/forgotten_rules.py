@@ -11,7 +11,7 @@ leaves out "which of these have to be compared?" and the exceptions within a ran
 yes or no, but 0, 1 or 2: no, a clerk decides, yes. There the first column leaves out "for which values of this one is it
 still 2?". With --parts the function sets several things, and one of them lacks a rule about something that matters for
 another one, or is said to stay as it is. There the first column leaves out "what can change afterwards?" and "which of these
-can change this part?".
+can change this part?". --own does the same with a condition about the old value of the thing itself.
 
     python benchmarks/forgotten_rules.py                       rules written by hand
     python benchmarks/forgotten_rules.py --random 60 --seed 1  random contracts that lack a random rule
@@ -20,12 +20,14 @@ can change this part?".
     python benchmarks/forgotten_rules.py --valid --random 60
     python benchmarks/forgotten_rules.py --codes --random 60
     python benchmarks/forgotten_rules.py --parts --random 60
+    python benchmarks/forgotten_rules.py --own --random 60
 """
 
 from __future__ import annotations
 
 import argparse
 import random
+import re
 import sys
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import ExitStack
@@ -116,10 +118,11 @@ fn decide(mut c: Case, b: Buyer, amount: i64)
 
 def parsed(rules: str) -> Program:
     if "c.urgent" in rules:
-        return parse_source(CASE.replace("RULES", rules))
+        case = CASE.replace("requires {", "requires { c.points >= 0; c.points <= 9999;") if re.search(r"old\(c\.points\) [<>]", rules) else CASE
+        return parse_source(case.replace("RULES", rules))
     if "result.urgent" in rules:
         return parse_source(CASE.replace("mut c: Case, ", "").replace("amount: i64)", "amount: i64) -> Case").replace("RULES", rules))
-    return parse_source((CHECK if "result == 2" in rules else FEE if "result" in rules else SALE).replace("RULES", rules))
+    return parse_source((CHECK if "(result == 2)" in rules else FEE if "result" in rules else SALE).replace("RULES", rules))
 
 
 _unasked = Explorer.unasked
@@ -131,7 +134,7 @@ def without(kind: type) -> Any:
 
 def noticed(written: str, meant: str, condition: str = "") -> Optional[tuple[bool, bool, int, int]]:
     """(without the questions this is about, with them, and how many questions that makes); None if both mean the same."""
-    codes, parts = "result == 2" in written, ".urgent" in written
+    codes, parts = "(result == 2)" in written, ".urgent" in written
     contract, wanted, numbers = parsed(written), parsed(meant), "result" in written and not codes and not parts
     if condition:
         wanted = parse_source((FEE if numbers else SALE).replace("RULES", meant).replace("requires {", f"requires {{ {condition};"))
@@ -262,6 +265,35 @@ def random_part(seed: int) -> tuple[str, str, str, str]:
     return f"{kind}, another one is a copy" if copied else kind, f"{joined} {extra}", text(rules["open"]), text(f"({rules['open']}) {joined} {extra}")
 
 
+def random_own(seed: int) -> tuple[str, str, str, str]:
+    """The forgotten condition looks at the old value of the very thing it is about: "who has many points gets no more". Something
+    else looks at that value too, so it matters in any case."""
+    rng = random.Random(seed)
+
+    def condition(name: str) -> str:
+        if name == "old(c.points)":
+            return f"{name} {rng.choice(('<=', '<', '>=', '>'))} {rng.randint(1, 9999)}"
+        if name in ("b.blocked", "old(c.open)"):
+            return rng.choice((name, f"!{name}"))
+        if name == "b.country":
+            return f"b.country {rng.choice(('!=', '=='))} {rng.randint(1, 9)}"
+        most = {"amount": 1000, "b.age": 90, "b.score": 1000, "b.id": 10**6}[name]
+        return f"{name} {rng.choice(('<=', '<', '>=', '>'))} {rng.randint(1, most)}"
+
+    names = ["amount", "b.age", "b.score", "b.id", "b.country", "b.blocked"]
+    number = rng.random() < 0.5
+    own = "old(c.points)" if number else "old(c.open)"
+    first = rng.choice((" && ", " || ")).join(condition(n) for n in rng.sample(names, rng.randint(1, 3)))
+    urgent = rng.choice((" && ", " || ")).join(condition(n) for n in (own, *rng.sample(names, rng.randint(0, 2))))
+    extra, joined = condition(own), rng.choice(("&&", "||"))
+
+    def text(rule: str) -> str:
+        head = f"c.points == (if {rule} {{ 10 }} else {{ 0 }}); c.open == old(c.open);" if number else f"c.open == ({rule}); c.points == old(c.points);"
+        return f"{head} c.urgent == ({urgent}); c.free == old(c.free); c.buyer == old(c.buyer);"
+
+    return "a number and its old value" if number else "a flag and its old value", f"{joined} {extra}", text(first), text(f"({first}) {joined} {extra}")
+
+
 def random_condition(seed: int) -> tuple[str, str, str, str, str]:
     """Data that must never be sent in, described by one, two or three conditions, and a contract that accepts all of it."""
     rng = random.Random(seed)
@@ -294,12 +326,13 @@ def main() -> int:
     parser.add_argument("--valid", action="store_true")
     parser.add_argument("--codes", action="store_true")
     parser.add_argument("--parts", action="store_true")
+    parser.add_argument("--own", action="store_true", help="like --parts, but the condition is about the old value of the thing itself")
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--jobs", type=int, default=4)
     args = parser.parse_args()
-    if (args.valid or args.codes or args.parts) and not args.random:
-        parser.error("--valid, --codes and --parts need --random")
-    make = random_part if args.parts else random_condition if args.valid else random_check if args.codes else random_fee if args.numbers else lambda seed: random_case(seed, args.strict)
+    if (args.valid or args.codes or args.parts or args.own) and not args.random:
+        parser.error("--valid, --codes, --parts and --own need --random")
+    make = random_own if args.own else random_part if args.parts else random_condition if args.valid else random_check if args.codes else random_fee if args.numbers else lambda seed: random_case(seed, args.strict)
     cases = [make(args.seed * 1_000_000 + i) for i in range(args.random)]
     if not cases and args.numbers:
         cases = [("a calculated number", name, written, instead(written, when, value)) for written, rules in NUMBERS.items() for name, when, value in rules]
