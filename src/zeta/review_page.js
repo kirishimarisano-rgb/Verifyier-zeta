@@ -12,7 +12,8 @@ const T = {
     choice: "下面每一種結果分別是對還是不對？可能不只一種是對的。", right: "對", wrong: "不對", option: "結果",
     limit: "其他都不變，這一項最小和最大可以是多少，資料才算合理？", limit_yes: "有合理的範圍", limit_no: "填什麼都不合理", low: "最小的合理值", high: "最大的合理值", nolow: "沒有下限", nohigh: "沒有上限", storable: "（系統存得下就可以）", varies: "可以變動的是這一項",
     matters: "下面的資料，如果只有這一項不一樣，結果會不同嗎？", mattersnote: "「結果」包含成功或失敗，也包含處理之後變成什麼樣子。只是照原樣記下來或帶過去，不算不同。",
-    decides: "下面的資料，如果只有這一項不一樣，系統的回覆會不同嗎？", decidesnote: "這一題只看系統回覆什麼（就是其他題目裡的「回覆的結果」），不看資料處理之後變成什麼樣子。例如每借一本書，借出的次數就加一：只有當這個次數會影響能不能借時，才算會改變回覆。本來就不合理的值不用管。", answers: { yes: "回覆可能不同", no: "回覆一定一樣" },
+    changes: "處理之後，下面哪些資料有可能變得跟原本不一樣？", changesnote: "只要在某一種情況下會變，就選「有可能變」。", moves: { yes: "有可能變", no: "永遠不變" },
+    decides: "下面的資料，如果只有這一項不一樣，系統的回覆會不同嗎？", decidesout: n => `下面的資料，如果只有這一項不一樣，最後的「${n}」會不同嗎？`, decidesoutnote: "這一題只看最後的這一項，不看其他項目會不會變。本來就不合理的值不用管。", decidesnote: "這一題只看系統回覆什麼（就是其他題目裡的「回覆的結果」），不看資料處理之後變成什麼樣子。例如每借一本書，借出的次數就加一：只有當這個次數會影響能不能借時，才算會改變回覆。本來就不合理的值不用管。", answers: { yes: "可能不同", no: "一定一樣" },
     compared: "想知道送進來的資料合不合理，哪些項目必須互相對照？", comparednote: "例如訂票：每個去程日期都可以，每個回程日期也都可以，可是回程不能比去程早，所以這兩項要互相對照。結果不同不算，只看資料本身合不合理。", links: { alone: "單獨看就能判斷", others: "要和其他項對照" }, single: "只有一項沒辦法互相對照，請再選出跟它有關的項目。",
     effects: { result: "結果可能不同", valid: "有些值不能用，除此之外沒差", nothing: "沒差" },
     span: r => `其他都不變，只有這一項可以變動。什麼時候「${r}」會是「是」？`, spannote: "先看其他資料本身過不過得了：只要有一項已經會被擋下來，就選「填什麼都不會」。填了就不合理的值，也算「不會」。",
@@ -37,7 +38,8 @@ const T = {
     choice: "Is each of these results right or wrong? More than one can be right.", right: "Right", wrong: "Wrong", option: "Outcome",
     limit: "Everything else stays the same. What is the smallest and the largest valid value of this one?", limit_yes: "There is a valid range", limit_no: "No value is valid", low: "Smallest valid value", high: "Largest valid value", nolow: "No lower limit", nohigh: "No upper limit", storable: " (as far as the system can store it)", varies: "this is the one that varies",
     matters: "If only this one item were different, could something else come out?", mattersnote: "What comes out includes success or failure, and how things are afterwards. Being stored or passed along unchanged does not count.",
-    decides: "If only this one item were different, could the system answer something else?", decidesnote: "This is only about the answer (what other questions call the result), not about how the data looks afterwards. Say every loan of a book is counted: the count changes the answer only if it decides whether the book can be lent. Leave aside values that would be invalid.", answers: { yes: "The answer can differ", no: "The answer is the same" },
+    changes: "Which of these can be different afterwards?", changesnote: "If it changes in at least one situation, choose “Can change”.", moves: { yes: "Can change", no: "Never changes" },
+    decides: "If only this one item were different, could the system answer something else?", decidesout: n => `If only this one item were different, could “${n}” be another one in the end?`, decidesoutnote: "This is only about how this one item ends up, not about the others. Leave aside values that would be invalid.", decidesnote: "This is only about the answer (what other questions call the result), not about how the data looks afterwards. Say every loan of a book is counted: the count changes the answer only if it decides whether the book can be lent. Leave aside values that would be invalid.", answers: { yes: "Can be different", no: "Stays the same" },
     compared: "To see whether the data is valid, which items have to be compared with each other?", comparednote: "Think of booking a flight. Any departure date is fine and any return date is fine, but the return cannot be before the departure, so these two have to be compared. Different results do not count, only whether the data itself is valid.", links: { alone: "Can be judged on its own", others: "Has to be compared with others" }, single: "One item alone cannot be compared. Please also mark what it depends on.",
     effects: { result: "The result can differ", valid: "Some values are invalid, otherwise no difference", nothing: "No difference" },
     span: r => `Everything else stays the same. For which values of this one is “${r}” yes?`, spannote: "First look at everything else: if any of it is already a reason to refuse, choose “Never”. Values that would be invalid count as not yes.",
@@ -187,6 +189,7 @@ function complete(i) {
   if ((q.kind === "span" || q.kind === "limit") && a.complex) return !q.values;
   if (q.kind === "reach" || q.kind === "span" && q.values) return q.values.every(v => a.codes && typeof a.codes[v] === "boolean");
   if (q.kind === "matters") return q.paths.every(p => a.matters && t("effects")[a.matters[p.join(".")]]);
+  if (q.kind === "changes") return q.paths.every(p => a.moves && t("moves")[a.moves[p.join(".")]]);
   if (q.kind === "decides") return q.paths.every(p => a.answers && t("answers")[a.answers[p.join(".")]]);
   if (q.kind === "compared") return q.paths.every(p => a.links && t("links")[a.links[p.join(".")]]) && !lonely(q, a);
   if (a.allowed === false) return true;
@@ -206,6 +209,13 @@ function limitWords(q, path = q.path) {
   const names = [label(w, path[0])];
   for (const n of path.slice(1)) { if (n === "[]") return [{}, t("within")(names.join(t("of"))), type.of]; w = words(words(D.words.structs, type.name).fields, n); names.push(label(w, n)); type = Object.fromEntries(type.fields)[n]; }
   return [w, names.join(t("of")), type];
+}
+/** The name of the part of the outcome that a question is about. */
+function outputWords(q) {
+  const [root, ...rest] = q.output, f = D.functions[q.function], w = words(D.words.functions, q.function), names = [root === "result" ? t("result") : label(words(w.inputs, root), root)];
+  let type = root === "result" ? f.result : Object.fromEntries(f.params)[root];
+  for (const n of rest) { names.push(label(words(words(D.words.structs, type.name).fields, n), n)); type = Object.fromEntries(type.fields)[n]; }
+  return names.join(t("of"));
 }
 function limitProblem(q, a) {
   const wide = { t: "int", min: null, max: null };
@@ -254,10 +264,11 @@ function body(q, a, redraw, first = true) {
       choose(t(will), !a.unsure && a.codes[v] === true, () => { a.unsure = false; a.codes[v] = true; redraw(); }), choose(t(wont), !a.unsure && a.codes[v] === false, () => { a.unsure = false; a.codes[v] = false; redraw(); }))))),
       h("p", {}, choose(t("unsure"), !!a.unsure, () => { a.unsure = !a.unsure; redraw(); }))];
   }
-  if (q.kind === "matters" || q.kind === "decides" || q.kind === "compared") {
-    const [key, options] = { matters: ["matters", "effects"], decides: ["answers", "answers"], compared: ["links", "links"] }[q.kind], said = a[key] = a[key] || {};
+  if (q.kind === "matters" || q.kind === "changes" || q.kind === "decides" || q.kind === "compared") {
+    const [key, options] = { matters: ["matters", "effects"], changes: ["moves", "moves"], decides: ["answers", "answers"], compared: ["links", "links"] }[q.kind], said = a[key] = a[key] || {};
     const pick = (id, v) => () => { a.unsure = false; said[id] = v; redraw(); };
-    return [h("h3", {}, t(q.kind)), h("p", { class: "soft" }, t(q.kind + "note")), h("div", { class: "codes" }, q.paths.map(p => {
+    const about = q.output ? "decidesout" : q.kind;
+    return [h("h3", {}, q.output ? t(about)(outputWords(q)) : t(about)), h("p", { class: "soft" }, t(about + "note")), h("div", { class: "codes" }, q.paths.map(p => {
       const [w, name] = limitWords(q, p), id = p.join(".");
       return h("div", { class: "code" }, h("span", {}, name, w.text ? h("div", { class: "hint" }, w.text) : null), h("div", { class: "row" },
         Object.entries(t(options)).map(([k, text]) => choose(text, !a.unsure && said[id] === k, pick(id, k)))));
@@ -390,6 +401,7 @@ function answerText(q, a) {
     const [matters, limited] = ["result", "valid"].map(k => JSON.stringify(q.paths.filter(p => a.matters[p.join(".")] === k)));
     return `{"matters":${matters},"limited":${limited}}`;
   }
+  if (q.kind === "changes") return `{"changes":${JSON.stringify(q.paths.filter(p => a.moves[p.join(".")] === "yes"))}}`;
   if (q.kind === "decides") return `{"decides":${JSON.stringify(q.paths.filter(p => a.answers[p.join(".")] === "yes"))}}`;
   if (q.kind === "compared") return `{"compared":${JSON.stringify(q.paths.filter(p => a.links[p.join(".")] === "others"))}}`;
   if (!a.allowed) return '{"allowed":false}';

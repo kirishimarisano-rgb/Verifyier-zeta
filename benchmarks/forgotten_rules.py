@@ -9,7 +9,9 @@ column leaves out the table with small, medium and large numbers (src/zeta/scale
 some data must never be sent in, such as more than 700 for country 3, and the contract accepts it. There the first column
 leaves out "which of these have to be compared?" and the exceptions within a range. With --codes the function does not answer
 yes or no, but 0, 1 or 2: no, a clerk decides, yes. There the first column leaves out "for which values of this one is it
-still 2?".
+still 2?". With --parts the function sets several things, and one of them lacks a rule about something that matters for
+another one, or is said to stay as it is. There the first column leaves out "what can change afterwards?" and "which of these
+can change this part?".
 
     python benchmarks/forgotten_rules.py                       rules written by hand
     python benchmarks/forgotten_rules.py --random 60 --seed 1  random contracts that lack a random rule
@@ -17,6 +19,7 @@ still 2?".
     python benchmarks/forgotten_rules.py --numbers [--random 60]
     python benchmarks/forgotten_rules.py --valid --random 60
     python benchmarks/forgotten_rules.py --codes --random 60
+    python benchmarks/forgotten_rules.py --parts --random 60
 """
 
 from __future__ import annotations
@@ -39,7 +42,7 @@ from zeta.mutate import contract_items  # noqa: E402
 from zeta.parser import parse_source  # noqa: E402
 from zeta.review import Record, check, deck, make_session  # noqa: E402
 from zeta.scales import Scales  # noqa: E402
-from zeta.scenes import Answer, Compared, Explorer, Limit, Matters  # noqa: E402
+from zeta.scenes import Answer, Changes, Compared, Explorer, Limit, Matters  # noqa: E402
 
 SALE = """
 struct Buyer { id: i64, country: u32, age: u32, blocked: bool, score: i64, }
@@ -102,7 +105,20 @@ fn check(b: Buyer, amount: i64) -> u32
 """
 
 
+CASE = """
+struct Buyer { id: i64, country: u32, age: u32, blocked: bool, score: i64, }
+struct Case { open: bool, urgent: bool, free: bool, points: i64, buyer: i64, }
+fn decide(mut c: Case, b: Buyer, amount: i64)
+    requires { amount >= 0; }
+    ensures { RULES };
+"""
+
+
 def parsed(rules: str) -> Program:
+    if "c.urgent" in rules:
+        return parse_source(CASE.replace("RULES", rules))
+    if "result.urgent" in rules:
+        return parse_source(CASE.replace("mut c: Case, ", "").replace("amount: i64)", "amount: i64) -> Case").replace("RULES", rules))
     return parse_source((CHECK if "result == 2" in rules else FEE if "result" in rules else SALE).replace("RULES", rules))
 
 
@@ -115,8 +131,8 @@ def without(kind: type) -> Any:
 
 def noticed(written: str, meant: str, condition: str = "") -> Optional[tuple[bool, bool, int, int]]:
     """(without the questions this is about, with them, and how many questions that makes); None if both mean the same."""
-    codes = "result == 2" in written
-    contract, wanted, numbers = parsed(written), parsed(meant), "result" in written and not codes
+    codes, parts = "result == 2" in written, ".urgent" in written
+    contract, wanted, numbers = parsed(written), parsed(meant), "result" in written and not codes and not parts
     if condition:
         wanted = parse_source((FEE if numbers else SALE).replace("RULES", meant).replace("requires {", f"requires {{ {condition};"))
     complete = contract_items(wanted)
@@ -126,7 +142,7 @@ def noticed(written: str, meant: str, condition: str = "") -> Optional[tuple[boo
         return None
     found, asked = [], []
     nothing = lambda *a: iter(())  # noqa: E731
-    left_out = [without(Compared)] if condition else [patch.object(Scales, "missing", nothing)] if numbers else [patch.object(Edges, "missing", nothing), without(Matters)]
+    left_out = [without(Changes), patch.object(Explorer, "decisions", lambda *a: [])] if parts else [without(Compared)] if condition else [patch.object(Scales, "missing", nothing)] if numbers else [patch.object(Edges, "missing", nothing), without(Matters)]
     for general in (False, True):
         with ExitStack() as stack:
             for each in left_out if not general else ():
@@ -210,6 +226,42 @@ def random_check(seed: int) -> tuple[str, str, str, str]:
     return f"{'also 0 if' if where == '0' else '2 only if'}, {many} condition(s)", rule, rules(never, always), meant
 
 
+def random_part(seed: int) -> tuple[str, str, str, str]:
+    """Two or three things are set, each by a rule of its own. The first one lacks a condition about something that another one
+    looks at."""
+    rng = random.Random(seed)
+
+    def condition(name: str) -> str:
+        if name == "b.blocked":
+            return rng.choice(("b.blocked", "!b.blocked"))
+        if name == "b.country":
+            return f"b.country {rng.choice(('!=', '=='))} {rng.randint(1, 9)}"
+        most = {"amount": 1000, "b.age": 90, "b.score": 1000, "b.id": 10**6}[name]
+        return f"{name} {rng.choice(('<=', '<', '>=', '>'))} {rng.randint(1, most)}"
+
+    names = ["amount", "b.age", "b.score", "b.id", "b.country", "b.blocked"]
+    kind = rng.choice(("a flag", "a number", "a part of the result", "something that never changes"))
+    others = ["urgent", "free"][:rng.randint(1, 2)]
+    used = {o: rng.sample(names, rng.randint(1, 3)) for o in ("open", *others)}
+    rules = {o: rng.choice((" && ", " || ")).join(condition(n) for n in used[o]) for o in used}
+    if kind == "something that never changes":
+        used["open"], rules["open"] = [], "old(c.open)"
+    if copied := rng.random() < 0.3:  # written down, and used for nothing
+        rules |= {o: condition("amount") for o in rules if "b.id" in rules[o]}
+    if not (elsewhere := ["b.id"] if copied else sorted({n for o in others for n in used[o]} - set(used["open"]))):
+        return random_part(seed + 10**9)
+    extra, joined = condition(rng.choice(elsewhere)), rng.choice(("&&", "||"))
+    root = "result" if kind == "a part of the result" else "c"
+
+    def text(first: str) -> str:
+        head = f"c.points == (if {first} {{ 10 }} else {{ 0 }}); c.open == old(c.open);" if kind == "a number" else f"{root}.open == ({first});"
+        kept = "".join(f" c.{n} == old(c.{n});" for n in ("free", "points", *(["buyer"] if not copied else [])) if root == "c" and n not in others and not (n == "points" and kind == "a number"))
+        kept += f" {root}.buyer == b.id;" if copied else ""
+        return " ".join([head, *(f"{root}.{o} == ({rules[o]});" for o in others)]) + kept
+
+    return f"{kind}, another one is a copy" if copied else kind, f"{joined} {extra}", text(rules["open"]), text(f"({rules['open']}) {joined} {extra}")
+
+
 def random_condition(seed: int) -> tuple[str, str, str, str, str]:
     """Data that must never be sent in, described by one, two or three conditions, and a contract that accepts all of it."""
     rng = random.Random(seed)
@@ -241,12 +293,13 @@ def main() -> int:
     parser.add_argument("--numbers", action="store_true")
     parser.add_argument("--valid", action="store_true")
     parser.add_argument("--codes", action="store_true")
+    parser.add_argument("--parts", action="store_true")
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--jobs", type=int, default=4)
     args = parser.parse_args()
-    if (args.valid or args.codes) and not args.random:
-        parser.error("--valid and --codes need --random")
-    make = random_condition if args.valid else random_check if args.codes else random_fee if args.numbers else lambda seed: random_case(seed, args.strict)
+    if (args.valid or args.codes or args.parts) and not args.random:
+        parser.error("--valid, --codes and --parts need --random")
+    make = random_part if args.parts else random_condition if args.valid else random_check if args.codes else random_fee if args.numbers else lambda seed: random_case(seed, args.strict)
     cases = [make(args.seed * 1_000_000 + i) for i in range(args.random)]
     if not cases and args.numbers:
         cases = [("a calculated number", name, written, instead(written, when, value)) for written, rules in NUMBERS.items() for name, when, value in rules]

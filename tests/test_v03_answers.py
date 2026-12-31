@@ -1,4 +1,4 @@
-"""v0.3: what can change the answer of a function that changes data as well."""
+"""v0.3: what can change each part of what comes out, and what never changes, for functions that do more than one thing."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 from collections import Counter
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -14,6 +15,7 @@ import z3
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "benchmarks"))
 
+import forgotten_rules  # noqa: E402
 import fuzz_influence  # noqa: E402
 from test_v03_review import SHIM, draft  # noqa: E402
 from v03_shared import load, rules  # noqa: E402
@@ -22,7 +24,7 @@ from zeta.influence import Influence  # noqa: E402
 from zeta.mutate import contract_items  # noqa: E402
 from zeta.registry import ReviewError  # noqa: E402
 from zeta.review import Record, check, deck, make_session  # noqa: E402
-from zeta.scenes import Decides, Explorer, Matters  # noqa: E402
+from zeta.scenes import Answer, Changes, Decides, Explorer, Matters  # noqa: E402
 
 LEND = """
 struct Reader { books: i64, owes: i64 }
@@ -58,28 +60,98 @@ def test_a_rule_about_something_that_is_counted_anyway():
     both = [explorer(p) for p in (meant, forgotten)]
     assert {e.influence.expected("lend", ("r", "books")) for e in both} == {influence.RESULT}
     findings = check(forgotten, answered(forgotten, both[0])).findings
-    assert any(f.rule == "REVIEW_DISAGREES" and "the reviewer says that r.books can change the answer, but in this contract it can only change the data" in f.message for f in findings)
-    # The other way round: nobody wants this limit.
-    findings = check(meant, answered(meant, both[1])).findings
-    assert any("the reviewer says that r.books cannot change the answer, but in this contract it does" in f.message for f in findings)
+    assert any(f.rule == "REVIEW_DISAGREES" and "the reviewer says that r.books can change the answer, but in this contract it can only change other things" in f.message for f in findings)
+    # The other way round: nobody wants this limit. That is noticed by the questions about the limit, and by this one if it is asked.
+    assert "REVIEW_DISAGREES" in rules(check(meant, answered(meant, both[1])))
+    asked, row = deck(meant), Decides("lend", [("r", "books")])
+    said = [*((q, both[0].reply(q)) for q in asked.questions), (row, both[1].reply(row))]
+    findings = check(meant, Record((make_session("Ming", asked.contract_sha256, said),))).findings
+    assert findings[0].rule == "REVIEW_DISAGREES" and "the reviewer says that r.books cannot change the answer, but in this contract it does" in findings[0].message
     for program, who in zip((meant, forgotten), both):
         assert not check(program, answered(program, who)).findings
-    question = next(q for q in deck(meant).questions if isinstance(q, Decides))
-    assert both[0].reply(question).decides == {("b", "lent"), ("r", "books")} and "can change the answer, b.loans, r.owes cannot" in review.says(question, both[0].reply(question))
+    question = Decides("lend", [("b", "lent"), ("b", "loans"), ("r", "books"), ("r", "owes")])
+    assert both[0].reply(question).decides == {("b", "lent"), ("r", "books")} and review.says(question, both[0].reply(question)) == "b.lent, r.books can change the answer, b.loans, r.owes cannot"
 
 
-def asks(text: str) -> list[int]:
+CASE = """
+struct Case { open: bool, urgent: bool, points: i64, state: u32 }
+fn decide(mut c: Case, age: i64, country: u32)
+    requires { age >= 0; age <= 120; country <= 9; c.state <= 2; }
+    ensures { RULES };
+"""
+KEPT = " c.points == old(c.points); c.state == old(c.state);"
+NUMBER = " c.open == old(c.open); c.state == old(c.state);"
+OLD = " c.open == old(c.open); c.points == old(c.points);"
+
+
+@pytest.mark.parametrize("written, meant", [
+    # The country matters for `urgent`, so nobody notices by `matters` that `open` forgot it. The same for every kind of item.
+    ("c.open == (age >= 18); c.urgent == (country == 3);" + KEPT, "c.open == (age >= 18 && country != 7); c.urgent == (country == 3);" + KEPT),
+    ("c.points == (if age >= 18 { 10 } else { 0 }); c.urgent == (country == 3);" + NUMBER, "c.points == (if age >= 18 && country != 7 { 10 } else { 0 }); c.urgent == (country == 3);" + NUMBER),
+    ("c.state == (if age >= 18 { 1 } else { 2 }); c.urgent == (country == 3);" + OLD, "c.state == (if age >= 18 && country != 7 { 1 } else { 2 }); c.urgent == (country == 3);" + OLD),
+    # The contract says that `open` never changes.
+    ("c.open == old(c.open); c.urgent == (country == 3);" + KEPT, "c.open == (old(c.open) && country != 7); c.urgent == (country == 3);" + KEPT),
+    # The country is written down as well. That is no reason, but "it matters" is no wrong answer either.
+    ("c.open == (age >= 18); c.urgent == old(c.urgent); c.points == old(c.points); c.state == country;",
+     "c.open == (age >= 18 && country != 7); c.urgent == old(c.urgent); c.points == old(c.points); c.state == country;"),
+], ids=["flag", "number", "code", "kept", "copied"])
+@pytest.mark.parametrize("returned", [False, True])
+def test_a_rule_that_only_one_part_forgot(written, meant, returned):
+    def program(rules):
+        text = CASE.replace("RULES", rules)
+        if returned:  # the same with a struct that is returned, and the old one as an ordinary input
+            text = text.replace("mut c", "c").replace("u32)\n    req", "u32) -> Case\n    req").replace("old(c.", "old[c.").replace(" c.", " result.").replace("(c.", "(result.").replace("old[c.", "(c.")
+            text = text.replace("country <= 9; result.state", "country <= 9; c.state")
+        return load(text)
+
+    findings = check(program(written), answered(program(written), explorer(program(meant)))).findings
+    assert "REVIEW_DISAGREES" in {f.rule for f in findings}
+    assert not check(program(written), answered(program(written), explorer(program(written)))).findings
+
+
+@pytest.mark.parametrize("seed, kind", [(5, "a part of the result"), (11, "something that never changes, another one is a copy")])
+def test_random_contracts_that_need_the_two_questions(seed, kind):
+    found, _, written, meant = forgotten_rules.random_part(seed)
+    assert found == kind and forgotten_rules.noticed(written, meant)[:2] == (False, True)
+
+
+def asks(text: str) -> list[tuple[str, list[str]]]:
     e = explorer(load(text))
-    return [len(e.unasked(name, [], Decides)) for name in e.models]
+    return [(".".join(q.output), [".".join(p) for p in q.paths]) for name in e.models for q in e.decisions(name, [])]
 
 
 def test_it_is_only_asked_where_it_says_something_new():
-    fn = "fn f({}) {} requires {{ x >= 0; x <= 9; }} ensures {{ {} }};"
-    assert asks(fn.format("mut x: i64, y: bool", "-> bool", "result == y; x == 1;")) == [2]
-    assert asks(fn.format("x: i64, y: bool", "-> bool", "result == (y && x > 3);")) == [0]  # `matters` is about the answer already
-    assert asks(fn.format("mut x: i64, y: bool", "", "y ==> x == 1;")) == [0]  # there is no answer
-    assert asks(fn.format("mut x: i64", "-> bool", "result == (old(x) > 3);")) == [0]  # one input: nothing to compare
-    assert asks(fn.format("mut x: i64, y: bool", "-> bool", "result ==> y; x == 1;")) == [0]  # two answers can be right
+    fn = "struct Two {{ a: i64, b: bool }}\nfn f({}) {} requires {{ x >= 0; x <= 9; }} ensures {{ {} }};"
+    assert asks(fn.format("mut x: i64, y: bool, z: i64", "-> bool", "result == y; x == z;")) == [("x", ["y", "z"]), ("result", ["y", "z"])]
+    assert asks(fn.format("x: i64, y: bool, z: i64", "-> Two", "result.a == z; result.b == (y && x > 3);")) == [("result.a", ["x", "y", "z"]), ("result.b", ["x", "z"])]
+    assert asks(fn.format("mut x: i64, y: bool, z: i64", "-> bool", "result == y; x == old(x);")) == []  # only the answer is ever different
+    assert asks(fn.format("x: i64, y: bool", "-> bool", "result == (y && x > 3);")) == []  # `matters` is about the answer already
+    assert asks(fn.format("mut x: i64, y: bool", "", "y ==> x == 1; !y ==> x == 2;")) == []  # there is only one thing to ask about
+    assert asks(fn.format("mut x: i64", "-> bool", "result == (old(x) > 3); x == 0;")) == []  # one input: nothing to compare
+    assert asks(fn.format("mut x: i64, y: bool, z: i64", "-> bool", "result ==> y; x == z;")) == [("x", ["y", "z"])]  # two answers can be right
+
+
+def test_the_question_does_not_give_the_answer_away():
+    """All rows about blind spots would be answered with no. So others are mixed in, as many as there are."""
+    e = explorer(load(CASE.replace("RULES", "c.open == (age >= 18); c.urgent == (country == 3);" + KEPT)))
+    (first, second) = e.decisions("decide", [])
+    assert (first.output, first.paths, e.reply(first).decides) == (("c", "open"), [("age",), ("country",)], {("age",)})
+    assert (second.output, second.paths, e.reply(second).decides) == (("c", "urgent"), [("age",), ("country",)], {("country",)})
+    assert not e.decisions("decide", [first, second]) and [q.output for q in e.decisions("decide", [first])] == [("c", "urgent")]
+
+
+def test_what_can_change_at_all():
+    program = load(CASE.replace("RULES", "c.open == (age >= 18); c.urgent == old(c.urgent); c.points == (if age > 200 { 1 } else { old(c.points) });"))
+    e = explorer(program)
+    question = Changes("decide", e.unasked("decide", [], Changes))
+    assert question.paths == [("c", "open"), ("c", "urgent"), ("c", "points"), ("c", "state")]
+    assert e.reply(question).changes == {("c", "open"), ("c", "state")}  # nobody is older than 120, and nothing is said about the state
+    asked = deck(program)
+    for changed, message in (({("c", "open")}, "the reviewer says that c.state never changes, but this contract permits it"),
+                             ({("c", "open"), ("c", "state"), ("c", "urgent")}, "the reviewer says that c.urgent can be different afterwards, but in this contract it always stays as it is")):
+        said = [(q, replace(e.reply(q), changes=frozenset(changed)) if isinstance(q, Changes) else e.reply(q)) for q in asked.questions]
+        findings = check(program, Record((make_session("Ming", asked.contract_sha256, said),))).findings
+        assert any(f.rule == "REVIEW_DISAGREES" and message in f.message for f in findings)
 
 
 def test_what_locks_an_input_does_not_hide_that_it_decides():
@@ -121,52 +193,68 @@ def test_the_question_cannot_be_left_out(monkeypatch):
     program = contract()
     who, asked = explorer(program), deck(program)
     said = [(q, who.reply(q)) for q in asked.questions]
-    assert [sorted(q.paths) for q, _ in said if isinstance(q, Decides)] == [[("b", "lent"), ("b", "loans"), ("r", "books"), ("r", "owes")]]
-    assert [type(q) for q in asked.questions][:2] == [Matters, Decides]
+    assert {".".join(q.output): (q.paths, a.decides) for q, a in said if isinstance(q, Decides)} == {
+        "b.lent": ([("b", "loans"), ("r", "books")], set()),  # it is lent afterwards in any case
+        "r.books": ([("b", "loans"), ("b", "lent")], {("b", "lent")}), "result": ([("b", "loans"), ("b", "lent")], {("b", "lent")})}
+    assert [type(q) for q in asked.questions][:3] == [Matters, Changes, Decides]
 
     def findings(answers):
         return check(program, Record((make_session("Ming", asked.contract_sha256, answers),))).findings
 
-    without = [(q, a) for q, a in said if not isinstance(q, Decides)]
-    assert any(f.rule == "REVIEW_INCOMPLETE" and "whether these can change the answer: b.lent, b.loans, r.books, r.owes" in f.message for f in findings(without))
-    assert "REVIEW_UNSURE" in {f.rule for f in findings([(q, None if isinstance(q, Decides) else a) for q, a in said])}
-    for name in ("decides", "one_answer"):  # Z3 cannot tell
-        with monkeypatch.context() as m:
-            m.setattr(Influence, name, lambda *a: None)
-            assert "REVIEW_UNDECIDED" in {f.rule for f in findings(without)}, name
-    with monkeypatch.context() as m:
-        m.setattr(Influence, "agrees_about_answer", lambda *a: None)
-        assert "REVIEW_UNDECIDED" in {f.rule for f in findings(said)}
+    for kind, message in ((Decides, "whether these can change the answer: b.lent, b.loans"), (Changes, "whether these can be different afterwards: b.lent, b.loans, r.books, r.owes")):
+        without = [(q, a) for q, a in said if not isinstance(q, kind)]
+        assert any(f.rule == "REVIEW_INCOMPLETE" and message in f.message for f in findings(without))
+        assert "REVIEW_UNSURE" in {f.rule for f in findings([(q, None if isinstance(q, kind) else a) for q, a in said])}
+        for name in ("decides", "one_answer") if kind is Decides else ("changes_data",):  # Z3 cannot tell
+            for answers in (without, said) if name != "one_answer" else (without,):  # if in doubt whether to ask, it is asked
+                with monkeypatch.context() as m:
+                    m.setattr(Influence, name, lambda *a: None)
+                    assert "REVIEW_UNDECIDED" in {f.rule for f in findings(answers)}, name
 
 
 def test_a_new_input_is_asked_about_alone():
-    old, new = contract(), load(LEND.replace("RULE", "!old(b.lent) && old(r.books) < 20 && open").replace("mut r: Reader)", "mut r: Reader, open: bool)"))
-    record = answered(old, explorer(old))
-    assert [q.paths for q in deck(new, record, "Ming").questions if isinstance(q, Decides)] == [[("open",)]]
+    # `holiday` changes how long the loan is, and nothing else. So it is asked about for everything else.
+    new = LEND.replace("RULE", "!old(b.lent) && old(r.books) < 20").replace("mut r: Reader)", "mut r: Reader, mut due: i64, holiday: bool)").replace("result ==", "due == (if holiday { 9 } else { 5 }); result ==")
+    old, new = contract(), load(new)
+    asked = deck(new, answered(old, explorer(old)), "Ming").questions
+    assert {".".join(q.output) for q in asked if isinstance(q, Decides) and ("holiday",) in q.paths} == {"b.lent", "b.loans", "r.books", "result", "due"}
+    assert [q.paths for q in asked if isinstance(q, Changes)] == [[("due",)]]
 
 
+@pytest.mark.parametrize("kind", ["decides", "changes"])
 @pytest.mark.parametrize("paths, answer", [
     ([], {"decides": []}), ([["x"], ["x"]], {"decides": []}), ([["x"]], {}), ([["x"]], {"decides": [["y"]]}), ([["x"]], {"decides": [["x"], ["x"]]}),
     ([["x"]], {"decides": "x"}), ([["x"]], {"decides": [["x"]], "matters": []}), ([["x"]], {"compared": [["x"]]}),
 ])
-def test_odd_statements_are_refused(paths, answer):
-    def read(paths, answer):
+def test_odd_statements_are_refused(paths, answer, kind):
+    def read(paths, answer, **more):
+        answer = {kind if k == "decides" else k: v for k, v in answer.items()}
         payload = {"schema_version": "zeta-review-session-v0.3", "reviewer": "Ming", "date": "2026-12-31", "contract_sha256": "0" * 64, "words_sha256": None,
-                   "follows": [], "answers": [{"question": {"function": "f", "kind": "decides", "paths": paths}, "answer": answer}]}
+                   "follows": [], "answers": [{"question": {"function": "f", "kind": kind, "paths": paths, **more}, "answer": answer}]}
         given = review.read_session({"payload": json.dumps(payload)}, "test").given[0]
-        assert review.answer_to_dict(given.question, given.answer) == answer and given.question.to_dict()["paths"] == paths
-        return given.answer
+        assert review.answer_to_dict(given.question, given.answer) == answer and given.question.to_dict() == {"function": "f", "kind": kind, "paths": paths, **more}
+        return getattr(given.answer, kind)
 
     with pytest.raises(ReviewError):
         read(paths, answer)
-    assert read([["x"], ["b", "y"]], {"decides": [["b", "y"]]}).decides == {("b", "y")} and not read([["x"]], {"decides": []}).decides
+    assert read([["x"], ["b", "y"]], {"decides": [["b", "y"]]}) == {("b", "y")} and not read([["x"]], {"decides": []})
+    for output in (["result"], [], "x", [1], None):  # the whole result is meant if nothing is said, so there is one way to write it
+        with pytest.raises(ReviewError):
+            read([["x"]], {"decides": []}, output=output)
+    if kind == "decides":
+        assert not read([["x"]], {"decides": []}, output=["c", "open"])
 
 
-def test_an_answer_about_a_function_without_an_answer_is_obsolete():
-    program = load(LEND.replace("-> bool", "").replace("result == (RULE);", "").replace("if result ", "if !old(b.lent) "))
-    question = Decides("lend", [("b", "lent")])
-    session = make_session("Ming", "0" * 64, [(question, explorer(contract()).reply(question))])
-    assert rules(check(program, Record((session,)))) >= {"REVIEW_INCOMPLETE", "REVIEW_TOO_FEW"} and "REVIEW_DISAGREES" not in rules(check(program, Record((session,))))
+def test_what_the_contract_does_not_have_is_no_fact_about_it():
+    """Answers about an older interface. They must neither count nor stand in the way."""
+    program = load(CASE.replace("RULES", "c.open == (age >= 18); c.urgent == (country == 3);" + KEPT))
+    e, asked = explorer(program), deck(program)
+    said = [(q, e.reply(q)) for q in asked.questions]
+    for question, answer in ((Decides("decide", [("age",)]), Answer(True)), (Decides("decide", [("age",)], ("c", "closed")), Answer(True)), (Decides("decide", [("size",)], ("c", "open")), Answer(True)),
+                             (Decides("decide", [("age",)], ("c",)), Answer(True)), (Changes("decide", [("age",)]), Answer(True, changes=frozenset({("age",)}))), (Changes("decide", [("c", "closed")]), Answer(True))):
+        assert not review.fits(e, question, answer), question
+        given = check(program, Record((make_session("Ming", asked.contract_sha256, [*said, (question, answer)]),)))
+        assert "REVIEW_DISAGREES" not in rules(given) and "REVIEW_INCOMPLETE" not in rules(given)
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="needs Node.js")
@@ -174,7 +262,7 @@ def test_the_page_asks_for_the_answer_alone(tmp_path):
     program = contract()
     asked, who = deck(program), explorer(program)
     answers = {review.question_id(q): draft(who, q, who.reply(q)) for q in asked.questions}
-    general = next(q for q in asked.questions if isinstance(q, Decides))
+    general, moves = (next(q for q in asked.questions if isinstance(q, kind)) for kind in (Decides, Changes))
 
     def export(answers, language):
         for name, text in (("page.html", review_page.render(program, asked, title="t")), ("answers.json", json.dumps(answers)), ("shim.js", SHIM)):
@@ -186,20 +274,19 @@ def test_the_page_asks_for_the_answer_alone(tmp_path):
         assert done.returncode == 0, done.stderr
         given = {review.question_id(g.question): g.answer for g in review.read_session({"payload": done.stdout}, "page").given}
         assert given == {review.question_id(q): who.reply(q) for q in asked.questions}
-    half = {"answers": {"b.lent": "yes", "b.loans": "no", "r.books": "yes"}}
-    assert "incomplete" in export({**answers, review.question_id(general): half}, "zh").stderr
+    for question, half in ((general, {"answers": {".".join(general.paths[0]): "yes"}}), (moves, {"moves": {"b.lent": "yes", "b.loans": "no", "r.books": "yes"}})):
+        assert "incomplete" in export({**answers, review.question_id(question): half}, "zh").stderr
 
 
 def test_what_is_said_to_change_the_answer_really_does():
     rows = [fuzz_influence.judge_answers(seed) for seed in (9166, *range(9000, 9030))]  # 9166: the answer is one of the inputs
     assert not [r["wrong"] for r in rows if r["verdict"] == "WRONG"]
     claims = sum((r["claims"] for r in rows if r["verdict"] != "skipped"), Counter())
-    assert claims["decides"] >= 10 and claims["decides nothing"] >= 10 and claims["several answers"] >= 1 and not [c for c in claims if "?" in c]
+    assert min(claims[c] for c in ("decides", "decides nothing", "one value", "several values", "changes", "never changes")) >= 5 and not [c for c in claims if "?" in c]
 
 
 @pytest.mark.parametrize("kind", fuzz_influence.DAMAGE[-2:])
 def test_a_mistake_about_answers_is_noticed(kind, monkeypatch):
-    monkeypatch.setattr(influence, "_only_answer", influence._only_answer)
     for name in ("decides", "answers"):
         monkeypatch.setattr(Influence, name, Influence.__dict__[name])  # put back afterwards
     assert fuzz_influence.damaged(kind, range(9000, 9040)) is not None

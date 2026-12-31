@@ -8,8 +8,9 @@ what the contract accepts and permits for both. Many clauses only pass values al
 The same for "this value can be judged without looking at anything else": two acceptable inputs trade one value, and the
 interpreter says whether they are still acceptable.
 
-And for "this item can change the answer", asked about functions that change data as well: two acceptable inputs that differ
-at one place, and an outcome that is right for each.
+And for "this item can change the answer" (or the state of the order afterwards), asked about functions that do more than one
+thing: two acceptable inputs that differ at one place, and an outcome that is right for each. "This never changes" is the
+simplest claim of all: an input, and an outcome with another value.
 
     python benchmarks/fuzz_influence.py --count 500 --jobs 6
     python benchmarks/fuzz_influence.py --damage       would this experiment notice mistakes in the analysis?
@@ -40,7 +41,7 @@ from zeta.interp import EvalError, Interpreter, Undecided, conforms, same  # noq
 from zeta.lexer import LexError  # noqa: E402
 from zeta.mutate import contract_items  # noqa: E402
 from zeta.parser import ParseError  # noqa: E402
-from zeta.scenes import Compared, Decides, Explorer, Fact, Matters, get, put, variations  # noqa: E402
+from zeta.scenes import Changes, Compared, Explorer, Fact, Matters, get, put, variations  # noqa: E402
 from zeta.typecheck import TypeCheckError  # noqa: E402
 
 
@@ -277,60 +278,76 @@ def judge_answers(seed: int) -> dict[str, Any]:
     numbers = sorted({v for given in inputs for v in scenes.numbers(given)} | set(range(-2, 5)))
     wrong, claims, pairs, right = [], Counter(), 0, {}
 
-    def answers(given: dict[str, Any]) -> set[Any]:
-        """Some of the answers that are right. None at all if the input is not acceptable."""
+    def after(given: dict[str, Any]) -> list[dict[str, Any]]:
+        """Some of the outcomes that are right. None at all if the input is not acceptable."""
         key = json.dumps(given, sort_keys=True)
         if key not in right:
-            after = [{n: given[m] for n, m in zip(changed, some)} for some in itertools.product(given, repeat=len(changed))
-                     if all(conforms(given[m], outputs[n], base.structs) for n, m in zip(changed, some))]
-            after += [{n: guesses(outputs[n], base.structs, numbers, rng) for n in changed} for _ in range(6)]
-            tried = [{**a, "result": r} for a in after[:20] for r in ((True, False) if result == "bool" else (0, 1, 2, 3))]
+            data = [{n: given[m] for n, m in zip(changed, some)} for some in itertools.product(given, repeat=len(changed))
+                    if all(conforms(given[m], outputs[n], base.structs) for n, m in zip(changed, some))]
+            data += [{n: guesses(outputs[n], base.structs, numbers, rng) for n in changed} for _ in range(6)]
+            tried = [{**a, "result": r} for a in data[:20] for r in ((True, False) if result == "bool" else (0, 1, 2, 3))]
             valid, *good = verdicts(base, fn, given, tried)
-            right[key] = {o["result"] for o, v in zip(tried, good) if v is True} if valid is True else set()
+            right[key] = [o for o, v in zip(tried, good) if v is True] if valid is True else []
         return right[key]
 
-    def example(path: Any) -> None:
-        """Z3 says that there are two answers. The interpreter has to agree with its example."""
-        shown = explorer._find(*(lambda variables, facts: (variables, *facts))(*sees.answers(model, path, model.fn.ensures)))
+    def values(output: tuple[str, ...], *situations: dict[str, Any]) -> set[str]:
+        return {json.dumps(get(o, output)) for given in situations for o in after(given)}
+
+    def example(what: str, search: Any, path: Any, shows: Any) -> None:
+        """Z3 says that there is such a case. The interpreter has to agree with its example."""
+        variables, facts = search
+        shown = explorer._find(variables, *facts)
         if not isinstance(shown, list):
             if shown == influence.z3.unsat:
-                wrong.append(f"{path}: there are said to be two answers, but Z3 proves that there are none")
-            claims["two answers without an example"] += 1
+                wrong.append(f"{what}: Z3 proves the opposite")
+            claims["a claim without an example"] += 1
             return
-        given, rest, there = dict(zip(model.inputs, shown)), shown[len(model.inputs):], None
+        given, rest = dict(zip(model.inputs, shown)), shown[len(model.inputs):]
+        other = given
         if path is not None:
-            there, *rest = rest
-        other = given if path is None else put(given, whole(path), there)
-        one, two = dict(zip(model.output_types, rest)), dict(zip(model.output_types, rest[len(model.output_types):]))
-        said = [*verdicts(base, fn, given, [one]), *verdicts(base, fn, other, [two])]
-        claims["two answers from Z3"] += 1
-        if "undecided" not in said and (said != [True] * 4 or one["result"] == two["result"]):
-            wrong.append(f"{path}: {given} and {other} are said to have the answers {one} and {two}: {said}")
+            other = put(given, whole(path), rest.pop(0))
+        outcomes = [dict(zip(model.output_types, rest[i:])) for i in range(0, len(rest), len(model.output_types))]
+        said = [v for given, outcome in zip((given, other), outcomes) for v in verdicts(base, fn, given, [outcome])]
+        claims["an example from Z3"] += 1
+        if "undecided" not in said and (set(said) != {True} or not shows(given, *outcomes)):
+            wrong.append(f"{what}: {given}, {other}, {outcomes}: {said}")
 
-    single, several = sees.one_answer("f"), next((g for g in inputs if len(answers(g)) > 1), None)
-    claims["one answer" if single else "several answers" if single is False else "one answer?"] += 1
-    if several and single:
-        wrong.append(f"there is said to be one answer to {several}, but these are right: {answers(several)}")
-    if single is False and not several:
-        example(None)
-    for path in explorer.unasked("f", [], Decides):
-        place, found = whole(path), None
-        for given in rng.sample(inputs, min(len(inputs), 60)):
-            twin = put(given, place, get(rng.choice(inputs), place))
-            if place != path and len(get(twin, place)) != len(get(given, place)) or same(twin, given):
-                continue
-            pairs += 1
-            if len(answers(given) | answers(twin)) > 1 and answers(given) and answers(twin):
-                found = given, twin
-                break
-        mine, name = sees.decides("f", path), ".".join(path)
-        claims["decides?" if mine is None else "decides" if mine else "decides nothing"] += 1
-        if found and (mine is False or sees.agrees_about_answer("f", path, False) is True or sees.agrees_about_answer("f", path, True) is False):
-            wrong.append(f"{name} is said to change no answer: {found}")
-        if mine and not found:
-            example(path)
-        if mine is not None and explorer.agrees(Fact("decides", "f", {}, mine, path=path)) is not True:
-            wrong.append(f"{name}: the contract contradicts its own answer")
+    for path in explorer.unasked("f", [], Changes):
+        moves, name = sees.changes_data("f", path), ".".join(path)
+        seen = next((given for given in inputs if values(path, given) - {json.dumps(get(given, path))}), None)
+        claims["changes?" if moves is None else "changes" if moves else "never changes"] += 1
+        if seen and moves is False:
+            wrong.append(f"{name} is said to stay as it is: {seen}")
+        if moves and not seen:
+            example(f"{name} changes", sees.changed(model, path), None, lambda given, post, path=path: not same(get(given, path), get(post, path)))
+    parts = [path for path, _ in explorer._output_leaves(model)]
+    for output in rng.sample(parts, min(len(parts), 3)):
+        part = ".".join(output)
+        differs = lambda _, one, two, output=output: not same(get(one, output), get(two, output))  # noqa: E731
+        single, several = sees.one_answer("f", output), next((g for g in inputs if len(values(output, g)) > 1), None)
+        claims["one value" if single else "several values" if single is False else "one value?"] += 1
+        if several and single:
+            wrong.append(f"there is said to be one {part} for {several}, but these are right: {values(output, several)}")
+        if single is False and not several:
+            example(f"several {part}", sees.answers(model, None, model.fn.ensures, output), None, differs)
+        for path in explorer.unasked("f", [], Matters) if single else []:
+            place, found = whole(path), None
+            for given in rng.sample(inputs, min(len(inputs), 60)):
+                twin = put(given, place, get(rng.choice(inputs), place))
+                if place != path and len(get(twin, place)) != len(get(given, place)) or same(twin, given):
+                    continue
+                pairs += 1
+                if after(given) and after(twin) and len(values(output, given, twin)) > 1:
+                    found = given, twin
+                    break
+            mine, name = sees.decides("f", path, output), f"{'.'.join(path)} for {part}"
+            claims["decides?" if mine is None else "decides" if mine else "decides nothing"] += 1
+            if found and (mine is False or sees.agrees_about_answer("f", path, False, output) is True or sees.agrees_about_answer("f", path, True, output) is False):
+                wrong.append(f"{name} is said to change nothing: {found}")
+            if mine and not found:
+                example(name, sees.answers(model, path, model.fn.ensures, output), path, differs)
+            if mine is not None and explorer.agrees(Fact("decides", "f", {}, mine, path=path, output=output)) is not True:
+                wrong.append(f"{name}: the contract contradicts its own answer")
     return {**row, "verdict": "WRONG" if wrong else "fine", "wrong": wrong, "pairs": pairs, "claims": claims}
 
 
@@ -356,10 +373,9 @@ def _damage(kind: str) -> None:
         pairs = influence.Influence.pairs
         influence.Influence.pairs = lambda self, model, path, what: pairs(self, model, whole(path), what)  # type: ignore[method-assign]
     elif kind == "the data afterwards counts as the answer":
-        influence._only_answer = lambda clause, fn: True
-        influence.Influence.decides = lambda self, function, path: self.exists("outcome", function, path)  # type: ignore[method-assign]
+        influence.Influence.decides = lambda self, function, path, output=("result",): self.exists("outcome", function, path)  # type: ignore[method-assign]
     elif kind == "a promise about the data is a promise about the answer":
-        influence.Influence.answers = (lambda answers: lambda self, model, path, clauses: answers(self, model, path, clauses[:1]))(influence.Influence.answers)  # type: ignore[method-assign]
+        influence.Influence.answers = (lambda answers: lambda self, model, path, clauses, output=("result",): answers(self, model, path, clauses[:1], output))(influence.Influence.answers)  # type: ignore[method-assign]
 
 
 DAMAGE = ("values after the call are overlooked", "not found quickly means none", "calls are not followed", "old is overlooked",

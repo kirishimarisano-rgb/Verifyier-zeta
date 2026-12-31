@@ -62,7 +62,7 @@ from zeta.typecheck import typecheck_program
 
 MAX_CHANGES = 3
 _BEAM = 6
-_GENERAL = ("reach", "matters", "decides", "compared")  # facts about all situations at once: the quick search leaves them to Z3
+_GENERAL = ("reach", "matters", "changes", "decides", "compared")  # facts about all situations at once: the quick search leaves them to Z3
 _COMPARISONS = ("<", "<=", "==", "!=", ">=", ">")
 
 

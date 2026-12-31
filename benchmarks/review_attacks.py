@@ -30,7 +30,7 @@ from two_authors import meaningful  # noqa: E402
 from zeta.ast_nodes import BinOp, FnDecl, IntLit, Item, OldExpr, Program, StructDecl, VarExpr, is_int_type  # noqa: E402
 from zeta.mutate import leaves, with_clause  # noqa: E402
 from zeta.review import Record, check, contract_sha256, deck, make_session, question_id  # noqa: E402
-from zeta.scenes import Answer, Case, Choice, Compared, Decides, Explorer, Limit, Matters, Question, Reach, Span, flat, shaped, variations  # noqa: E402
+from zeta.scenes import Answer, Case, Changes, Choice, Compared, Decides, Explorer, Limit, Matters, Question, Reach, Span, flat, shaped, variations  # noqa: E402
 from zeta.typecheck import TypeCheckError, typecheck_program  # noqa: E402
 
 
@@ -81,6 +81,8 @@ def careless(kind: str) -> Callable[[Explorer, Question], Optional[Answer]]:
             return Answer(True, values=frozenset(q.values))
         if isinstance(q, Matters):
             return Answer(True, matters=frozenset(() if kind == "refuses everything" else q.paths))
+        if isinstance(q, Changes):
+            return Answer(True, changes=frozenset(() if kind == "refuses everything" else q.paths))
         if isinstance(q, Decides):
             return Answer(True, decides=frozenset(() if kind == "refuses everything" else q.paths))
         if isinstance(q, Compared):
@@ -114,6 +116,8 @@ def sloppy(truth: Explorer, q: Question, rng: random.Random, rate: float) -> Opt
         path, sets = rng.choice(q.paths), {"matters": right.matters, "limited": right.limited, "neither": frozenset(q.paths) - right.matters - right.limited}
         other = rng.choice([k for k, v in sets.items() if path not in v])
         return Answer(True, **{k: (v | {path} if k == other else v - {path}) for k, v in sets.items() if k != "neither"})
+    if isinstance(q, Changes):
+        return Answer(True, changes=right.changes ^ {rng.choice(q.paths)})
     if isinstance(q, Decides):
         return Answer(True, decides=right.decides ^ {rng.choice(q.paths)})
     if isinstance(q, Compared):

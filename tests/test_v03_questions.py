@@ -322,7 +322,7 @@ def test_solver_unknown_is_never_coverage(monkeypatch):
     assert not coverage.separated and not coverage.equivalent and not coverage.undefined and coverage.undecided
 
 
-@pytest.mark.parametrize("name, most", [("bank_transfer", 18), ("binary_search", 12)])  # 13 of the 18 are rows of one table, see scales.py
+@pytest.mark.parametrize("name, most", [("bank_transfer", 20), ("binary_search", 12)])  # 13 of the 20 are rows of one table, see scales.py; 2 are about each account alone
 def test_small_examples_need_few_questions(name, most):
     items = contract_items(example(name))
     explorer = Explorer(items)

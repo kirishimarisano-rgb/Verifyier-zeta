@@ -8,7 +8,8 @@ A question shows plain values and never the contract. There are six kinds:
   - Span:   "Nothing else changes. For which ages is the answer still yes?" for one more rule, and "for which ages can it be
             yes at all?" for a rule that is too strict; see edges.py.
   - Matters: "Which of these inputs can change what comes out?" for requirements the contract never mentions.
-  - Decides: "Which of them can change the answer?" where the function changes data as well.
+  - Changes: "Which data can be different after the call?"
+  - Decides: "Which of them can change the answer?" where the function does more than one thing; the same for everything that it changes.
   - Compared: "Which of these have to be compared with each other to see whether the data is valid?" for the same reason.
 
 Each answer yields facts, such as "refund(o, 0) must be refused". A fact mentions no contract, so it can be held
@@ -50,7 +51,7 @@ from zeta.ast_nodes import (
 )
 from zeta.contract_checks import ContractModel, Leaf, Outcome, Typed, ValueMismatch, differ, find, from_model, to_z3
 from zeta.edges import Edges, can_answer
-from zeta.influence import NOTHING, RESULT, VALID, Influence, aspects
+from zeta.influence import NOTHING, RESULT, VALID, Influence, aspects, whole
 from zeta.instances import ground, limit_work
 from zeta.interp import Env, Interpreter, Undecided, Undefined, conforms, same
 from zeta.mutate import Mutant, amount_mutants, edge_mutants, edit_mutants, exception_mutants, gap_mutants, inner_gap_mutants, walk
@@ -144,14 +145,26 @@ class Compared:
 
 
 @dataclass
-class Decides:
+class Changes:
     function: str
-    paths: list[Path]  # like Matters
+    paths: list[Path]  # all data that the function could change, or the part that nobody was asked about yet
 
     inputs: Env = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
-        return {"kind": "decides", "function": self.function, "paths": [list(p) for p in self.paths]}
+        return {"kind": "changes", "function": self.function, "paths": [list(p) for p in self.paths]}
+
+
+@dataclass
+class Decides:
+    function: str
+    paths: list[Path]  # like Matters
+    output: Path = ("result",)  # the part of the outcome that is asked about
+
+    inputs: Env = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"kind": "decides", "function": self.function, "paths": [list(p) for p in self.paths], **({} if self.output == ("result",) else {"output": list(self.output)})}
 
 
 @dataclass
@@ -167,8 +180,8 @@ class Span:
                 **({} if self.aim is None else {"result": self.aim})}
 
 
-Question = Case | Choice | Limit | Reach | Matters | Decides | Compared | Span
-GENERAL = (Reach, Matters, Decides, Compared)  # about all situations at once
+Question = Case | Choice | Limit | Reach | Matters | Changes | Decides | Compared | Span
+GENERAL = (Reach, Matters, Changes, Decides, Compared)  # about all situations at once
 
 
 @dataclass(frozen=True)
@@ -185,12 +198,13 @@ class Answer:
     gaps: frozenset[int] = frozenset()  # Limit and Span: exceptions between `low` and `high`
     other: bool = False  # Limit and Span: "it is more complicated than a range with exceptions"
     compared: frozenset[Path] = frozenset()  # Compared: the inputs that cannot be judged without looking at others
-    decides: frozenset[Path] = frozenset()  # Decides: the inputs that can change the answer
+    changes: frozenset[Path] = frozenset()  # Changes: the data that can be different afterwards
+    decides: frozenset[Path] = frozenset()  # Decides: the inputs that can change this part of the outcome
 
 
 @dataclass
 class Fact:
-    kind: str  # "input" | "case" | "outcome" | "limit" | "reach" | "matters" | "decides" | "compared" | "span"
+    kind: str  # "input" | "case" | "outcome" | "limit" | "reach" | "matters" | "changes" | "decides" | "compared" | "span"
     function: str
     inputs: Env
     says: Any  # bool; for reach the possible values; for a limit and a span the answer itself
@@ -199,6 +213,7 @@ class Fact:
     path: Path = ()
     of: Optional[tuple[int, ...]] = None  # "span" about codes: the values that were judged
     aim: Optional[int] = None  # "span" about a result that is a code
+    output: Path = ("result",)  # "decides": the part of the outcome
 
 
 def facts_of(question: Question, answer: Answer) -> list[Fact]:
@@ -211,8 +226,10 @@ def facts_of(question: Question, answer: Answer) -> list[Fact]:
         return [Fact("span", f, question.inputs, answer, path=question.path, of=None if question.values is None else tuple(question.values), aim=question.aim)]
     if isinstance(question, Matters):
         return [Fact("matters", f, {}, RESULT if path in answer.matters else VALID if path in answer.limited else NOTHING, path=path) for path in question.paths]
+    if isinstance(question, Changes):
+        return [Fact("changes", f, {}, path in answer.changes, path=path) for path in question.paths]
     if isinstance(question, Decides):
-        return [Fact("decides", f, {}, path in answer.decides, path=path) for path in question.paths]
+        return [Fact("decides", f, {}, path in answer.decides, path=path, output=question.output) for path in question.paths]
     if isinstance(question, Compared):
         return [Fact("compared", f, {}, path in answer.compared, path=path) for path in question.paths]
     facts = [Fact("input", f, inputs, answer.allowed)]
@@ -310,7 +327,7 @@ class Contract:
         if fn is None:
             return False
         try:
-            if fact.kind in ("reach", "matters", "decides", "compared"):
+            if fact.kind in ("reach", "matters", "changes", "decides", "compared"):
                 return None  # a statement about all inputs, see Explorer.agrees
             if fact.kind == "limit":
                 return self._agrees_limit(fn, fact)
@@ -1241,7 +1258,7 @@ class Explorer:
         """Questions that are useful for every contract, before looking at any near miss."""
         for name, model in self.models.items():
             example = self.examples[name]
-            for kind in (Matters, Decides, Compared):
+            for kind in (Matters, Changes, Compared):
                 if (left := self.unasked(name, [*self.questions, *self.again], kind)) and (answer := self.reply(general := kind(name, left))) is not None:
                     self.must.add(self.add(general, answer))
             if example is not None:
@@ -1250,6 +1267,9 @@ class Explorer:
                 for question, answer in self._reaches(name):
                     self.must.add(self.add(question, answer))
             try:
+                for general in self.decisions(name, [*self.questions, *self.again]):
+                    if (answer := self.reply(general)) is not None:
+                        self.must.add(self.add(general, answer))
                 for more in (self.edges, self.scales):
                     for question, answer in more.missing(name, [f for facts in self.facts for f in facts]):
                         self.must.add(self.add(question, answer))
@@ -1263,16 +1283,27 @@ class Explorer:
                         self.add(*asked)
 
     def unasked(self, function: str, questions: Iterable[Question], kind: type) -> list[Path]:
-        """The inputs of a fn about which nobody was asked whether they matter, whether they can change the answer, or whether
-        they have to be compared. With one input there is nothing to ask."""
+        """The inputs of a fn about which nobody was asked whether they matter, whether they can change, or whether they have to
+        be compared. With one input there is nothing to compare, and it matters or the function is pointless."""
         model = self.models[function]
-        leaves = self._leaves(model)
-        paths = [path for path, _ in leaves] if kind is Compared else aspects(leaves)
+        leaves = [leaf for leaf in self._leaves(model) if kind is not Changes or leaf[0][0] in model.output_types]
+        paths = aspects(leaves) if kind is Matters else [path for path, _ in leaves]
         known = {path for q in questions if isinstance(q, kind) and q.function == function for path in q.paths}
-        left = [path for path in paths if path not in known] if len(paths) > 1 and (model.output_types or kind is Compared) else []
-        if kind is Decides and not (left and model.returns_value and len(model.output_types) > 1 and self.influence.one_answer(function) is not False):
-            return []
-        return left
+        return [path for path in paths if path not in known] if kind is Changes or len(paths) > 1 and (model.output_types or kind is Compared) else []
+
+    def decisions(self, function: str, questions: Iterable[Question]) -> list[Decides]:
+        """For each part of the outcome that is asked about alone: the inputs which make a difference elsewhere, but not here.
+        That is where a forgotten rule hides, because "it matters" is right anyway. As many inputs that do change this
+        part are mixed in, or the question would give the answer away. What somebody was asked before is left out."""
+        paths, given, found = aspects(self._leaves(self.models[function])), list(questions), []
+        for output in self.influence.outputs(function) if len(paths) > 1 else []:
+            known = {path for q in given if isinstance(q, Decides) and q.function == function and q.output == output for path in q.paths}
+            others = [path for path in paths if whole(path) != output]  # whether something can stay as it is, is no useful question
+            hidden = [path for path in others if self.influence.agrees_about_answer(function, path, True, output) is not True and self.influence.agrees(function, path, RESULT) is not False]
+            if left := [path for path in hidden if path not in known]:
+                shown = {*left, *[path for path in others if path not in known and self.influence.decides(function, path, output)][:len(left)]}
+                found.append(Decides(function, [path for path in others if path in shown], output))
+        return found
 
     def reply(self, question: Question) -> Optional[Answer]:
         """What someone would answer who wants exactly this contract. None if the question cannot express it."""
@@ -1285,8 +1316,11 @@ class Explorer:
         if isinstance(question, Matters):
             said = {path: self.influence.expected(name, path) for path in question.paths}
             return Answer(True, matters=frozenset(p for p in said if said[p] == RESULT), limited=frozenset(p for p in said if said[p] == VALID))
+        if isinstance(question, Changes):
+            moves = {path: self.influence.changes_data(name, path) for path in question.paths}
+            return None if None in moves.values() else Answer(True, changes=frozenset(p for p in moves if moves[p]))
         if isinstance(question, Decides):
-            told = {path: self.influence.decides(name, path) for path in question.paths} if self.influence.one_answer(name) else {(): None}
+            told = {path: self.influence.decides(name, path, question.output) for path in question.paths} if self.influence.one_answer(name, question.output) else {(): None}
             return None if None in told.values() else Answer(True, decides=frozenset(p for p in told if told[p]))
         if isinstance(question, Compared):
             found = {path: self.influence.compared(name, path) for path in question.paths}
@@ -1407,8 +1441,11 @@ class Explorer:
                 return (self.reach(fact.function, fact.path) or []) == fact.says
             if fact.kind == "matters":
                 return self.influence.agrees(fact.function, fact.path, fact.says)
+            if fact.kind == "changes":
+                moves = self.influence.changes_data(fact.function, fact.path)
+                return None if moves is None else moves == fact.says
             if fact.kind == "decides":
-                return self.influence.agrees_about_answer(fact.function, fact.path, fact.says)
+                return self.influence.agrees_about_answer(fact.function, fact.path, fact.says, fact.output)
             if fact.kind == "compared":
                 mine = self.influence.compared(fact.function, fact.path)
                 return None if mine is None else mine == fact.says

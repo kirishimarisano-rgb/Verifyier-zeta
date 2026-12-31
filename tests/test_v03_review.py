@@ -24,7 +24,7 @@ from zeta.keys import RECEIPT_DOMAIN, REVIEW_DOMAIN, load_signers, new_key, vali
 from zeta.mutate import contract_items, edit_mutants
 from zeta.registry import ReviewError
 from zeta.review import Record, check, deck, make_session, read_record, record_text, sign
-from zeta.scenes import Answer, Case, Choice, Compared, Decides, Explorer, Limit, Matters, Reach, Span, flat, get
+from zeta.scenes import Answer, Case, Changes, Choice, Compared, Decides, Explorer, Limit, Matters, Reach, Span, flat, get
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -820,6 +820,8 @@ def draft(explorer: Explorer, question, answer: Answer) -> dict:
         return {"complex": True, "gaps": "5, x"}
     if isinstance(question, Matters):
         return {"matters": {".".join(p): "result" if p in answer.matters else "valid" if p in answer.limited else "nothing" for p in question.paths}}
+    if isinstance(question, Changes):
+        return {"moves": {".".join(p): "yes" if p in answer.changes else "no" for p in question.paths}}
     if isinstance(question, Decides):
         return {"answers": {".".join(p): "yes" if p in answer.decides else "no" for p in question.paths}}
     if isinstance(question, Compared):
