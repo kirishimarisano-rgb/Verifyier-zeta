@@ -51,16 +51,22 @@ def ground(claims: Iterable[z3.BoolRef]) -> Optional[list[z3.BoolRef]]:
     if not _QUANTIFIED(goal):
         return None
     # Afterwards every "for all" is something that has to hold, and every "there is" has become a new constant.
-    formulas = [f for f in z3.Tactic("snf")(goal)[0]]
+    (same,) = z3.Tactic("snf")(goal)  # one goal; more of them would mean "one of these", and the first says nothing then
+    return instances(list(same))
+
+
+def instances(formulas: list[z3.ExprRef]) -> list[z3.ExprRef]:
+    """The formulas with every "for all" replaced by what it says about a few numbers."""
     numbers = [e for e in _parts(formulas) if z3.is_int(e) and z3.is_const(e) and e.decl().kind() == z3.Z3_OP_UNINTERPRETED]
     terms = [*sorted(numbers, key=lambda e: ("!" not in e.decl().name(), e.decl().name()))[:MAX_TERMS - 1], z3.IntVal(0)]
-    done: dict[tuple[int, int], z3.ExprRef] = {}
+    # Z3 gives the number of an expression that is gone to the next one. So each expression is kept next to its result.
+    done: dict[tuple[int, int], tuple[z3.ExprRef, z3.ExprRef]] = {}
 
     def without(e: z3.ExprRef, depth: int) -> z3.ExprRef:
         key = (e.get_id(), depth)
         if key not in done:
-            done[key] = _without(e, depth)
-        return done[key]
+            done[key] = e, _without(e, depth)
+        return done[key][1]
 
     def _without(e: z3.ExprRef, depth: int) -> z3.ExprRef:
         if z3.is_quantifier(e):

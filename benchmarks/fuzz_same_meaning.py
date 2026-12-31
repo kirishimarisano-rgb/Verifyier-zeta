@@ -9,6 +9,7 @@ if `zeta audit` refuses it for that reason, which is tried every time.
 and in every situation that it shows, one of them has to permit what the other forbids.
 
     python benchmarks/fuzz_same_meaning.py --count 300 --jobs 6
+    python benchmarks/fuzz_same_meaning.py --nested       contracts with "for all k there is a j", which are proved in their own way
     python benchmarks/fuzz_same_meaning.py --damage       would this experiment notice a careless verdict?
 """
 
@@ -20,6 +21,7 @@ import random
 import sys
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
+from functools import partial
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
@@ -41,13 +43,35 @@ from zeta.scenes import Explorer, near_misses, variations  # noqa: E402
 from zeta.typecheck import TypeCheckError  # noqa: E402
 
 
-def contract(seed: int) -> tuple[Program, list[dict[str, Any]]]:
+def nested(rng: random.Random, arrays: list[str], depth: int = 0, outer: tuple[tuple[str, str], ...] = ()) -> str:
+    """A claim about elements, about pairs of them, or about triples."""
+    k, a = "kjm"[depth], rng.choice(arrays)
+    seen = (*outer, (k, a))
+
+    def test() -> str:
+        (i, x), (j, y) = rng.choice(seen), rng.choice(seen)
+        left, right = rng.choice(((f"{x}[{i}]", f"{y}[{j}]"), (i, j), (f"{x}[{i}]", str(rng.randint(-1, 3))), (f"{x}[{i}]", j)))
+        return f"{left} {rng.choice(('<=', '<', '==', '!=', '>='))} {right}"
+
+    inside = nested(rng, arrays, depth + 1, seen) if depth == 0 or depth == 1 and rng.random() < 0.3 else test()
+    for _ in range(rng.randint(0, 2)):
+        more = nested(rng, arrays, depth + 1, seen) if depth == 0 and rng.random() < 0.4 else test()
+        inside = f"({inside} {rng.choice(('&&', '||', '==>'))} {more})"
+    every = rng.random() < 0.6
+    return f"({'forall' if every else 'exists'} |{k}: int| 0 <= {k} && {k} < len({a}) {'==>' if every else '&&'} {inside})"
+
+
+def contract(seed: int, pairs: bool = False) -> tuple[Program, list[dict[str, Any]]]:
     rng = random.Random(seed)
     writer = Writer(rng, False)
     head, body, result = writer.program()
     inputs = writer.inputs(600)
     for _ in range(20):
-        clauses = [writer.promise(result) for _ in range(rng.randint(1, 3))]
+        clauses = [writer.promise(result) for _ in range(rng.randint(0 if pairs else 1, 3))]
+        if pairs:
+            if not (arrays := writer.terms(result)[2]):
+                raise Skip("no arrays")
+            clauses += [nested(rng, arrays) if rng.random() < 0.7 else f"({writer.promise(result)} {rng.choice(('==>', '||'))} {nested(rng, arrays)})" for _ in range(rng.randint(1, 2))]
         extra = [writer.promise(result, 0) for _ in range(2)]
         extra = [c for c in extra if "result" not in c and "old(" not in c]  # a rule about the input
         try:
@@ -106,10 +130,10 @@ def compared(program: Program, mutant: Mutant, differ: bool) -> tuple[str, list[
     return "situations" if result.situations else "undecided", wrong
 
 
-def judge(seed: int) -> dict[str, Any]:
+def judge(seed: int, pairs: bool = False) -> dict[str, Any]:
     row: dict[str, Any] = {"seed": seed}
     try:
-        program, inputs = contract(seed)
+        program, inputs = contract(seed, pairs)
     except Skip as skip:
         return {**row, "verdict": "skipped", "why": str(skip)}
     items = contract_items(program)
@@ -174,6 +198,7 @@ def main() -> int:
     parser.add_argument("--count", type=int, default=200)
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--jobs", type=int, default=6)
+    parser.add_argument("--nested", action="store_true")
     parser.add_argument("--damage", action="store_true")
     args = parser.parse_args()
     first = args.seed * 1_000_000
@@ -183,7 +208,7 @@ def main() -> int:
         return 0 if n else 1
     rows = []
     with ProcessPoolExecutor(args.jobs) as pool:
-        for row in pool.map(judge, range(first, first + args.count)):
+        for row in pool.map(partial(judge, pairs=args.nested), range(first, first + args.count)):
             rows.append(row)
             if row["verdict"] == "HOLE":
                 print(f"HOLE, seed {row['seed']}: " + "\n    ".join(row["holes"]), flush=True)

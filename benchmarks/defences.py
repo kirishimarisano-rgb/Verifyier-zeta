@@ -59,6 +59,8 @@ DEFENCES: dict[str, list[tuple[str, str, str, str]]] = {
         ("the order of the options", "review.py", "    options = sorted(question.options,", "    options = list(question.options) or sorted(question.options,"),
     ],
     "codes": [
+        ("a list of names never replaces a file", "review_cli.py", "        with out.open(\"x\", encoding=\"utf-8\", newline=\"\\n\") as file:", "        with out.open(\"w\", encoding=\"utf-8\", newline=\"\\n\") as file:"),
+        ("one name does not hide the other codes", "review_page.py", "v if k == \"values\" and any(v.values()) else _filled(v)", "_filled(v)"),
         ("the page does not show the limit that it asks for", "review_page.js", "  if (open !== undefined && path === open) return moving();\n", ""),
         ("a question with a situation stands alone", "review_page.js", "const free = q => q.kind === \"span\" && !Object.keys(q.inputs).length;", "const free = q => q.kind === \"span\";"),
         ("results that are codes", "edges.py", "            self._aims[function] = [None] if answers_yes(model) else [v for v in codes if v != spare]", "            self._aims[function] = [None] if answers_yes(model) else []"),
@@ -109,6 +111,8 @@ DEFENCES: dict[str, list[tuple[str, str, str, str]]] = {
         ("a doubt about borderline cases", "edges.py", "                if never is None:\n                    raise Undecided(f\"Z3 cannot tell whether {function} can only just", "                if never is None:\n                    break\n                    raise Undecided(f\"Z3 cannot tell whether {function} can only just"),
     ],
     "compared": [
+        ("an exception that was forgotten", "scenes.py", "*exception_mutants(items), ", ""),
+        ("an exception to one of several conditions", "mutate.py", "                        yield (*place, (side, None)), part", "                        pass"),
         ("everybody says what has to be compared", "review.py", "        if left := explorer.unasked(name, [g.question for g in about], Compared):", "        if left := []:"),
         ("what the reviewer says about comparisons", "scenes.py", "                return None if mine is None else mine == fact.says", "                return True"),
         ("a doubt about comparisons", "scenes.py", "                return None if mine is None else mine == fact.says", "                return mine is None or mine == fact.says"),
@@ -118,6 +122,7 @@ DEFENCES: dict[str, list[tuple[str, str, str, str]]] = {
         ("exceptions have to be asked for", "review.py", '        _keys(raw, {"allowed", "low", "high", "gaps"}, set(), where)', '        _keys(raw, {"allowed", "low", "high"}, {"gaps"}, where)\n        raw.setdefault("gaps", [])'),
         ("one item alone cannot be compared", "review_page.js", "[p.join(\".\")]]) && !lonely(q, a);", "[p.join(\".\")]]);"),
         ("only what is weaker is tried first", "instances.py", "        return e if not any(z3.is_quantifier(p) for p in _parts([e])) else z3.BoolVal(True)", "        return e if not any(z3.is_quantifier(p) for p in _parts([e])) else z3.BoolVal(False)"),
+        ("an instance of another formula", "instances.py", "            done[key] = e, _without(e, depth)\n", "            done[key] = None, _without(e, depth)\n"),
         ("proofs without luck", "scenes.py", "        if self._grounded(variables, claims):\n            return True\n", ""),
         ("the limit is work and not time", "instances.py", '    solver.set("rlimit", ms * _WORK_PER_MS)\n', ""),
     ],

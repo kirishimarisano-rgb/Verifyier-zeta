@@ -21,7 +21,8 @@ whoever keeps them also keeps the original.
     python benchmarks/contract_errors.py --group fresh         other contracts, which the review was not developed with
 
 The contracts in unseen/ were written when the review was finished and showed one more gap, which was closed. Those in fresh/
-were written before that and not looked at until the end.
+were written before that and not looked at until the end. They showed a forgotten exception, which is why there are
+exception_mutants now. For an honest number, write new ones.
 """
 
 from __future__ import annotations

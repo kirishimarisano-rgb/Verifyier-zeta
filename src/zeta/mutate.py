@@ -491,6 +491,48 @@ def inner_gap_mutants(items: list[Item]) -> Iterator[Mutant]:
                         yield from _finish(items, index, part, position, clause, replace_at(clause, path, new), "gap", "missing-condition", new, node, seen)
 
 
+def _single_tests(clause: Expr, whole: bool) -> Iterator[tuple[Place, Expr]]:
+    """The tests that all have to be met, one by one, and the whole they belong to."""
+    for path, node in _choices(clause, whole):
+        yield path, node
+        todo = [(path, node)]
+        while todo:
+            place, e = todo.pop()
+            if isinstance(e, BinOp) and e.op == "&&":
+                for side, part in (("left", e.left), ("right", e.right)):
+                    todo.append(((*place, (side, None)), part))
+                    if not (isinstance(part, BinOp) and part.op == "&&"):
+                        yield (*place, (side, None)), part
+
+
+def exception_mutants(items: list[Item]) -> Iterator[Mutant]:
+    """`hour < 22` where `hour < 22 || in_a_bar` was meant: the counterpart of a forgotten condition is a forgotten exception.
+
+    Only for promises. Whether data is acceptable is asked about in other ways, see `compared` in influence.py."""
+    structs = {it.name: it for it in items if isinstance(it, StructDecl)}
+    helpers = {it.name: it for it in items if isinstance(it, SpecFnDecl)}
+    used, todo = set(), [e for it in items if isinstance(it, FnDecl) for e in it.ensures]
+    while todo:
+        for _, node, _, _ in walk(todo.pop()):
+            if isinstance(node, CallExpr) and node.callee in helpers and node.callee not in used:
+                used.add(node.callee)
+                todo.append(helpers[node.callee].body)
+    seen: set[str] = set()
+    for index, item in enumerate(items):
+        if not isinstance(item, FnDecl) and not (isinstance(item, SpecFnDecl) and item.name in used):
+            continue
+        mutable = {p.name for p in item.params if p.mutable}
+        conditions = [(c, format_expr(next(n for _, n, _, _ in walk(c) if isinstance(n, (VarExpr, FieldExpr))))) for c in _conditions(items, item, structs)]
+        for part, position, clause in _parts(item):
+            if part == "body" or part == "ensures" and isinstance(item, FnDecl):
+                for path, node in _single_tests(clause, part == "body"):
+                    about = {format_expr(n) for _, n, _, _ in walk(node)}
+                    for condition, name in conditions:
+                        if name not in about:
+                            new = BinOp("||", node, _before(condition, mutable), node.span)
+                            yield from _finish(items, index, part, position, clause, replace_at(clause, path, new), "gap", "missing-exception", new, node, seen)
+
+
 def _quantities(e: Expr, codes: set[str]) -> Iterator[tuple[Place, Expr]]:
     """The amounts that an expression reads: `a.debt`, `old(stock)[shelf]`, but no code, and nothing that depends on a quantified name."""
     found: dict[Place, Expr] = {}

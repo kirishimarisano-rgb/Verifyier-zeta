@@ -51,7 +51,7 @@ from zeta.edges import Edges, can_answer
 from zeta.influence import NOTHING, RESULT, VALID, Influence
 from zeta.instances import ground, limit_work
 from zeta.interp import Env, Interpreter, Undecided, Undefined, conforms, same
-from zeta.mutate import Mutant, amount_mutants, edge_mutants, edit_mutants, gap_mutants, inner_gap_mutants, walk
+from zeta.mutate import Mutant, amount_mutants, edge_mutants, edit_mutants, exception_mutants, gap_mutants, inner_gap_mutants, walk
 from zeta.plugins import Budget
 from zeta.scales import Scales
 from zeta.typecheck import typecheck_program
@@ -382,7 +382,7 @@ def affected(mutant: Mutant, facts: Iterable[Fact]) -> list[Fact]:
 
 
 def near_misses(items: list[Item]) -> list[Mutant]:
-    return [*edit_mutants(items), *gap_mutants(items), *inner_gap_mutants(items), *amount_mutants(items), *edge_mutants(items)]
+    return [*edit_mutants(items), *gap_mutants(items), *inner_gap_mutants(items), *exception_mutants(items), *amount_mutants(items), *edge_mutants(items)]
 
 
 # ---------------------------------------------------------------------------

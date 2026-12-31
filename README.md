@@ -9,7 +9,7 @@ A mini Rust-like formal verification language (**Zeta**, `.zeta` / `.zeta.spec`)
 - **Contract Auditor** (`auditor.py`): Detects contradictory `requires` (including those of a `spec fn`), infeasible `ensures` and undefined contract expressions, generates 2 valid + 2 invalid concrete inputs, and rejects overly loose specs by trying lazy implementations (`false`, `true`, `[]`, zero-struct, no-op, unchanged param) and searching for **any** constant that satisfies `ensures` on every valid input.
 - **Verified-Only Code Generator** (`codegen.py`): `zeta build --target python|rust` emits executable Python 3.12 or Rust ONLY after both `monitor` and `verify` pass (no bypass flag), with optional `--compile-check` via `rustc`. If the target compiler rejects the code, no file is written. User names may collide with anything in the target language (`struct Vec`, `struct std`, `fn drop`, a parameter named like a function).
 - **Plugin Bus** (`registry.py`, `plugins.py`): opt-in checks that can only make a verdict stricter. Contract plugins find unlocked fields, ambiguous outcomes and disagreement with hand-written golden cases. Build plugins add runtime entry guards and a verification receipt. External plugins run as subprocesses. Without plugin options nothing changes, including the speed.
-- **Contract Review by People Who Cannot Read Contracts** (`review.py`, `scenes.py`, `influence.py`, `edges.py`, `scales.py`, `instances.py`, `mutate.py`, `interp.py`, `review_page.*`): `zeta review ask` writes a self-contained page with concrete situations ("500 paid, 501 to be refunded: is that possible, and what comes out?"). The answers rule out every contract that is almost like this one, and Z3 proves the rest to mean the same. For rules that nobody wrote down, one question per function asks which inputs can change what comes out at all, and yes-or-no functions are examined where every limit is only just met (a missing rule) and where everything is as favourable as possible (a rule that is too strict). Functions that calculate something get one table with small, medium and large numbers (a missing cap, minimum or step). Two people can answer independently, and after a change only the difference is asked again.
+- **Contract Review by People Who Cannot Read Contracts** (`review.py`, `scenes.py`, `influence.py`, `edges.py`, `scales.py`, `instances.py`, `mutate.py`, `interp.py`, `review_page.*`): `zeta review ask` writes a self-contained page with concrete situations ("500 paid, 501 to be refunded: is that possible, and what comes out?"). The answers rule out every contract that is almost like this one, and Z3 proves the rest to mean the same. For rules that nobody wrote down, one question per function asks which inputs can change what comes out at all, and functions that answer yes or no, or with a code, are examined where every limit is only just met (a missing rule) and where everything is as favourable as possible (a rule that is too strict). Functions that calculate something get one table with small, medium and large numbers (a missing cap, minimum or step). Two people can answer independently, and after a change only the difference is asked again.
 - **From Two Contracts, or From Answers, to the Right One** (`contract_diff.py`, `repair.py`): `zeta review diff` finds the situations in which two independently written contracts disagree. `zeta review repair` proposes the small change that makes a contract agree with every answer. If a whole rule is missing, it asks further questions and then writes the rule down.
 - **Signed Chain** (`keys.py`, `chain.py`): Ed25519 signatures bind answers to auditors and receipts to build systems. `zeta receipt verify` walks from an artifact back to the people, and notices a return to an older contract.
 - **No Single Point of Trust** (`cross_check.py`, `smt2.py`, `translation_check.py`, `sampling.py`): cvc5 proves every obligation a second time from plain SMT-LIB2. The finished Python or Rust is run against an independent reference interpreter on hundreds of inputs.
@@ -90,8 +90,10 @@ Only `bank_transfer` and `order_settlement` pass `--profile deep`. The other thr
 ### Reviews, signatures and second opinions
 
 ```bash
+# Names, units and codes in everyday language: fill in the empty list that this writes
+zeta review words my.zeta.spec
 # Ask a person. The page works offline and never shows the contract
-zeta review ask my.zeta.spec --reviewer Ming -o ming.html
+zeta review ask my.zeta.spec --reviewer Ming --words my.zeta.words.json -o ming.html
 zeta review check my.zeta.spec --review my.Ming.zeta.review.json
 
 # Two contracts for one wish: a page with the situations in which they disagree
@@ -182,6 +184,7 @@ src/zeta/
 docs/            # zeta-lang.md: language cheat sheet, executed by the tests
 examples/        # 5 verified specs, lockfiles, and implementations; golden cases for order_settlement
 benchmarks/      # Reproducible experiments: wrong contracts, attacks, random programs, broken tools, missing defences, speed
+  unseen/, fresh/  # Contracts from other fields. PROGRESS_V03.md has the first result with fresh/, before anything was improved with it
 prompts/         # Role prompts: spec interviewer, implementer, security auditor
-tests/           # 1120 pytest tests (functional, bug-injection, rustc execution, red-team, plugins)
+tests/           # 1126 pytest tests (functional, bug-injection, rustc execution, red-team, plugins)
 ```

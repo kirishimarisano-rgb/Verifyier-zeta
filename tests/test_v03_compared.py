@@ -18,7 +18,7 @@ from v03_shared import load, rules
 from zeta import instances, review, review_page
 from zeta.influence import Influence
 from zeta.instances import ground
-from zeta.mutate import contract_items
+from zeta.mutate import contract_items, exception_mutants
 from zeta.registry import ReviewError
 from zeta.review import Record, check, deck, make_session
 from zeta.scenes import Answer, Compared, Explorer, Limit, near_misses
@@ -76,6 +76,48 @@ def test_a_forgotten_condition_about_two_inputs(rule):
     backwards = by(meant, itself)
     assert any("can be judged without looking at anything else, but this contract refuses some values only because of other data" in f.message for f in backwards)
     assert not by(meant, person)
+
+
+SHOP = """
+spec fn open(hour: u32) -> bool { hour >= 5 && hour < 22 }
+fn sell(kind: u32, age: u32, hour: u32, bar: bool) -> bool
+    requires { kind <= 2; age <= 120; hour <= 23; }
+    ensures {
+        kind == 0 ==> result;
+        kind == 1 ==> result == (age >= 16 && (bar || hour >= 5 && hour < 22));
+        kind == 2 ==> result == (age >= 18 && SPIRITS);
+    };
+"""
+
+
+@pytest.mark.parametrize("meant, written", [
+    ("(bar || hour >= 5 && hour < 22)", "hour >= 5 && hour < 22"),
+    ("(bar || open(hour))", "open(hour)"),
+])
+def test_a_forgotten_exception(meant, written):
+    """In a bar it is never too late, but only one of the two clauses says so. Both look complete."""
+    meant, wrong = load(SHOP.replace("SPIRITS", meant)), load(SHOP.replace("SPIRITS", written))
+    assert "REVIEW_DISAGREES" in {f.rule for f in by(wrong, Explorer(contract_items(meant)))}
+    assert not by(wrong, Explorer(contract_items(wrong))) and not by(meant, Explorer(contract_items(meant)))
+
+
+def test_where_an_exception_can_be_missing():
+    program = load(SHOP.replace("SPIRITS", "open(hour)"))
+    found = list(exception_mutants(contract_items(program)))
+    after = {m.after for m in found}
+    assert {"kind == 2 ==> result == (age >= 18 && (open(hour) || bar))", "kind == 2 ==> result == ((age >= 18 || !bar) && open(hour))",
+            "kind == 1 ==> result == (age >= 16 && (bar || (hour >= 5 || kind != 2) && hour < 22))"} <= after
+    assert len(after) == len(found) and all(m.operator == "missing-exception" for m in found)
+
+
+def test_an_exception_can_be_missing_in_a_helper():
+    program = load("""
+        spec fn late(hour: u32, bar: bool) -> bool { hour >= 22 }
+        spec fn known(kind: u32, bar: bool) -> bool { kind <= 1 }
+        fn sell(kind: u32, hour: u32, bar: bool) -> bool requires { known(kind, bar); hour <= 23; } ensures { result == !late(hour, bar); };""")
+    found = list(exception_mutants(contract_items(program)))
+    assert {m.after for m in found if m.owner == "late"} == {"hour >= 22 || bar", "hour >= 22 || !bar"}
+    assert {m.owner for m in found} == {"sell", "late"}  # which data is acceptable is asked about in other ways, so not `known`
 
 
 def test_the_question_cannot_be_left_out(monkeypatch):
@@ -236,6 +278,42 @@ def test_instances_never_prove_something_wrong():
         assert not (impossible and holds), claims
         proved, possible = proved + impossible, possible + holds
     assert proved > 20 and possible > 100
+
+
+def test_an_instance_is_never_taken_from_another_formula():
+    """Z3 reuses the number of an expression that is gone. A memory that only keeps numbers then answers with something else,
+    and two contracts that differ were "proved" to mean the same."""
+
+    def fresh(e, depth=0):  # the same without any memory
+        if z3.is_quantifier(e):
+            if not e.is_forall() or depth == instances.MAX_DEPTH:
+                return z3.BoolVal(True)
+            values = itertools.islice(itertools.product(terms, repeat=e.num_vars()), instances.MAX_INSTANCES)
+            return z3.And(*[fresh(z3.substitute_vars(e.body(), *v), depth + 1) for v in values])
+        if z3.is_and(e) or z3.is_or(e):
+            parts = [fresh(c, depth) for c in e.children()]
+            return z3.And(*parts) if z3.is_and(e) else z3.Or(*parts)
+        return e if not any(z3.is_quantifier(p) for p in scenes_parts(e)) else z3.BoolVal(True)
+
+    x, y, t = z3.Int("x"), z3.Int("y"), TABLE
+    terms, rng, nested = [x, y, z3.IntVal(0)], random.Random(3), 0
+
+    def claim(names, depth):
+        kind = rng.choice(("all", "all", "any", "both", "either") if depth < 3 else ("plain",))
+        if kind == "plain":
+            a, b = (rng.choice((v, z3.Select(t, v))) for v in rng.choices(names, k=2))
+            return rng.choice((a <= b, a == b, a != b, a < rng.randint(0, 3)))
+        if kind in ("both", "either"):
+            return (z3.And if kind == "both" else z3.Or)(claim(names, depth + 1), claim(names, 3), claim(names, depth + 1))
+        k = z3.Int(f"k{depth}")
+        return (z3.ForAll if kind == "all" else z3.Exists)([k], claim([*names, k], depth + 1))
+
+    for _ in range(300):
+        formulas = [z3.And(x <= y, claim([x, y], 0)), claim([x, y], 1)]
+        got, wanted = instances.instances(formulas), [fresh(f) for f in formulas]
+        assert all(a.eq(b) for a, b in zip(got, wanted)), formulas
+        nested += "k2" in str(formulas)
+    assert nested > 100
 
 
 def scenes_parts(e):

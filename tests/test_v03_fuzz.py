@@ -58,6 +58,12 @@ def test_same_meaning_is_the_same_meaning():
     assert sum(r.get("same", 0) for r in rows) > 50
 
 
+def test_the_same_with_claims_inside_claims():
+    """"Every element was there before" is one. A near miss of this contract once passed without a word."""
+    row = fuzz_same_meaning.judge(7000040, pairs=True)
+    assert row["verdict"] == "fine" and row["same"] > 5, row.get("holes")
+
+
 def test_a_careless_verdict_is_noticed(monkeypatch):
     monkeypatch.setattr(Explorer, "_impossible", Explorer._impossible)
     assert fuzz_same_meaning.careless(range(1_000_000, 1_000_012)) is not None
