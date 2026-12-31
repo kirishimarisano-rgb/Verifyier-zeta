@@ -284,6 +284,9 @@ class Influence:
         return variables, claims
 
     def _exists(self, model: ContractModel, variables: Typed, claims: list[z3.BoolRef]) -> Optional[bool]:
+        quick = self.explorer._attempts(variables, claims, [(0, 100)])
+        if quick != z3.unknown:
+            return quick == z3.sat
         # Around a concrete situation the question is much easier. A difference found there is as good as any.
         for inputs in self._situations(model):
             here = [(model.inputs[name], term) for name, term in self.explorer.constants(model, inputs).items()]
@@ -293,4 +296,6 @@ class Influence:
 
     def _situations(self, model: ContractModel) -> Iterable[dict]:
         example = self.explorer.examples[model.fn.name]
-        return [*([example] if example is not None else []), *self.explorer._corners(model)]
+        if example is not None:
+            yield example
+        yield from self.explorer._corners(model)

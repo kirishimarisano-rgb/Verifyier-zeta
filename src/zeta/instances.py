@@ -1,4 +1,4 @@
-"""Proofs about "for all" and "there is" without waiting for the solver to guess the right value.
+"""Proofs about "for all" and "there is" without waiting for the solver to guess the right value, and limits for the solver.
 
 Two contracts often say the same thing in two ways: "if the marker is somewhere, the result is not -1", and "if the result
 is -1, the marker is nowhere". To see that, the value that breaks one clause has to be put into the other one. Z3 finds
@@ -20,6 +20,17 @@ MAX_TERMS = 8
 MAX_INSTANCES = 64  # of one quantifier
 MAX_DEPTH = 2  # of quantifiers inside each other
 
+_QUANTIFIED = z3.Probe("has-quantifiers")
+
+# Limits count what Z3 does, not how long it takes: the same review has to end the same way on a slow or busy computer.
+# A millisecond stands for the work an ordinary one does in that time. The clock only stops what goes wrong completely.
+_WORK_PER_MS, _PATIENCE = 1000, 10
+
+
+def limit_work(solver: z3.Solver, ms: int) -> None:
+    solver.set("timeout", ms * _PATIENCE)
+    solver.set("rlimit", ms * _WORK_PER_MS)
+
 
 def _parts(formulas: Iterable[z3.ExprRef]) -> Iterable[z3.ExprRef]:
     """Every different sub-term once, without looking into quantifiers."""
@@ -35,11 +46,10 @@ def _parts(formulas: Iterable[z3.ExprRef]) -> Iterable[z3.ExprRef]:
 
 def ground(claims: Iterable[z3.BoolRef]) -> Optional[list[z3.BoolRef]]:
     """Consequences of the claims without quantifiers, or None if there are no quantifiers in them anyway."""
-    claims = list(claims)
-    if not any(z3.is_quantifier(e) for e in _parts(claims)):
-        return None
     goal = z3.Goal()
     goal.add(*claims)
+    if not _QUANTIFIED(goal):
+        return None
     # Afterwards every "for all" is something that has to hold, and every "there is" has become a new constant.
     formulas = [f for f in z3.Tactic("snf")(goal)[0]]
     numbers = [e for e in _parts(formulas) if z3.is_int(e) and z3.is_const(e) and e.decl().kind() == z3.Z3_OP_UNINTERPRETED]

@@ -25,7 +25,7 @@ from typing import Any, Iterable, Optional
 from zeta.anticheat import extract_contract_surface, sha256_canonical
 from zeta.ast_nodes import ArrayType, Program, is_bool_type
 from zeta.cases import strict_json
-from zeta.edges import answers_yes
+from zeta.edges import can_answer
 from zeta.influence import NOTHING, RESULT, VALID
 from zeta.interp import Env, Undecided, conforms
 from zeta.keys import REVIEW_DOMAIN, Signer, Signers, load_signers, person, valid
@@ -125,7 +125,7 @@ def read_question(raw: Any, where: str = "question") -> Question:
     keys = {"case": {"inputs"}, "choice": {"inputs", "options"}, "limit": {"inputs", "path"}, "reach": {"path", "values"}, "matters": {"paths"}, "compared": {"paths"},
             "span": {"inputs", "path", "values"}}
     _expect(isinstance(kind, str) and kind in keys, f"{where} has an unknown kind")
-    _keys(raw, {"kind", "function"} | keys[kind], set(), where)
+    _keys(raw, {"kind", "function"} | keys[kind], {"result"} if kind == "span" else set(), where)
     _expect(isinstance(raw.get("inputs", {}), dict), f"{where}: inputs must be an object")
     if kind == "case":
         return Case(function, raw["inputs"])
@@ -139,12 +139,13 @@ def read_question(raw: Any, where: str = "question") -> Question:
         paths = [_path(p, f"{where}: path") for p in raw["paths"]]
         _expect(len(set(paths)) == len(paths), f"{where}: a path appears twice")
         return Matters(function, paths) if kind == "matters" else Compared(function, paths)
-    values = raw["values"]
+    values, aim = raw["values"], raw.get("result")
+    _expect("result" not in raw or _is_int(aim), f"{where}: result must be an integer")
     if kind == "span" and values is None:
-        return Span(function, raw["inputs"], _path(raw["path"], f"{where}: path"))
+        return Span(function, raw["inputs"], _path(raw["path"], f"{where}: path"), None, aim)
     _expect(isinstance(values, list) and bool(values) and all(map(_is_int, values)), f"{where}: values must be a list of integers")
     path = _path(raw["path"], f"{where}: path")
-    return Reach(function, path, values) if kind == "reach" else Span(function, raw["inputs"], path, values)
+    return Reach(function, path, values) if kind == "reach" else Span(function, raw["inputs"], path, values, aim)
 
 
 def read_answer(question: Question, raw: Any, where: str = "answer") -> Optional[Answer]:
@@ -398,7 +399,9 @@ def describe(question: Question) -> str:
     if isinstance(question, Limit):
         return f"limits of {'.'.join(question.path)} in {call}"
     if isinstance(question, Span):
-        return f"the values of {'.'.join(question.path)} for which " + (f"{call} says yes" if question.inputs else f"{question.function} can say yes at all")
+        return f"the values of {'.'.join(question.path)} for which " + (
+            f"{call} {'says yes' if question.aim is None else f'gives {question.aim}'}" if question.inputs
+            else f"{question.function} can {'say yes' if question.aim is None else f'give {question.aim}'} at all")
     if isinstance(question, Reach):
         return f"possible values of {'.'.join(question.path)} in {question.function}"
     return call
@@ -407,6 +410,7 @@ def describe(question: Question) -> str:
 def says(question: Question, answer: Optional[Answer]) -> str:
     if answer is None:
         return "does not know"
+    yes = "yes" if not isinstance(question, Span) or question.aim is None else f"the result {question.aim}"
     if isinstance(question, Reach):
         return f"only {_short(sorted(answer.values))} can occur"
     if isinstance(question, Matters):
@@ -415,11 +419,11 @@ def says(question: Question, answer: Optional[Answer]) -> str:
     if isinstance(question, Compared):
         return f"{_names(answer.compared)} can only be judged together" if answer.compared else "every item can be judged on its own"
     if isinstance(question, Span) and question.values is not None:
-        return f"yes only for {_names((str(v),) for v in sorted(answer.values))} of {question.values[0]} to {question.values[-1]}"
+        return f"{yes} only for {_names((str(v),) for v in sorted(answer.values))} of {question.values[0]} to {question.values[-1]}"
     if answer.other:
-        return ("yes for " if isinstance(question, Span) else "") + "something other than a range with exceptions"
+        return (f"{yes} for " if isinstance(question, Span) else "") + "something other than a range with exceptions"
     if not answer.allowed:
-        return "never yes" if isinstance(question, Span) else "must be refused"
+        return f"never {yes}" if isinstance(question, Span) else "must be refused"
     if isinstance(question, (Limit, Span)):
         low, high = ("without a limit" if end is None else str(end) for end in (answer.low, answer.high))
         text = f"downwards {low}, upwards {high}" if None in (answer.low, answer.high) else f"from {low} to {high}"
@@ -447,12 +451,12 @@ def fits(explorer: Explorer, question: Question, answer: Optional[Answer]) -> bo
     if isinstance(question, (Matters, Compared)):
         return set(question.paths) <= leaves.keys()
     if isinstance(question, Span) and not question.inputs:
-        return answers_yes(model)
+        return can_answer(model, question.aim)
     if question.inputs.keys() != model.param_types.keys() or not all(
             conforms(question.inputs[n], t, explorer.structs) for n, t in model.param_types.items()):
         return False
     if isinstance(question, Span):
-        return answers_yes(model)
+        return can_answer(model, question.aim)
     if isinstance(question, Choice):
         return bool(model.output_types) and all(explorer._possible(question.function, flat(o)) for o in question.options)
     if isinstance(question, Case) and answer is not None and answer.allowed:

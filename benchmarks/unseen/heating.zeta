@@ -1,0 +1,45 @@
+// Heating. Modes: 0 = off, 1 = heating, 2 = pause, 3 = fault. Temperatures in tenths of a degree.
+// It starts 5 below the target and stops 5 above it. Nothing but a reset leaves a fault. An open window pauses it.
+
+fn next_mode(mode: u32, now: i32, target: i32, window: bool, reset: bool) -> u32
+    requires {
+        mode <= 3;
+        now >= -400;
+        now <= 1000;
+        target >= 50;
+        target <= 300;
+    }
+    ensures {
+        result <= 3;
+        mode == 3 && !reset ==> result == 3;
+        mode == 3 && reset ==> result == 0;
+        mode != 3 && now > 900 ==> result == 3;
+        mode != 3 && now <= 900 && window ==> result == 2;
+        mode != 3 && now <= 900 && !window && now <= target - 5 ==> result == 1;
+        mode != 3 && now <= 900 && !window && now >= target + 5 ==> result == 0;
+        mode != 3 && now <= 900 && !window && now > target - 5 && now < target + 5 ==> result == (if mode == 1 { 1 } else { 0 });
+    }
+{
+    if mode == 3 {
+        if reset {
+            return 0;
+        }
+        return 3;
+    }
+    if now > 900 {
+        return 3;
+    }
+    if window {
+        return 2;
+    }
+    if now <= target - 5 {
+        return 1;
+    }
+    if now >= target + 5 {
+        return 0;
+    }
+    if mode == 1 {
+        return 1;
+    }
+    return 0;
+}

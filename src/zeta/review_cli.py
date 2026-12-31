@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 from pathlib import Path
 from typing import Any
 
@@ -52,8 +53,25 @@ def _write(path: Path, text: str, inputs: list[Path]) -> None:
         raise ReviewError(f"Cannot write {path}: {exc.strerror or exc}") from exc
 
 
+def words(args: argparse.Namespace) -> Reply:
+    from zeta.review_page import blank_words
+
+    path = Path(args.file)
+    program, _ = _contract(path)
+    out = Path(args.out) if args.out else path.with_name(f"{_stem(path)}.zeta.words.json")
+    try:
+        with out.open("x", encoding="utf-8", newline="\n") as file:  # never replaces words that somebody wrote
+            file.write(json.dumps(blank_words(program), ensure_ascii=False, indent=2) + "\n")
+    except FileExistsError as exc:
+        raise ReviewError(f"{out} exists already") from exc
+    except OSError as exc:
+        raise ReviewError(f"Cannot write {out}: {exc.strerror or exc}") from exc
+    return {"spec_file": str(path), "out_file": str(out)}, [
+        f"  words: {out}", "  Fill in what a reader outside the project calls these things, then use it with `zeta review ask --words`"], True
+
+
 def ask(args: argparse.Namespace) -> Reply:
-    from zeta.review_page import NO_WORDS, load_words, render
+    from zeta.review_page import NO_WORDS, load_words, render, unnamed
 
     path = Path(args.file)
     program, _ = _contract(path)
@@ -72,6 +90,9 @@ def ask(args: argparse.Namespace) -> Reply:
     lines = [f"  questions: {len(result.questions)} ({result.new} new, {result.again} to answer again, {result.decoys} for comparison); "
              f"{result.kept} earlier answer(s) are still good"]
     lines += [f"  WARNING: no question was found for this near miss, so a review cannot be complete: {text[:200]}" for text in result.undecided[:10]]
+    if args.words and (open_names := unnamed(program, words)):
+        payload["unnamed"] = open_names
+        lines.append(f"  without readable words: {', '.join(open_names[:12])}{', ...' if len(open_names) > 12 else ''}")
     if not result.questions:
         return {**payload, "out_file": None}, [*lines, "  Nothing is left to ask. No page was written"], True
     earlier = record.people().get(person(args.reviewer), []) if record is not None else []

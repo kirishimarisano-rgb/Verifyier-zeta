@@ -1,0 +1,38 @@
+// Days off. 10 days a year, 1 more for every 2 full years, at most 20. Nothing during the first 3 months.
+// Sick leave always goes through and does not count. More than 5 days in a row need the boss.
+
+spec fn allowance(months: u32) -> int {
+    if months < 3 { 0 } else { if 10 + months / 24 > 20 { 20 } else { 10 + months / 24 } }
+}
+
+fn request_leave(months: u32, mut used: i64, days: i64, sick: bool, approved: bool) -> bool
+    requires {
+        months <= 600;
+        used >= 0;
+        used <= 20;
+        days >= 1;
+        days <= 30;
+    }
+    ensures {
+        sick ==> result && used == old(used);
+        !sick ==> result == (old(used) + days <= allowance(months) && (days <= 5 || approved));
+        !sick && result ==> used == old(used) + days;
+        !result ==> used == old(used);
+    }
+{
+    if sick {
+        return true;
+    }
+    let mut most: i64 = 10 + (months as i64) / 24;
+    if most > 20 {
+        most = 20;
+    }
+    if months < 3 {
+        most = 0;
+    }
+    if used + days > most || (days > 5 && !approved) {
+        return false;
+    }
+    used = used + days;
+    return true;
+}

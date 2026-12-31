@@ -15,7 +15,7 @@ import z3
 
 from test_v03_review import SHIM, draft
 from v03_shared import load, rules
-from zeta import review, review_page, scenes
+from zeta import instances, review, review_page
 from zeta.influence import Influence
 from zeta.instances import ground
 from zeta.mutate import contract_items
@@ -272,7 +272,7 @@ def test_the_limit_is_work_and_not_time(monkeypatch):
     explorer = Explorer(contract_items(contract()))
     a, b, c = z3.Ints("a b c")
     hard = [a > 2, b > 2, c > 2, a * a * a + b * b * b == c * c * c]
-    monkeypatch.setattr(scenes, "_PATIENCE", 100_000)
+    monkeypatch.setattr(instances, "_PATIENCE", 200)  # 40 seconds, far more than the work takes
     started = time.monotonic()
     assert explorer._attempts([], hard, [(0, 200)]) == z3.unknown
     assert time.monotonic() - started < 20

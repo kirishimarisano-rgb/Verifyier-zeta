@@ -460,6 +460,10 @@ def _add_people_parsers(sub: Any) -> None:
     p.add_argument("--words", default=None, metavar="FILE", help="Readable names, units and codes (.zeta.words.json)")
     p.add_argument("--cases", default=None, metavar="FILE", help="Golden cases, used as realistic starting points")
 
+    p = command(review, "words", "words", "Write an empty list of names, units and codes, to be filled in in everyday language")
+    p.add_argument("file", help="Path to .zeta.spec file")
+    p.add_argument("-o", "--out", default=None, help="Output file (default: <file>.zeta.words.json); never overwrites a file")
+
     p = command(review, "check", "check", "Hold the answers against the contract, near miss by near miss")
     p.add_argument("file", help="Path to .zeta.spec file")
     _add_review_options(p, required=True)

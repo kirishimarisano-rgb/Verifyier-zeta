@@ -25,8 +25,9 @@ from pathlib import Path
 from typing import Any, Optional
 
 from zeta.anticheat import sha256_canonical
-from zeta.ast_nodes import ArrayType, FnDecl, PrimitiveType, Program, StructDecl, StructType, TypeNode, is_bool_type
+from zeta.ast_nodes import ArrayType, FnDecl, PrimitiveType, Program, StructDecl, StructType, TypeNode, is_bool_type, is_int_type
 from zeta.cases import strict_json
+from zeta.mutate import _codes, answers_with_code, contract_items
 from zeta.registry import ReviewError
 from zeta.review import Deck, Session, question_id
 from zeta.scenes import type_range
@@ -89,6 +90,55 @@ def load_words(path: Path, program: Program) -> Words:
     return Words(document.get("functions", {}), document.get("structs", {}), sha256_canonical(document), path)
 
 
+def blank_words(program: Program) -> dict[str, Any]:
+    """A words file with every name in the contract and nothing filled in. Whatever stays empty is shown under its own name."""
+    items = contract_items(program)
+    codes, certain = _codes(items)
+
+    def entry(name: str, t: TypeNode, is_code: bool) -> dict[str, Any]:
+        inner = t.elem if isinstance(t, ArrayType) else t
+        if is_code and is_int_type(inner):
+            return {"name": "", "values": {str(v): "" for v in sorted(codes.get(name, ()))}}
+        return {"name": "", **({"unit": ""} if is_int_type(inner) else {})}
+
+    functions = {}
+    for fn in (it for it in items if isinstance(it, FnDecl)):
+        functions[fn.name] = {"name": "", "text": "", "inputs": {p.name: entry(p.name, p.type_ann, p.name in certain) for p in fn.params},
+                              **({} if _void(fn.return_type) else {"result": entry("result", fn.return_type, answers_with_code(items, fn))})}
+    structs = {it.name: {"fields": {f.name: entry(f.name, f.type_ann, f.name in certain) for f in it.fields}} for it in items if isinstance(it, StructDecl)}
+    return {"schema_version": WORDS_VERSION, "functions": functions, **({"structs": structs} if structs else {})}
+
+
+def unnamed(program: Program, words: Words) -> list[str]:
+    """What a reader will see under the name that the programmer chose."""
+    blank, found = blank_words(program), []
+
+    def look(where: str, label: dict[str, Any], wanted: dict[str, Any]) -> None:
+        if not label.get("name"):
+            found.append(where)
+        found.extend(f"{where} = {v}" for v in wanted.get("values", {}) if not label.get("values", {}).get(v))
+
+    for name, wanted in blank["functions"].items():
+        given = words.functions.get(name, {})
+        look(name, given, {})
+        for param, more in wanted["inputs"].items():
+            look(f"{name}.{param}", given.get("inputs", {}).get(param, {}), more)
+        if "result" in wanted:
+            look(f"result of {name}", given.get("result", {}), wanted["result"])
+    for name, wanted in blank.get("structs", {}).items():
+        for field, more in wanted["fields"].items():
+            look(f"{name}.{field}", words.structs.get(name, {}).get("fields", {}).get(field, {}), more)
+    return found
+
+
+def _filled(words: Any) -> Any:
+    """The words without what is still empty. If one code has a name, the others stay: they exist as well."""
+    if not isinstance(words, dict):
+        return words
+    kept = {k: v if k == "values" and any(v.values()) else _filled(v) for k, v in words.items() if v != ""}
+    return {k: v for k, v in kept.items() if v != {}}
+
+
 def _type(t: TypeNode, structs: dict[str, StructDecl]) -> dict[str, Any]:
     if isinstance(t, ArrayType):
         return {"t": "array", "of": _type(t.elem, structs)}
@@ -120,7 +170,7 @@ def render(program: Program, deck: Deck, *, title: str, reviewer: str = "", word
         "title": title, "file": title, "reviewer": reviewer, "contract_sha256": deck.contract_sha256, "words_sha256": words.sha256, "follows": deck.follows,
         "again": deck.again > 0,
         "sessions": [{"payload": s.payload, **({"key": s.key, "signature": s.signature} if s.signature else {})} for s in earlier or []],
-        "words": {"functions": words.functions, "structs": words.structs},
+        "words": {"functions": _filled(words.functions), "structs": _filled(words.structs)},
         "functions": {it.name: {
             "params": [[p.name, _type(p.type_ann, structs)] for p in it.params], "mutable": [p.name for p in it.params if p.mutable],
             "result": None if _void(it.return_type) else _type(it.return_type, structs)} for it in program.items if isinstance(it, FnDecl)},

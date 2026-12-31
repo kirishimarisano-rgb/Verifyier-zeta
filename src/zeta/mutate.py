@@ -192,6 +192,8 @@ def _edits(e: Expr, scope: _Scope, old: bool, bound: tuple[str, ...], parent: Op
         elif e.op == "/":
             one = IntLit(1, span)
             yield "rounding", BinOp("/", BinOp("+", e.left, BinOp("-", e.right, one, span), span), e.right, span)
+            for sign in ("+", "-"):  # one step too early, one step too late
+                yield "rounding", BinOp("/", BinOp(sign, e.left, one, span), e.right, span)
             yield "arithmetic", e.left
         elif e.op == "%":
             yield "arithmetic", BinOp("/", e.left, e.right, span)
@@ -293,17 +295,69 @@ def _choices(clause: Expr, whole: bool) -> Iterator[tuple[Place, Expr]]:
             yield path, node
 
 
-def _conditions(items: list[Item], fn: FnDecl | SpecFnDecl, structs: dict[str, StructDecl]) -> list[Expr]:
-    """Simple tests on the input that a clause might have forgotten: a flag, or a code number used in the contract."""
+def _codes(items: list[Item]) -> tuple[dict[str, set[int]], set[str]]:
+    """The small numbers that each input or field is compared with, and which of the names are codes. Of a code, all values.
+
+    Nobody calculates with a code. `mode <= 3` then says that there are four modes, and a contract that never mentions mode 1
+    may have forgotten it. Only what is also compared as in `mode == 2` is certainly a code: `hours < 4` can be an amount."""
     codes: dict[str, set[int]] = {}
+    most: dict[str, int] = {}
+    amounts: set[str] = set()
+    named: set[str] = set()
     for item in items:
         for _, _, clause in _parts(item):
             for _, node, _, _ in walk(clause):
-                if isinstance(node, BinOp) and node.op in _COMPARE:
-                    for side, other in ((node.left, node.right), (node.right, node.left)):
-                        side = side.expr if isinstance(side, OldExpr) else side
-                        if isinstance(other, IntLit) and other.value <= 10 and isinstance(side, (VarExpr, FieldExpr)):
-                            codes.setdefault(side.field if isinstance(side, FieldExpr) else side.name, set()).add(other.value)
+                if not isinstance(node, BinOp) or node.op in ("&&", "||", "==>"):
+                    continue
+                for side, other, limit in ((node.left, node.right, {"<=": 0, "<": -1}), (node.right, node.left, {">=": 0, ">": -1})):
+                    side = side.expr if isinstance(side, OldExpr) else side
+                    if not isinstance(side, (VarExpr, FieldExpr)):
+                        continue
+                    name = side.field if isinstance(side, FieldExpr) else side.name
+                    if node.op in _COMPARE and isinstance(other, IntLit):
+                        if other.value <= 10:
+                            codes.setdefault(name, set()).add(other.value)
+                            if node.op in ("==", "!="):
+                                named.add(name)
+                            if node.op in limit:
+                                most[name] = max(other.value + limit[node.op], most.get(name, 0))
+                    elif node.op not in ("==", "!="):
+                        amounts.add(name)
+    for name in most.keys() - amounts:
+        codes[name] |= set(range(most[name] + 1))
+    return codes, (most.keys() - amounts) & named
+
+
+def answers_with_code(items: list[Item], fn: FnDecl) -> bool:
+    """Does the contract only ever compare `result` with fixed numbers, or with inputs that are codes themselves? Then it is
+    one of a few answers. An index, or an amount, is compared with other things."""
+    specs = {it.name: it for it in items if isinstance(it, SpecFnDecl)}
+    _, codes = _codes(items)
+
+    def fixed(e: Expr, seen: frozenset[str] = frozenset()) -> bool:
+        if isinstance(e, IfExpr):
+            return fixed(e.then_expr, seen) and fixed(e.else_expr, seen)
+        if isinstance(e, CallExpr) and e.callee in specs and e.callee not in seen:
+            return fixed(specs[e.callee].body, seen | {e.callee})
+        if isinstance(e, UnaryOp):
+            return e.op == "-" and isinstance(e.operand, IntLit)
+        return isinstance(e, IntLit) or _name(e) in codes and _name(e) != "result"
+
+    compared = False
+    for clause in fn.ensures:
+        nodes = {path: (node, bound) for path, node, _, bound in walk(clause)}
+        for path, (node, bound) in nodes.items():
+            if isinstance(node, VarExpr) and node.name == "result" and "result" not in bound:
+                parent = nodes[path[:-1]][0] if path else None
+                if not isinstance(parent, BinOp) or parent.op not in _COMPARE or not fixed(parent.left if parent.right is node else parent.right):
+                    return False
+                compared = True
+    return compared
+
+
+def _conditions(items: list[Item], fn: FnDecl | SpecFnDecl, structs: dict[str, StructDecl]) -> list[Expr]:
+    """Simple tests on the input that a clause might have forgotten: a flag, or a code number."""
+    codes, _ = _codes(items)
     found: list[Expr] = []
     for p in fn.params:
         for e, t in leaves(VarExpr(p.name, fn.span), p.type_ann, structs):
@@ -435,6 +489,106 @@ def inner_gap_mutants(items: list[Item]) -> Iterator[Mutant]:
                     for condition in conditions:
                         new = BinOp("&&", node, _before(condition, mutable), node.span)
                         yield from _finish(items, index, part, position, clause, replace_at(clause, path, new), "gap", "missing-condition", new, node, seen)
+
+
+def _quantities(e: Expr, codes: set[str]) -> Iterator[tuple[Place, Expr]]:
+    """The amounts that an expression reads: `a.debt`, `old(stock)[shelf]`, but no code, and nothing that depends on a quantified name."""
+    found: dict[Place, Expr] = {}
+    for path, node, _, bound in walk(e):
+        t = _type_of(node)
+        if t is None or not is_int_type(t) or not isinstance(node, (VarExpr, FieldExpr, IndexExpr, OldExpr)):
+            continue
+        name = _name(node)
+        if name in codes or any(path[:len(p)] == p for p in found) or any(isinstance(n, VarExpr) and n.name in bound for _, n, _, _ in walk(node)):
+            continue
+        found[path] = node
+        yield path, node
+
+
+def _name(e: Expr) -> Optional[str]:
+    e = e.expr if isinstance(e, OldExpr) else e
+    return e.field if isinstance(e, FieldExpr) else e.name if isinstance(e, VarExpr) else None
+
+
+def amount_mutants(items: list[Item]) -> Iterator[Mutant]:
+    """An amount that the contract leaves out where it calculates.
+
+    `amount <= income * 10` where `debt + amount` was meant, and `result == 0` where `result == rest` was meant. Both look
+    right in every situation in which the forgotten amount happens to be zero."""
+    structs = {it.name: it for it in items if isinstance(it, StructDecl)}
+    _, codes = _codes(items)
+    seen: set[str] = set()
+    for index, item in enumerate(items):
+        if not isinstance(item, (FnDecl, SpecFnDecl)):
+            continue
+        mutable = {p.name for p in item.params if p.mutable}
+        inputs = [e for p in item.params for e, t in leaves(VarExpr(p.name, item.span), p.type_ann, structs) if is_int_type(t) and _name(e) not in codes]
+        for part, position, clause in _parts(item):
+            nodes = {path: node for path, node, _, _ in walk(clause)}
+            amounts = [node for _, node in _quantities(clause, codes)]
+            for path, node in nodes.items():
+                if isinstance(node, BinOp) and node.op in _COMPARE:
+                    sides = [list(_quantities(side, codes)) for side in (node.left, node.right)]
+                    if all(sides):  # one amount is compared with another
+                        read = {format_expr(n) for side in sides for _, n in side}
+                        side, place = (node.right, "right") if node.op == "==" else (node.left, "left")
+                        for extra in inputs:
+                            extra = _before(extra, mutable if part == "ensures" else set())
+                            if format_expr(extra) not in read:
+                                new = BinOp("+", side, extra, node.span)
+                                yield from _finish(items, index, part, position, clause, replace_at(clause, (*path, (place, None)), new), "gap", "missing-amount", new, side, seen)
+                elif isinstance(node, IntLit) and path:
+                    parent, (step, _) = nodes[path[:-1]], path[-1]
+                    if isinstance(parent, BinOp) and parent.op == "==" and any(True for _ in _quantities(parent.left if step == "right" else parent.right, codes)):
+                        own = {format_expr(n) for _, n in _quantities(parent, codes)}
+                    elif isinstance(parent, IfExpr) and step != "cond":
+                        own = set()
+                    else:
+                        continue
+                    for other in amounts:
+                        if format_expr(other) not in own:
+                            yield from _finish(items, index, part, position, clause, replace_at(clause, path, other), "gap", "missing-amount", other, node, seen)
+
+
+_ACROSS = {"<": "+", "<=": "-", ">": "-", ">=": "+"}  # how to get from the edge to the first value on the other side
+
+
+def edge_mutants(items: list[Item]) -> Iterator[Mutant]:
+    """The two sides of a limit, in a situation where no amount is zero.
+
+    `debt + amount <= income * 10` looks right at its very edge if the example has no debt. So this asks for an example at the
+    edge, and for one just across it, in which every amount counts. The near miss is wrong there and nowhere else. If a limit
+    depends on who is asking, `if guest { free } else { free - 10 }`, each of the two is a limit of its own."""
+    _, codes = _codes(items)
+    seen: set[str] = set()
+    for index, item in enumerate(items):
+        if not isinstance(item, (FnDecl, SpecFnDecl)):
+            continue
+        for part, position, clause in _parts(item):
+            nodes = {path: node for path, node, _, _ in walk(clause)}
+            for path, node in nodes.items():
+                t = _type_of(node)
+                branch = isinstance(nodes[path[:-1]], IfExpr) and path[-1][0] != "cond" if path else part == "body"
+                if branch and t is not None and is_int_type(t) and not isinstance(node, (IntLit, IfExpr)):
+                    for sign in ("+", "-"):
+                        new = BinOp(sign, node, IntLit(1, node.span), node.span)
+                        yield from _finish(items, index, part, position, clause, replace_at(clause, path, new), "gap", "edge", new, node, seen)
+                if not isinstance(node, BinOp) or node.op not in _ACROSS:
+                    continue
+                left, right = (dict((format_expr(n), n) for _, n in _quantities(side, codes)) for side in (node.left, node.right))
+                if not left or not right:
+                    continue
+                span = node.span
+                counts: Optional[Expr] = None
+                for amount in (left | right).values():
+                    one = BinOp(">", amount, IntLit(1, span), span)
+                    counts = one if counts is None else BinOp("&&", counts, one, span)
+                assert counts is not None
+                across = BinOp(_ACROSS[node.op], node.left, IntLit(1, span), span)
+                for at in (node.left, across):
+                    here = BinOp("&&", counts, BinOp("==", at, node.right, span), span)
+                    new = BinOp("!=", node, here, span)
+                    yield from _finish(items, index, part, position, clause, replace_at(clause, path, new), "gap", "edge", new, node, seen)
 
 
 def _finish(items: list[Item], index: int, part: str, position: Optional[int], clause: Optional[Expr], changed: Expr,

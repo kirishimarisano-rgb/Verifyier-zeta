@@ -11,7 +11,9 @@ from pathlib import Path
 
 import pytest
 
+from v03_shared import PAGE
 from zeta import review_page
+from zeta import scales as scales_module
 from zeta.ast_nodes import Program
 from zeta.contract_checks import ContractModel
 from zeta.interp import Undecided
@@ -150,6 +152,17 @@ def test_a_function_that_changes_things_is_asked_about_small_and_large_numbers_o
     assert len(rows) == 2 and all(a.outcome["mut"]["a"]["balance"] == q.inputs["a"]["balance"] + q.inputs["value"] for q, a in rows)
 
 
+def test_a_code_does_not_hide_an_amount():
+    """A function that answers with a code needs no such table, unless it calculates something as well."""
+    explorer = engine("""struct Account { balance: i64 }
+        fn deposit(mut a: Account, value: i64) -> u32 requires { a.balance >= 0; a.balance <= 1000000; value > 0; value <= 1000000; }
+        ensures { result == (if value > 5000 { 2 } else { 1 }); a.balance == old(a.balance) + value; };""")
+    assert explorer.edges.results("deposit") == [1, 2]
+    assert list(explorer.scales.missing("deposit", [])) and set(explorer.scales.factors("deposit")) == {("a", "balance"), ("value",)}
+    alone = engine("fn level(value: i64) -> u32 requires { value > 0; } ensures { result == (if value > 5000 { 2 } else { 1 }); };")
+    assert not alone.scales.factors("level")
+
+
 def test_a_contract_that_leaves_a_choice():
     explorer = engine(fee("amount >= 0; amount <= 1000;", "result >= amount; result <= amount + 1;", "amount: i64"))
     rows = list(explorer.scales.missing("fee", []))
@@ -161,6 +174,7 @@ def test_a_doubt_about_sizes_never_passes(monkeypatch):
     program, person = load(SMALL), engine(SMALL)
     said = [(q, person.reply(q)) for q in deck(program).questions]
     never, right, raised = Explorer._never, person.scales.factors("fee"), 0
+    monkeypatch.setattr(scales_module, "limit_work", lambda solver, ms: solver.set("rlimit", 1))  # the quick way finds nothing out
     for unknown in range(1, 100, 9):  # one single question to the solver remains without an answer
         scales, count = engine(SMALL).scales, itertools.count(1)
         monkeypatch.setattr(Explorer, "_never", lambda self, *a: None if next(count) == unknown else never(self, *a))
@@ -203,17 +217,7 @@ def test_the_page_shows_one_table_with_every_value(tmp_path):
     program = load(source)
     asked = deck(program)
     rows = [q for q in asked.questions if isinstance(q, Case)]
-    shim = """
-const fs = require("fs"), page = fs.readFileSync(process.argv[2], "utf8"), pick = r => r.exec(page)[1], ids = {};
-class Node { constructor(tag) { this.tag = tag; this.kids = []; this.style = {}; this.attributes = {}; this.on = {}; }
-  append(...k) { this.kids.push(...k); } setAttribute(k, v) { this.attributes[k] = v; } addEventListener(k, f) { this.on[k] = f; }
-  replaceChildren(...k) { this.kids = k; } focus() {} querySelector() { return null; } set textContent(v) { this.kids = [v]; }
-  get textContent() { return this.kids.map(k => k instanceof Node ? k.textContent : String(k)).join(""); }
-  all(tag) { return this.kids.flatMap(k => k instanceof Node ? [...(k.tag === tag ? [k] : []), ...k.all(tag)] : []); } }
-globalThis.document = { getElementById: id => ids[id] || (ids[id] = new Node(id)), createElement: tag => new Node(tag), documentElement: {}, querySelector: () => new Node("x"), body: new Node("body") };
-globalThis.scrollTo = () => {}; globalThis.scrollY = 0; globalThis.localStorage = { getItem: () => null, setItem() {} };
-document.getElementById("data").textContent = pick(/id="data">(.*?)<\\/script>/s);
-eval(pick(/<script>(.*?)<\\/script>/s) + `
+    shim = PAGE + """eval(pick(/<script>(.*?)<\\/script>/s) + `
   const at_ = STEPS.findIndex(rows => rows.length > 1), press = (row, text) => row.all("button").find(b => b.textContent === text).on.click();
   go(at_);
   const lines = () => main.all("tr").slice(1), text = () => lines().map(r => r.all("td").map(c => c.textContent));

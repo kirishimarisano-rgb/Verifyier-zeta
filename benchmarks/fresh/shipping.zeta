@@ -1,0 +1,51 @@
+// Postage in cents. Zone 0 = same country, 1 = neighbour, 2 = far away. Free from 5000 on, but only inside the country.
+// Parcels above 20 kg are not accepted abroad and cost 500 more at home.
+
+struct Parcel {
+    grams: i64,
+    zone: u32,
+    express: bool,
+}
+
+spec fn accepted(p: Parcel) -> bool {
+    p.grams >= 1 && p.grams <= 30000 && p.zone <= 2 && (p.zone == 0 || p.grams <= 20000)
+}
+
+spec fn base(zone: u32) -> int {
+    if zone == 0 { 400 } else { if zone == 1 { 900 } else { 1500 } }
+}
+
+spec fn by_weight(p: Parcel) -> int {
+    base(p.zone) + p.grams / 1000 * 100 + (if p.grams > 20000 { 500 } else { 0 })
+}
+
+fn postage(p: Parcel, value: i64) -> i64
+    requires {
+        accepted(p);
+        value >= 0;
+        value <= 1000000;
+    }
+    ensures {
+        p.express ==> result == by_weight(p) + 800;
+        !p.express && p.zone == 0 && value >= 5000 ==> result == 0;
+        !p.express && (p.zone != 0 || value < 5000) ==> result == by_weight(p);
+    }
+{
+    let mut cost: i64 = 1500;
+    if p.zone == 0 {
+        cost = 400;
+    } else if p.zone == 1 {
+        cost = 900;
+    }
+    cost = cost + p.grams / 1000 * 100;
+    if p.grams > 20000 {
+        cost = cost + 500;
+    }
+    if p.express {
+        return cost + 800;
+    }
+    if p.zone == 0 && value >= 5000 {
+        return 0;
+    }
+    return cost;
+}

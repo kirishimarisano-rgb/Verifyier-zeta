@@ -1,0 +1,60 @@
+// A pedestrian light. State 0 = cars drive, 1 = cars get yellow, 2 = people walk, 3 = everybody waits.
+// People have to press the button, and the cars drive for at least 20 seconds. An ambulance stops everybody.
+
+struct Light {
+    state: u32,
+    seconds: u32,
+}
+
+spec fn known(l: Light) -> bool {
+    l.state <= 3 && l.seconds <= 3600
+}
+
+fn tick(mut l: Light, pressed: bool, ambulance: bool)
+    requires {
+        known(l);
+        l.seconds < 3600;
+    }
+    ensures {
+        known(l);
+        ambulance ==> l.state == 3 && l.seconds == 0;
+        !ambulance && old(l.state) == 0 && pressed && old(l.seconds) >= 20 ==> l.state == 1 && l.seconds == 0;
+        !ambulance && old(l.state) == 0 && !(pressed && old(l.seconds) >= 20) ==> l.state == 0 && l.seconds == old(l.seconds) + 1;
+        !ambulance && old(l.state) == 1 && old(l.seconds) >= 3 ==> l.state == 2 && l.seconds == 0;
+        !ambulance && old(l.state) == 2 && old(l.seconds) >= 10 ==> l.state == 3 && l.seconds == 0;
+        !ambulance && old(l.state) == 3 && old(l.seconds) >= 2 ==> l.state == 0 && l.seconds == 0;
+        !ambulance && (old(l.state) == 1 && old(l.seconds) < 3 || old(l.state) == 2 && old(l.seconds) < 10 || old(l.state) == 3 && old(l.seconds) < 2) ==> l.state == old(l.state) && l.seconds == old(l.seconds) + 1;
+    }
+{
+    if ambulance {
+        l.state = 3;
+        l.seconds = 0;
+        return;
+    }
+    if l.state == 0 {
+        if pressed && l.seconds >= 20 {
+            l.state = 1;
+            l.seconds = 0;
+            return;
+        }
+    } else if l.state == 1 {
+        if l.seconds >= 3 {
+            l.state = 2;
+            l.seconds = 0;
+            return;
+        }
+    } else if l.state == 2 {
+        if l.seconds >= 10 {
+            l.state = 3;
+            l.seconds = 0;
+            return;
+        }
+    } else {
+        if l.seconds >= 2 {
+            l.state = 0;
+            l.seconds = 0;
+            return;
+        }
+    }
+    l.seconds = l.seconds + 1;
+}

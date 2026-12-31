@@ -1,0 +1,64 @@
+// Tickets for one show. At most 6 per order. The last 10 seats are kept for guests of the house.
+
+struct Show {
+    capacity: i64,
+    sold: i64,
+    open: bool,
+    cancelled: bool,
+}
+
+spec fn valid_show(s: Show) -> bool {
+    s.capacity >= 0 && s.capacity <= 5000 && s.sold >= 0 && s.sold <= s.capacity && !(s.open && s.cancelled)
+}
+
+spec fn seats_for(s: Show, guest: bool) -> int {
+    if guest { s.capacity - s.sold } else { s.capacity - s.sold - 10 }
+}
+
+fn book(mut s: Show, count: i64, guest: bool) -> bool
+    requires {
+        valid_show(s);
+        count >= 1;
+        count <= 6;
+    }
+    ensures {
+        valid_show(s);
+        result == (old(s.open) && count <= seats_for(old(s), guest));
+        result ==> s.sold == old(s.sold) + count;
+        !result ==> s.sold == old(s.sold);
+        s.capacity == old(s.capacity);
+        s.open == old(s.open);
+        s.cancelled == old(s.cancelled);
+    }
+{
+    let mut left: i64 = s.capacity - s.sold;
+    if !guest {
+        left = left - 10;
+    }
+    if !s.open || count > left {
+        return false;
+    }
+    s.sold = s.sold + count;
+    return true;
+}
+
+fn cancel(mut s: Show) -> i64
+    requires {
+        valid_show(s);
+        !s.cancelled;
+    }
+    ensures {
+        valid_show(s);
+        result == old(s.sold);
+        s.cancelled;
+        !s.open;
+        s.sold == 0;
+        s.capacity == old(s.capacity);
+    }
+{
+    let refunds: i64 = s.sold;
+    s.cancelled = true;
+    s.open = false;
+    s.sold = 0;
+    return refunds;
+}

@@ -16,6 +16,8 @@ const T = {
     effects: { result: "結果可能不同", valid: "有些值不能用，除此之外沒差", nothing: "沒差" },
     span: r => `其他都不變，只有這一項可以變動。什麼時候「${r}」會是「是」？`, spannote: "先看其他資料本身過不過得了：只要有一項已經會被擋下來，就選「填什麼都不會」。填了就不合理的值，也算「不會」。",
     ever: r => `哪些值有可能讓「${r}」是「是」？`, evernote: "其他資料你可以自由想像，填成最有利的樣子。只要有一種情況會是「是」，就算有可能；不管怎麼樣都會被拒絕的值，才算「不可能」。",
+    aimspan: (r, v) => `其他都不變，只有這一項可以變動。什麼時候「${r}」會是 ${v}？`, aimspannote: v => `先看其他資料：如果光憑那些資料，結果就已經不可能是 ${v}，請選「填什麼都不會」。填了就不合理的值，也算「不會」。`,
+    aimever: (r, v) => `哪些值有可能讓「${r}」是 ${v}？`, aimevernote: v => `其他資料你可以自由想像。只要有一種情況的結果會是 ${v}，就算有可能；不管怎麼樣都不會是 ${v} 的值，才算「不可能」。`, aimwill: "會",
     span_yes: "一段範圍", span_no: "填什麼都不會", span_other: "規則更複雜，不是一段範圍", span_low: "最小從多少開始", span_high: "最大到多少為止", gaps: "範圍裡的例外（沒有就留空，用逗號分開）", gap: "例外必須是範圍裡面的整數，不能重複", will: "會是「是」", wont: "不會", can: "有可能", cannot: "不可能",
     table: "每一列是一種情況。系統應該給出什麼結果？", tablenote: "照你知道的規定算，數字很大或很小時也一樣。送進來的資料本身就不合理時，按「不合理」。", constant: "每一列都一樣的資料", invalid: "不合理", doubt: "不確定", alone: "單獨看", back_table: "回到表格",
     reach: "這一項有可能出現哪些值？", possible: "會出現", never: "不會出現", back: "上一題", next: "下一題", overview: "全部題目", note: "想補充的話（可以不填）",
@@ -38,6 +40,8 @@ const T = {
     effects: { result: "The result can differ", valid: "Some values are invalid, otherwise no difference", nothing: "No difference" },
     span: r => `Everything else stays the same. For which values of this one is “${r}” yes?`, spannote: "First look at everything else: if any of it is already a reason to refuse, choose “Never”. Values that would be invalid count as not yes.",
     ever: r => `For which values can “${r}” be yes at all?`, evernote: "Imagine everything else as favourable as you like. If there is any case in which it is yes, the value counts. Only values that are always refused count as not yes.",
+    aimspan: (r, v) => `Everything else stays the same. For which values of this one is “${r}” ${v}?`, aimspannote: v => `First look at everything else: if it already rules out the result ${v}, choose “Never”. Values that would be invalid do not count either.`,
+    aimever: (r, v) => `For which values can “${r}” be ${v} at all?`, aimevernote: v => `Imagine everything else as you like. If there is any case in which the result is ${v}, the value counts.`, aimwill: "yes",
     span_yes: "A range", span_no: "Never", span_other: "It is more complicated than a range", span_low: "Smallest such value", span_high: "Largest such value", gaps: "Exceptions within the range (separated by commas, or empty)", gap: "Exceptions have to be different whole numbers inside the range", will: "yes", wont: "not yes", can: "Possible", cannot: "Always refused",
     table: "Every row is one situation. What result should the system give?", tablenote: "Go by the rules you know, also when a number is very large or very small. If the data itself is invalid, choose “Invalid”.", constant: "The same in every row", invalid: "Invalid", doubt: "Not sure", alone: "Details", back_table: "Back to the table",
     reach: "Which values can occur here at all?", possible: "Can occur", never: "Never", back: "Back", next: "Next", overview: "All questions", note: "Anything to add? (optional)",
@@ -82,7 +86,10 @@ function meaning(s, w) {
 }
 
 // ----- showing values -----
+/** The value of the item in question stays hidden. It is often exactly the limit in the contract, and nobody should copy that. */
+const moving = () => h("span", { class: "changed" }, `（${t("varies")}）`);
 function show(value, type, w, open, path = "") {
+  if (open !== undefined && path === open) return moving();
   if (type.t === "bool") return h("span", {}, value ? t("t") : t("f"));
   if (type.t === "int") { const m = meaning(value, w || {}); return h("span", {}, grouped(value), m ? h("span", { class: "hint" }, "  " + m) : null); }
   if (type.t === "array") {
@@ -93,7 +100,7 @@ function show(value, type, w, open, path = "") {
   const ws = words(D.words.structs, type.name).fields;
   return h("div", { class: "nested" }, h("dl", { class: "values" }, type.fields.map(([n, ft]) => {
     const here = path ? path + "." + n : n, w2 = words(ws, n);
-    return [h("dt", { title: w2.text }, label(w2, n)), h("dd", {}, show(value[n], ft, w2, open, here), here === open ? h("div", { class: "hint" }, h("span", { class: "changed" }, "↑ " + t("varies"))) : null)];
+    return [h("dt", { title: w2.text }, label(w2, n)), h("dd", {}, show(value[n], ft, w2, open, here))];
   })));
 }
 function situation(q, open) {
@@ -102,7 +109,7 @@ function situation(q, open) {
   return [h("h3", {}, t("situation")), h("dl", { class: "values" }, f.params.map(([n, type]) => {
     const w2 = words(w.inputs, n);
     return [h("dt", { title: w2.text }, label(w2, n), w2.text ? h("div", { class: "hint" }, w2.text) : null),
-      h("dd", {}, show(q.inputs[n], type, w2, open, n), n === open ? h("div", { class: "hint" }, h("span", { class: "changed" }, "↑ " + t("varies"))) : null)];
+      h("dd", {}, show(q.inputs[n], type, w2, open, n))];
   }))];
 }
 
@@ -222,11 +229,12 @@ function outcomeForm(q, a, redraw) {
   })];
 }
 function box(on, set) { const e = h("input", { type: "checkbox", onchange: ev => set(ev.target.checked) }); e.checked = on; return e; }
-function body(q, a, redraw) {
-  const loose = q.kind === "span" && !Object.keys(q.inputs).length, note = () => h("p", { class: "soft" }, t(loose ? "evernote" : "spannote")), about = () => loose ? null : situation(q, q.path.join("."));
-  const asks = () => t(loose ? "ever" : "span")(label(words(D.words.functions, q.function).result || {}, t("result")));
+function body(q, a, redraw, first = true) {
+  const about_result = words(D.words.functions, q.function).result || {}, which = q.kind === "span" && q.result !== undefined ? (m => m ? `「${m}」(${q.result})` : String(q.result))(meaning(String(q.result), about_result)) : null;
+  const loose = free(q), note = () => !first ? null : h("p", { class: "soft" }, which === null ? t(loose ? "evernote" : "spannote") : t(loose ? "aimevernote" : "aimspannote")(which)), about = () => loose ? null : situation(q, q.path.join("."));
+  const asks = () => t((which === null ? "" : "aim") + (loose ? "ever" : "span"))(label(about_result, t("result")), which);
   if (q.kind === "reach" || q.kind === "span" && q.values) {
-    const [w, name, type] = limitWords(q), span = q.kind === "span", [will, wont] = loose ? ["can", "cannot"] : span ? ["will", "wont"] : ["possible", "never"];
+    const [w, name, type] = limitWords(q), span = q.kind === "span", [will, wont] = loose ? ["can", "cannot"] : span ? [which === null ? "will" : "aimwill", "wont"] : ["possible", "never"];
     a.codes = a.codes || {};
     return [span ? about() : null, h("h3", {}, `${name}: ${span ? asks() : t("reach")}`), span ? note() : null, h("div", { class: "codes" }, q.values.map(v => h("div", { class: "code" }, type.t === "bool" ? show(v === "1", type) : show(v, { t: "int" }, w), h("div", { class: "row" },
       choose(t(will), !a.unsure && a.codes[v] === true, () => { a.unsure = false; a.codes[v] = true; redraw(); }), choose(t(wont), !a.unsure && a.codes[v] === false, () => { a.unsure = false; a.codes[v] = false; redraw(); }))))),
@@ -273,12 +281,16 @@ function plain(q) {
   const f = D.functions[q.function];
   return q.kind === "case" && !!f.result && !f.mutable.length && scalars(f.result, []).length <= 3 && [...inputsOf(q), ...scalars(f.result, [])].every(s => s.type.t !== "array");
 }
-/** What is shown at a time: the number of one question, or of all rows of a table. */
+/** "Which values are possible at all?" shows no situation. Several of these fit on one page, because none of them gives away the answer to another. */
+const free = q => q.kind === "span" && !Object.keys(q.inputs).length;
+/** What is shown at a time: the number of one question, or of all rows of a table, or of all questions without a situation. */
 const STEPS = [];
 {
-  const tables = {}, count = q => D.questions.filter(o => o.function === q.function && plain(o)).length;
+  const tables = {}, lists = {}, count = q => D.questions.filter(o => o.function === q.function && plain(o)).length;
   D.questions.forEach((q, i) => {
-    if (!plain(q) || count(q) < 3) STEPS.push([i]);
+    const list = `${q.function} ${q.result}`;
+    if (free(q)) { if (lists[list]) lists[list].push(i); else STEPS.push(lists[list] = [i]); }
+    else if (!plain(q) || count(q) < 3) STEPS.push([i]);
     else if (tables[q.function]) tables[q.function].push(i);
     else STEPS.push(tables[q.function] = [i]);
   });
@@ -330,7 +342,8 @@ function step(k) {
   const q = D.questions[i], a = answerOf(i), w = words(D.words.functions, q.function);
   const redraw = () => { save(); const y = scrollY; draw(); scrollTo(0, y); };
   const card = [h("p", { class: "soft" }, `${k + 1} / ${STEPS.length}`), h("h2", {}, label(w, q.function)), w.text ? h("p", { class: "soft" }, w.text) : null];
-  return [rows.length > 1 && !alone ? h("div", { class: "card broad" }, card, table(rows, redraw))
+  return [rows.length > 1 && free(q) ? h("div", { class: "card" }, card, rows.map((r, n) => h("section", { class: "part" }, body(D.questions[r], answerOf(r), redraw, !n))))
+    : rows.length > 1 && !alone ? h("div", { class: "card broad" }, card, table(rows, redraw))
     : h("div", { class: "card" }, card, body(q, a, redraw), h("h3", {}, t("note")), h("textarea", { rows: 2, "aria-label": t("note"), value: a.note || "", oninput: e => { a.note = e.target.value; save(); } }),
       alone ? h("p", {}, h("button", { type: "button", class: "main", onclick: () => { state.alone = null; redraw(); } }, t("back_table"))) : null),
     h("nav", {}, h("button", { type: "button", onclick: () => go(k - 1) }, t("back")), h("button", { type: "button", onclick: () => go(STEPS.length) }, t("overview")),

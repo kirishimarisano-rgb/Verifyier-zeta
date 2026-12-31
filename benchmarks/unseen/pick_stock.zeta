@@ -1,0 +1,38 @@
+// Taking goods from a shelf. Fragile shelves keep 2 pieces for the shop window.
+
+spec fn sane_stock(stock: Array<i64>) -> bool {
+    len(stock) <= 50 && (forall |k: int| 0 <= k && k < len(stock) ==> stock[k] >= 0 && stock[k] <= 1000)
+}
+
+fn pick(mut stock: Array<i64>, shelf: i64, count: i64, fragile: bool) -> i64
+    requires {
+        sane_stock(stock);
+        shelf >= 0;
+        shelf < len(stock);
+        count >= 1;
+        count <= 100;
+    }
+    ensures {
+        len(stock) == len(old(stock));
+        !fragile && old(stock)[shelf] >= count ==> result == count;
+        !fragile && old(stock)[shelf] < count ==> result == old(stock)[shelf];
+        fragile && old(stock)[shelf] >= count + 2 ==> result == count;
+        fragile && old(stock)[shelf] < count + 2 ==> result == 0;
+        stock[shelf] == old(stock)[shelf] - result;
+        forall |k: int| 0 <= k && k < len(stock) && k != shelf ==> stock[k] == old(stock)[k];
+    }
+{
+    let there: i64 = stock[shelf];
+    let mut taken: i64 = count;
+    if fragile {
+        if there < count + 2 {
+            taken = 0;
+        }
+    } else {
+        if there < count {
+            taken = there;
+        }
+    }
+    stock[shelf] = there - taken;
+    return taken;
+}

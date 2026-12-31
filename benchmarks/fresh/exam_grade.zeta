@@ -1,0 +1,36 @@
+// Grades from 1 (best) to 5 (failed). Whoever missed the oral exam has failed. The bonus counts only for those who pass.
+
+fn grade(written: i64, oral: i64, bonus: i64, present: bool) -> u32
+    requires {
+        written >= 0;
+        written <= 100;
+        oral >= 0;
+        oral <= 50;
+        bonus >= 0;
+        bonus <= 10;
+    }
+    ensures {
+        !present ==> result == 5;
+        present && written + oral < 75 ==> result == 5;
+        present && written + oral >= 75 && written + oral + bonus < 95 ==> result == 4;
+        present && written + oral >= 75 && written + oral + bonus >= 95 && written + oral + bonus < 115 ==> result == 3;
+        present && written + oral >= 75 && written + oral + bonus >= 115 && written + oral + bonus < 135 ==> result == 2;
+        present && written + oral >= 75 && written + oral + bonus >= 135 ==> result == 1;
+    }
+{
+    let points: i64 = written + oral;
+    if !present || points < 75 {
+        return 5;
+    }
+    let all: i64 = points + bonus;
+    if all >= 135 {
+        return 1;
+    }
+    if all >= 115 {
+        return 2;
+    }
+    if all >= 95 {
+        return 3;
+    }
+    return 4;
+}

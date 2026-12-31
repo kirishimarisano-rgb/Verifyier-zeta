@@ -1,0 +1,43 @@
+// First check of a loan: 0 = no, 1 = a clerk decides, 2 = yes.
+
+struct Applicant {
+    age: u32,
+    income: i64,
+    debt: i64,
+    score: u32,
+    employed: bool,
+}
+
+spec fn sane(a: Applicant) -> bool {
+    a.age <= 120 && a.income >= 0 && a.income <= 1000000 && a.debt >= 0 && a.debt <= 1000000 && a.score <= 850
+}
+
+spec fn excluded(a: Applicant, amount: i64) -> bool {
+    a.age < 18 || a.score < 400 || a.debt + amount > a.income * 10
+}
+
+spec fn safe(a: Applicant, amount: i64) -> bool {
+    a.employed && a.age <= 65 && a.score >= 700 && a.debt + amount <= a.income * 4
+}
+
+fn loan_check(a: Applicant, amount: i64) -> u32
+    requires {
+        sane(a);
+        amount >= 100;
+        amount <= 500000;
+    }
+    ensures {
+        result <= 2;
+        (result == 0) == excluded(a, amount);
+        (result == 2) == (!excluded(a, amount) && safe(a, amount));
+    }
+{
+    let total: i64 = a.debt + amount;
+    if a.age < 18 || a.score < 400 || total > a.income * 10 {
+        return 0;
+    }
+    if a.employed && a.age <= 65 && a.score >= 700 && total <= a.income * 4 {
+        return 2;
+    }
+    return 1;
+}

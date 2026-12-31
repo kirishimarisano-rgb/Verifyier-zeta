@@ -1,0 +1,43 @@
+// Three wrong passwords lock an account for 15 minutes. Times are in seconds. A disabled account never gets in.
+
+struct Account {
+    wrong: u32,
+    locked_until: i64,
+    disabled: bool,
+}
+
+spec fn sound(a: Account) -> bool {
+    a.wrong <= 2 && a.locked_until >= 0 && a.locked_until <= 2000000000
+}
+
+fn try_login(mut a: Account, now: i64, right_password: bool) -> bool
+    requires {
+        sound(a);
+        now >= 0;
+        now <= 1000000000;
+    }
+    ensures {
+        sound(a);
+        a.disabled == old(a.disabled);
+        result == (right_password && !old(a.disabled) && now >= old(a.locked_until));
+        result ==> a.wrong == 0 && a.locked_until == old(a.locked_until);
+        now < old(a.locked_until) || old(a.disabled) ==> a.wrong == old(a.wrong) && a.locked_until == old(a.locked_until);
+        now >= old(a.locked_until) && !old(a.disabled) && !right_password && old(a.wrong) < 2 ==> a.wrong == old(a.wrong) + 1 && a.locked_until == old(a.locked_until);
+        now >= old(a.locked_until) && !old(a.disabled) && !right_password && old(a.wrong) == 2 ==> a.wrong == 0 && a.locked_until == now + 900;
+    }
+{
+    if a.disabled || now < a.locked_until {
+        return false;
+    }
+    if right_password {
+        a.wrong = 0;
+        return true;
+    }
+    if a.wrong < 2 {
+        a.wrong = a.wrong + 1;
+    } else {
+        a.wrong = 0;
+        a.locked_until = now + 900;
+    }
+    return false;
+}

@@ -7,13 +7,16 @@ but not the exceptions to it: it refuses country 3, and the person knows that sm
 the contract calculates a fee, and the person knows a cap, a minimum, a step or a discount that it lacks. There the first
 column leaves out the table with small, medium and large numbers (src/zeta/scales.py). With --valid the person knows that
 some data must never be sent in, such as more than 700 for country 3, and the contract accepts it. There the first column
-leaves out "which of these have to be compared?" and the exceptions within a range.
+leaves out "which of these have to be compared?" and the exceptions within a range. With --codes the function does not answer
+yes or no, but 0, 1 or 2: no, a clerk decides, yes. There the first column leaves out "for which values of this one is it
+still 2?".
 
     python benchmarks/forgotten_rules.py                       rules written by hand
     python benchmarks/forgotten_rules.py --random 60 --seed 1  random contracts that lack a random rule
     python benchmarks/forgotten_rules.py --random 60 --strict  random contracts that lack a random exception
     python benchmarks/forgotten_rules.py --numbers [--random 60]
     python benchmarks/forgotten_rules.py --valid --random 60
+    python benchmarks/forgotten_rules.py --codes --random 60
 """
 
 from __future__ import annotations
@@ -91,8 +94,16 @@ def instead(written: str, when: str, value: str) -> str:
     return f"({when}) && result == {value} || !({when}) && ({written})"
 
 
+CHECK = """
+struct Buyer { id: i64, country: u32, age: u32, blocked: bool, score: i64, }
+fn check(b: Buyer, amount: i64) -> u32
+    requires { amount >= 0; }
+    ensures { result <= 2; RULES; };
+"""
+
+
 def parsed(rules: str) -> Program:
-    return parse_source((FEE if "result" in rules else SALE).replace("RULES", rules))
+    return parse_source((CHECK if "result == 2" in rules else FEE if "result" in rules else SALE).replace("RULES", rules))
 
 
 _unasked = Explorer.unasked
@@ -104,7 +115,8 @@ def without(kind: type) -> Any:
 
 def noticed(written: str, meant: str, condition: str = "") -> Optional[tuple[bool, bool, int, int]]:
     """(without the questions this is about, with them, and how many questions that makes); None if both mean the same."""
-    contract, wanted, numbers = parsed(written), parsed(meant), "result" in written
+    codes = "result == 2" in written
+    contract, wanted, numbers = parsed(written), parsed(meant), "result" in written and not codes
     if condition:
         wanted = parse_source((FEE if numbers else SALE).replace("RULES", meant).replace("requires {", f"requires {{ {condition};"))
     complete = contract_items(wanted)
@@ -172,6 +184,32 @@ def random_fee(seed: int) -> tuple[str, str, str, str]:
     return kind, f"{who}{when}: {then}", written, instead(written, who + when, then)
 
 
+def random_check(seed: int) -> tuple[str, str, str, str]:
+    """0 for some, 2 for others, 1 for the rest, and a rule that is missing in one of the two conditions."""
+    rng = random.Random(seed)
+
+    def condition(name: str) -> str:
+        if name == "b.blocked":
+            return rng.choice(("b.blocked", "!b.blocked"))
+        if name == "b.country":
+            return f"b.country {rng.choice(('!=', '=='))} {rng.randint(1, 9)}"
+        most = {"amount": 1000, "b.age": 90, "b.score": 1000, "b.id": 10**6}[name]
+        return f"{name} {rng.choice(('<=', '<', '>=', '>'))} {rng.randint(1, most)}"
+
+    names = ["amount", "b.age", "b.score", "b.id", "b.country", "b.blocked"]
+    never = " || ".join(condition(n) for n in rng.sample(names, rng.randint(1, 3)))
+    always = " && ".join(condition(n) for n in rng.sample(names, rng.randint(1, 3)))
+    many = rng.randint(1, 2)
+    where, extra = rng.choice(("0", "2")), [condition(n) for n in rng.sample(names, many)]
+
+    def rules(refused: str, accepted: str) -> str:
+        return f"(result == 0) == ({refused}); (result == 2) == (!({refused}) && ({accepted}))"
+
+    rule = f"({' && '.join(extra)})" if where == "0" else f"({' || '.join(extra)})"
+    meant = rules(f"{never} || {rule}", always) if where == "0" else rules(never, f"{always} && {rule}")
+    return f"{'also 0 if' if where == '0' else '2 only if'}, {many} condition(s)", rule, rules(never, always), meant
+
+
 def random_condition(seed: int) -> tuple[str, str, str, str, str]:
     """Data that must never be sent in, described by one, two or three conditions, and a contract that accepts all of it."""
     rng = random.Random(seed)
@@ -202,12 +240,13 @@ def main() -> int:
     parser.add_argument("--strict", action="store_true")
     parser.add_argument("--numbers", action="store_true")
     parser.add_argument("--valid", action="store_true")
+    parser.add_argument("--codes", action="store_true")
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--jobs", type=int, default=4)
     args = parser.parse_args()
-    if args.valid and not args.random:
-        parser.error("--valid needs --random")
-    make = random_condition if args.valid else random_fee if args.numbers else lambda seed: random_case(seed, args.strict)
+    if (args.valid or args.codes) and not args.random:
+        parser.error("--valid and --codes need --random")
+    make = random_condition if args.valid else random_check if args.codes else random_fee if args.numbers else lambda seed: random_case(seed, args.strict)
     cases = [make(args.seed * 1_000_000 + i) for i in range(args.random)]
     if not cases and args.numbers:
         cases = [("a calculated number", name, written, instead(written, when, value)) for written, rules in NUMBERS.items() for name, when, value in rules]

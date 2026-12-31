@@ -6,12 +6,13 @@ import random
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import z3
 
-from zeta import scenes
-from zeta.ast_nodes import Program
+from zeta import mutate, review, scenes
+from zeta.ast_nodes import Program, SpecFnDecl
 from zeta.cases import MISSING, load_cases
 from zeta.contract_checks import ContractModel, to_z3
 from zeta.interp import Fault, Interpreter, Undecided, Undefined, same, trunc_div, trunc_rem
@@ -604,6 +605,113 @@ def test_a_doubt_about_ranges_stays_a_doubt(monkeypatch):
     for call in (lambda e: e.corners("open"), lambda e: e.line("open", inputs, ("day",)), lambda e: e.line("open", {}, ("day",))):
         with pytest.raises(Undecided):
             call(door("g.age >= 18 && day <= 100").edges)
+
+
+HEATING = """fn next_mode(mode: u32, now: i32) -> u32
+    requires { mode <= 3; now >= 0; now <= 1000; }
+    ensures { result <= 3; mode == 3 ==> result == 3; mode != 3 && now <= 195 ==> result == 1; mode != 3 && now >= 205 ==> result == 0;
+        mode != 3 && now > 195 && now < 205 ==> result == BETWEEN; };"""
+
+
+def test_a_code_that_the_contract_never_mentions_is_asked_about():
+    """Between the two limits the heating stays as it is. Whoever writes "it is off" there never mentions that mode 1 is
+    different. But `mode <= 3` says that there is such a mode."""
+    wrong, right = load(HEATING.replace("BETWEEN", "0")), Explorer(contract_items(load(HEATING.replace("BETWEEN", "(if mode == 1 { 1 } else { 0 })"))))
+    asked = review.deck(wrong)
+    assert {q.inputs["mode"] for q in asked.questions if isinstance(q, Case) and 195 < q.inputs["now"] < 205} == {0, 1, 2, 3}
+    answers = review.Record((review.make_session("Ming", asked.contract_sha256, [(q, right.reply(q)) for q in asked.questions]),))
+    assert "REVIEW_DISAGREES" in {f.rule for f in review.check(wrong, answers).findings}
+
+
+# The answers of these are stored and not returned, and one of them is about an array. Tables and borderline cases do not help here.
+PICK = """fn pick(stock: Array<i64>, count: i64, fragile: bool) -> i64
+    requires { len(stock) == 2; stock[0] >= 0; stock[1] >= 0; count >= 1; count <= 100; }
+    ensures { !fragile && stock[0] >= count ==> result == count; !fragile && stock[0] < count ==> result == REST; fragile ==> result == 0; };"""
+LOAN = """struct R { ok: bool, sure: bool }
+    fn loan(mut r: R, debt: i64, amount: i64, income: i64)
+    requires { debt >= 0; debt <= 100000; amount >= 100; amount <= 100000; income >= 0; income <= 100000; }
+    ensures { r.ok == (TOTAL <= income * 10); r.sure == (debt + amount <= income * 4); };"""
+LEAVE = """struct R { ok: bool }
+    fn leave(mut r: R, months: i64, days: i64)
+    requires { months >= 0; months <= 600; days >= 1; days <= 60; }
+    ensures { r.ok == (days <= 10 + MONTHS / 24); };"""
+SEATS = """struct R { ok: bool }
+    fn book(mut r: R, capacity: i64, sold: i64, count: i64, guest: bool)
+    requires { capacity >= 0; capacity <= 5000; sold >= 0; sold <= capacity; count >= 1; count <= 6; }
+    ensures { r.ok == (count <= (if guest { FREE } else { capacity - sold - 10 })); };"""
+
+
+@pytest.mark.parametrize("text, place, written, meant", [
+    (PICK, "REST", "0", "stock[0]"),  # nobody was asked about a shelf with too few, but some, pieces
+    (LOAN, "TOTAL", "amount", "debt + amount"),  # the old debt counts for one limit, and was forgotten for the other
+    (LOAN, "TOTAL", "debt + amount", "debt * 97 / 100 + amount"),  # at the edge there was no debt in the example
+    (LEAVE, "MONTHS", "months", "(months - 1)"),  # one more day after 24 months, or only later?
+    (LEAVE, "MONTHS", "months", "(months + 1)"),
+    (SEATS, "FREE", "capacity - sold", "capacity - sold + 1"),  # guests have a limit of their own
+])
+def test_what_was_meant_instead_is_noticed(text, place, written, meant):
+    """Found with contracts that this review was not developed with, see benchmarks/unseen and benchmarks/other_meanings.py."""
+    contract, person = load(text.replace(place, written)), Explorer(contract_items(load(text.replace(place, meant))))
+    asked = review.deck(contract)
+    said = [(q, person.reply(q)) for q in asked.questions]
+    record = review.Record((review.make_session("Ming", asked.contract_sha256, said),))
+    assert "REVIEW_DISAGREES" in {f.rule for f in review.check(contract, record).findings}
+    agrees = [(q, Explorer(contract_items(contract)).reply(q)) for q in asked.questions]
+    assert review.check(contract, review.Record((review.make_session("Ming", asked.contract_sha256, agrees),))).findings == []
+
+
+def test_near_misses_with_amounts():
+    """In a small contract another question often happens to show the mistake. In a large one nothing else may do so."""
+    def texts(text: str, place: str, written: str) -> list[str]:
+        return [m.after for m in scenes.near_misses(contract_items(load(text.replace(place, written))))]
+
+    assert "!fragile && stock[0] < count ==> result == stock[0]" in texts(PICK, "REST", "0")
+    assert "!fragile && stock[0] < count ==> result == count" in texts(PICK, "REST", "0")
+    assert "r.ok == (amount + debt <= income * 10)" in texts(LOAN, "TOTAL", "amount")
+    limits = "r.ok == (count <= (if (guest) { %s } else { %s }))"
+    seats = texts(SEATS, "FREE", "capacity - sold")
+    for sign in "+-":
+        assert limits % (f"capacity - sold {sign} 1", "capacity - sold - 10") in seats
+        assert limits % ("capacity - sold", f"capacity - sold - 10 {sign} 1") in seats
+        assert f"r.ok == (days <= 10 + (months {sign} 1) / 24)" in texts(LEAVE, "MONTHS", "months")
+
+
+def test_at_the_edge_every_amount_counts():
+    asked = review.deck(load(LOAN.replace("TOTAL", "debt + amount")))
+    edge = [q.inputs for q in asked.questions if isinstance(q, Case) and q.inputs["debt"] + q.inputs["amount"] - q.inputs["income"] * 10 in (0, 1)]
+    assert {i["debt"] + i["amount"] - i["income"] * 10 for i in edge if min(i["debt"], i["amount"], i["income"]) > 1} == {0, 1}
+
+
+def test_amounts_are_not_mistaken_for_codes():
+    text = """struct S { state: u32, tries: u32 }
+        fn f(mut s: S, count: u32, kind: u32, top: u32) -> bool
+        requires { s.state < 4; s.tries <= 5; count <= 6; 3 >= kind; top <= 4; kind != 9; }
+        ensures { s.tries == old(s.tries) + count; result == (old(s.state) >= 2); kind < top; };"""
+    codes = {name: sorted(values) for name, values in mutate._codes(contract_items(load(text)))[0].items()}
+    assert codes == {"state": [0, 1, 2, 3, 4], "tries": [5], "count": [6], "kind": [3, 9], "top": [4]}
+
+
+def test_a_changed_helper_is_never_mixed_up_with_the_original():
+    """Clauses are translated once and shared between near misses. That must not hide a change in a spec fn that a clause
+    only reaches through another one."""
+    program = load("""spec fn fee(x: int) -> int { x / 10 + 3 }
+        spec fn total(x: int) -> int { x + fee(x) }
+        fn pay(x: i64, mut paid: i64) -> bool
+            requires { x >= 0; total(x) <= 900; }
+            ensures { result == (total(x) <= 500); paid == old(paid) + fee(x); };""")
+    items = contract_items(program)
+    explorer = Explorer(items)
+    model, changed = explorer.models["pay"], 0
+    for mutant in scenes.near_misses(items):
+        twin = explorer._twin(model, mutant.items)
+        checker = SimpleNamespace(spec_fns={it.name: it for it in mutant.items if isinstance(it, SpecFnDecl)})
+        alone = ContractModel(twin.fn, checker, explorer.reg)
+        alone.inputs = model.inputs
+        for shared, own in ((twin.requires, z3.And(*[alone.clause(r, model.inputs, model.inputs) for r in twin.fn.requires])),
+                            (twin.ensures(model.after), alone.ensures(model.after))):
+            assert shared.eq(own), mutant
+        changed += mutant.owner in ("fee", "total") and not (twin.requires.eq(model.requires) and twin.ensures(model.after).eq(model.ensures(model.after)))
+    assert changed >= 10
 
 
 def test_functions_with_one_input_are_not_asked_about():

@@ -1,0 +1,34 @@
+// May this person buy this drink here? Kinds: 0 = without alcohol, 1 = beer and wine, 2 = spirits.
+// Beer from 16, spirits from 18. No alcohol between 22:00 and 5:00, except in a bar. Drunk people get none.
+
+struct Buyer {
+    age: u32,
+    drunk: bool,
+}
+
+fn may_buy(b: Buyer, kind: u32, hour: u32, bar: bool) -> bool
+    requires {
+        b.age <= 120;
+        kind <= 2;
+        hour <= 23;
+    }
+    ensures {
+        kind == 0 ==> result;
+        kind == 1 ==> result == (b.age >= 16 && !b.drunk && (bar || hour >= 5 && hour < 22));
+        kind == 2 ==> result == (b.age >= 18 && !b.drunk && (bar || hour >= 5 && hour < 22));
+    }
+{
+    if kind == 0 {
+        return true;
+    }
+    if b.drunk {
+        return false;
+    }
+    if !bar && (hour < 5 || hour >= 22) {
+        return false;
+    }
+    if kind == 1 {
+        return b.age >= 16;
+    }
+    return b.age >= 18;
+}

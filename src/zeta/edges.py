@@ -8,8 +8,9 @@ likely say no here, or give another range when asked "nothing else changes: for 
 A contract can also be too strict: it always refuses country 3, although small amounts are fine. For that the question is
 turned around: "everything else is as favourable as you like: for which countries can the answer be yes at all?".
 
-This works for functions that answer yes or no. `Span` is the question, see scenes.py; without a situation it is the second
-kind. This module works out the values for which a contract says yes, as a range with a few exceptions, and judges what
+This works for functions that answer yes or no, and for those that answer with a code: 0 = no, 1 = a clerk decides, 2 = yes.
+There "yes" is replaced by one of the codes, the `aim`: "for which ages is it still 2?". `Span` is the question, see
+scenes.py; without a situation it is the second kind. This module works out the values for which a contract says yes, as a range with a few exceptions, and judges what
 a person said about it. Whatever the solver cannot settle is reported as undecided, never as agreement.
 """
 
@@ -19,20 +20,42 @@ from typing import TYPE_CHECKING, Any, Iterable, Iterator, Optional
 
 import z3
 
-from zeta.ast_nodes import ArrayType, PrimitiveType, TypeNode, is_bool_type
+from zeta.ast_nodes import ArrayType, PrimitiveType, TypeNode, is_bool_type, is_int_type
 from zeta.contract_checks import ContractModel, Leaf, Outcome, Typed
 from zeta.interp import Undecided
+from zeta.mutate import answers_with_code
 
 if TYPE_CHECKING:
     from zeta.scenes import Answer, Env, Explorer, Fact, Path, Question
 
+MAX_ANSWERS = 6  # a function with more different results than this calculates something, see scales.py
 MAX_GAPS = 4  # with more exceptions than this it is no longer "a range, except for ..."
 _MAX_PARTS = 8  # how many situations are combined to see for which values the answer can be yes at all
 _COMPARISONS = (z3.Z3_OP_LE, z3.Z3_OP_LT, z3.Z3_OP_GE, z3.Z3_OP_GT)
 
 
+Aim = Optional[int]  # the result that is asked about; None is "yes"
+
+
 def answers_yes(model: ContractModel) -> bool:
     return model.returns_value and is_bool_type(model.fn.return_type)
+
+
+def can_answer(model: ContractModel, aim: Aim) -> bool:
+    """Is this a result that the function could have at all, going by its type?"""
+    return answers_yes(model) if aim is None else model.returns_value and is_int_type(model.fn.return_type)
+
+
+def _hits(post: Outcome, aim: Aim) -> z3.BoolRef:
+    return post["result"] if aim is None else post["result"] == aim
+
+
+def _is(result: Any, aim: Aim) -> bool:
+    return result is True if aim is None else result == aim and not isinstance(result, bool)
+
+
+def _named(aim: Aim) -> str:
+    return "say yes" if aim is None else f"give {aim}"
 
 
 class Edges:
@@ -40,23 +63,56 @@ class Edges:
 
     def __init__(self, explorer: Explorer) -> None:
         self.explorer = explorer
-        self._limits: dict[str, list[z3.BoolRef]] = {}
+        self._aims: dict[str, list[Aim]] = {}
+        self._limits: dict[tuple[str, Aim], list[z3.BoolRef]] = {}
         self._conditions: dict[str, list[z3.BoolRef]] = {}
-        self._corners: dict[str, list[Env]] = {}
+        self._corners: dict[tuple[str, Aim], list[Env]] = {}
         self._lines: dict[str, Optional[Answer]] = {}
-        self._parts: dict[tuple[str, Path], Optional[list[Answer]]] = {}
+        self._parts: dict[tuple[str, Path, Aim], Optional[list[Answer]]] = {}
+
+    # ------------------------------------------------------------------
+    # Yes, or one of the codes
+    # ------------------------------------------------------------------
+
+    def aims(self, function: str) -> list[Aim]:
+        """The results to ask about: "yes", or every code that can come out except for one. If somebody means something else
+        than the contract, two results differ, and at most one of them is the one that is left out. Raises Undecided."""
+        if function not in self._aims:
+            model = self.explorer.models[function]
+            codes = [] if answers_yes(model) else self.results(function)
+            # The result with the most borderline cases is usually "none of the others".
+            spare = max(codes, key=lambda v: (len(self.corners(function, v)), -v), default=None)
+            self._aims[function] = [None] if answers_yes(model) else [v for v in codes if v != spare]
+        return self._aims[function]
+
+    def results(self, function: str) -> list[int]:
+        """All results of a function that answers with a code; empty for any other function. Raises Undecided."""
+        ex, model = self.explorer, self.explorer.models[function]
+        if answers_yes(model) or not can_answer(model, 0) or ex.examples[function] is None or not answers_with_code(ex.items, model.fn):
+            return []
+        post = model.after
+        variables, claims, x = [*model.typed(model.inputs), *model.typed(post)], [model.requires, model.ensures(post)], post["result"]
+        found: list[int] = []
+        while len(found) <= MAX_ANSWERS:
+            values = ex._find(variables, *claims, *[x != v for v in found])
+            if not isinstance(values, list):
+                if ex._never(variables, *claims, *[x != v for v in found]) is None:
+                    raise Undecided(f"Z3 cannot tell which results {function} can have")
+                return sorted(found)
+            found.append(int(values[-1]))
+        return []
 
     # ------------------------------------------------------------------
     # Borderline situations
     # ------------------------------------------------------------------
 
-    def limits(self, function: str) -> list[z3.BoolRef]:
+    def limits(self, function: str, aim: Aim = None) -> list[z3.BoolRef]:
         """For each comparison of inputs in an ensures clause: "it is met or missed by nothing, and the answer depends on it"."""
-        if function in self._limits:
-            return self._limits[function]
+        if (function, aim) in self._limits:
+            return self._limits[function, aim]
         model = self.explorer.models[function]
         inputs, seen, found = {v.get_id() for v in model.inputs.values()}, set(), []
-        conditions = self._conditions[function] = []
+        tests = self._conditions[function] = []
 
         def about_inputs(e: z3.ExprRef) -> bool:
             """No outcome, no bound variable, and at least one input."""
@@ -81,43 +137,45 @@ class Edges:
             seen.add(e.get_id())
             kind = e.decl().kind() if z3.is_app(e) else None
             if z3.is_bool(e) and not any(map(z3.is_bool, e.children())) and about_inputs(e):
-                conditions.append(e)
+                tests.append(e)
             if kind in _COMPARISONS and about_inputs(e):
                 left, right = e.children()
                 step = {z3.Z3_OP_LE: 1, z3.Z3_OP_LT: -1, z3.Z3_OP_GE: -1, z3.Z3_OP_GT: 1}[kind]
-                decides = [z3.Not(z3.substitute(yes, (e, z3.Not(e)))) for yes in conditions_of_yes if not z3.is_true(e) and not z3.is_false(e)]
+                decides = [z3.Not(z3.substitute(allowed, (e, z3.Not(e)))) for allowed in conditions if not z3.is_true(e) and not z3.is_false(e)]
                 claim = z3.And(z3.Or(left == right, left == right + step), *decides)
                 if not any(claim.eq(other) for other in found):
                     found.append(claim)
             for child in e.children():
                 visit(child)
 
-        post = model.outcome("edge")
+        post = model.after
         promises = [c for whole in [model.ensures(post)] for c in (whole.children() if z3.is_and(whole) else [whole])]
         # Usually a clause says `result == E`. Then E without one of its comparisons shows whether that one matters here:
         # the limit for members is of no interest while we look at somebody who is not a member.
         sides = [c.children() for c in promises if z3.is_eq(c) and any(side.eq(post["result"]) for side in c.children())]
-        conditions_of_yes = [other for pair in sides for other in pair if not other.eq(post["result"]) and about_inputs(other)][:1]
+        conditions = [other for pair in sides for other in pair if not other.eq(post["result"]) and about_inputs(other)][:1]
+        if aim is not None:  # codes are described in many ways; the promises must not allow this result without the comparison
+            conditions = [z3.substitute(model.ensures(post), (post["result"], z3.IntVal(aim)))]
         visit(model.ensures(post))
-        self._limits[function] = found
+        self._limits[function, aim] = found
         return found
 
-    def corners(self, function: str) -> list[Env]:
-        """Situations with the answer yes, each with as many limits met exactly as possible. Together they show every limit
+    def corners(self, function: str, aim: Aim = None) -> list[Env]:
+        """Situations with this answer, each with as many limits met exactly as possible. Together they show every limit
         that can be met exactly at all. Raises Undecided."""
-        if function not in self._corners:
+        if (function, aim) not in self._corners:
             ex, model = self.explorer, self.explorer.models[function]
-            if not answers_yes(model):
-                return self._corners.setdefault(function, [])
-            limits, post = self.limits(function), model.outcome("edge")
+            if not can_answer(model, aim):
+                return self._corners.setdefault((function, aim), [])
+            limits, post = self.limits(function, aim), model.after
             variables = [*model.typed(model.inputs), *model.typed(post)]
-            yes, found, left = [model.requires, model.ensures(post), post["result"]], [], list(range(len(limits)))
+            yes, found, left = [model.requires, model.ensures(post), _hits(post, aim)], [], list(range(len(limits)))
             while left or not found:
                 held = left[:1]
                 left = left[1:]
                 never = ex._never(variables, *yes, *(limits[i] for i in held))
                 if never is None:
-                    raise Undecided(f"Z3 cannot tell whether {function} can only just say yes")
+                    raise Undecided(f"Z3 cannot tell whether {function} can only just {_named(aim)}")
                 if never:  # cannot be met exactly with the answer yes, or nothing can
                     if held:
                         continue
@@ -130,35 +188,36 @@ class Edges:
                 claims = [*yes, *(limits[i] for i in held)]
                 inputs = ex.near(variables, claims, guide) if guide is not None else ex._find(variables, *claims)
                 if not isinstance(inputs, list):
-                    raise Undecided(f"Z3 finds no values with which {function} only just says yes")
+                    raise Undecided(f"Z3 finds no values with which {function} can only just {_named(aim)}")
                 found.append(dict(zip(model.inputs, inputs)))
-                left = [i for i in left if i not in self.met(function, found[-1])]
-            self._corners[function] = found
-        return self._corners[function]
+                left = [i for i in left if i not in self.met(function, found[-1], aim)]
+            self._corners[function, aim] = found
+        return self._corners[function, aim]
 
-    def met(self, function: str, inputs: Env) -> frozenset[int]:
+    def met(self, function: str, inputs: Env, aim: Aim = None) -> frozenset[int]:
         """The limits that this situation meets exactly."""
         model = self.explorer.models[function]
         here = list(zip(model.inputs.values(), self.explorer.constants(model, inputs).values()))
-        return frozenset(i for i, limit in enumerate(self.limits(function)) if z3.is_true(z3.simplify(z3.substitute(limit, *here))))
+        return frozenset(i for i, limit in enumerate(self.limits(function, aim)) if z3.is_true(z3.simplify(z3.substitute(limit, *here))))
 
     # ------------------------------------------------------------------
     # One line through a situation
     # ------------------------------------------------------------------
 
-    def _on_line(self, model: ContractModel, inputs: Env, path: Path, valid_only: bool = False) -> tuple[z3.ArithRef, Any, Any]:
+    def _on_line(self, model: ContractModel, inputs: Env, path: Path, valid_only: bool = False, aim: Aim = None) -> tuple[z3.ArithRef, Any, Any]:
         """x, and two functions: can the answer be yes for some x with these properties, and can it be anything else?
 
         With `valid_only` the question is whether the input is acceptable, whatever comes out."""
         ex = self.explorer
         x = z3.Int(ex.reg.fresh_name("line"))
         if not inputs:
-            return self._anywhere(model, path, x)
+            return self._anywhere(model, path, x, aim)
         t = self._type(model, path)
         env = model.replace(ex.constants(model, inputs), Leaf(path[0], path[1:], t), x == 1 if is_bool_type(t) else x)
         flag = [x >= 0, x <= 1] if is_bool_type(t) else []
         valid = z3.And(*[model.clause(r, env, env) for r in model.fn.requires])
-        post: Outcome = {"result": z3.BoolVal(True)} if valid_only else model.outcome("line")
+        post: Outcome = {} if valid_only else model.after
+        hit = z3.BoolVal(True) if valid_only else _hits(post, aim)
         permitted = z3.BoolVal(True) if valid_only else model.ensures(post, env)
         variables = [(x, PrimitiveType("int", None) if flag else t), *([] if valid_only else model.typed(post))]  # type: ignore[arg-type]
 
@@ -167,22 +226,22 @@ class Edges:
             return None if never is None else not never
 
         def yes(*where: z3.BoolRef) -> Optional[bool]:
-            return exists([valid, permitted, post["result"]], *where)
+            return exists([valid, permitted, hit], *where)
 
         def no(*where: z3.BoolRef) -> Optional[bool]:
-            return exists([z3.Or(z3.Not(valid), z3.And(permitted, z3.Not(post["result"])))], *where)
+            return exists([z3.Or(z3.Not(valid), z3.And(permitted, z3.Not(hit)))], *where)
 
         return x, yes, no
 
-    def _anywhere(self, model: ContractModel, path: Path, x: z3.ArithRef) -> tuple[z3.ArithRef, Any, Any]:
+    def _anywhere(self, model: ContractModel, path: Path, x: z3.ArithRef, aim: Aim) -> tuple[z3.ArithRef, Any, Any]:
         """The same if everything else may be chosen freely: can it be yes, and are there acceptable inputs at all?"""
-        ex, t, post = self.explorer, self._type(model, path), model.outcome("line")
+        ex, t, post = self.explorer, self._type(model, path), model.after
         value = model.get(model.inputs, Leaf(path[0], path[1:], t))
         here = x == (z3.If(value, z3.IntVal(1), z3.IntVal(0)) if is_bool_type(t) else value)
         inputs = [(x, PrimitiveType("int", None)), *model.typed(model.inputs)]  # type: ignore[arg-type]
 
         def yes(*where: z3.BoolRef) -> Optional[bool]:
-            never = ex._never([*inputs, *model.typed(post)], here, model.requires, model.ensures(post), post["result"], *where)
+            never = ex._never([*inputs, *model.typed(post)], here, model.requires, model.ensures(post), _hits(post, aim), *where)
             return None if never is None else not never
 
         def acceptable(*where: z3.BoolRef) -> Optional[bool]:
@@ -191,36 +250,36 @@ class Edges:
 
         return x, yes, acceptable
 
-    def _together(self, function: str, path: Path, ends: Iterable[int]) -> Optional[list[Answer]]:
+    def _together(self, function: str, path: Path, ends: Iterable[int], aim: Aim = None) -> Optional[list[Answer]]:
         """Ranges that are together all values for which the answer can be yes; None if they are too many. Raises Undecided.
 
         The situations with the most extreme values (`ends`) usually show the most."""
-        if (function, path) in self._parts:
-            return self._parts[function, path]
+        if (function, path, aim) in self._parts:
+            return self._parts[function, path, aim]
         ex, model, found = self.explorer, self.explorer.models[function], []
-        x, yes, _ = self._anywhere(model, path, z3.Int(ex.reg.fresh_name("part")))
-        value, post = model.get(model.inputs, Leaf(path[0], path[1:], self._type(model, path))), model.outcome("part")
+        x, yes, _ = self._anywhere(model, path, z3.Int(ex.reg.fresh_name("part")), aim)
+        value, post = model.get(model.inputs, Leaf(path[0], path[1:], self._type(model, path))), model.after
         result: Optional[list[Answer]] = found
         first = [value == v for v in ends]
         while True:
             more = yes(*(z3.Not(self.inside(x, part)) for part in found))
             if more is None:
-                raise Undecided(f"Z3 cannot tell for which values of {'.'.join(path)} {function} can say yes")
+                raise Undecided(f"Z3 cannot tell for which values of {'.'.join(path)} {function} can {_named(aim)}")
             if not more:
                 break
-            claims = [model.requires, model.ensures(post), post["result"], *(z3.Not(self.inside(value, part)) for part in found)]
+            claims = [model.requires, model.ensures(post), _hits(post, aim), *(z3.Not(self.inside(value, part)) for part in found)]
             while first and yes(x == first[0].arg(1), *(z3.Not(self.inside(x, part)) for part in found)) is not True:
                 first.pop(0)
             claims += [first.pop(0)] if first else []
             inputs = ex._find([*model.typed(model.inputs), *model.typed(post)], *claims) if len(found) < _MAX_PARTS else None
             if inputs is not None and not isinstance(inputs, list):
-                raise Undecided(f"Z3 finds no example in which {function} says yes")
-            part = self.line(function, dict(zip(model.inputs, inputs)), path) if inputs is not None else None
+                raise Undecided(f"Z3 finds no example in which {function} can {_named(aim)}")
+            part = self.line(function, dict(zip(model.inputs, inputs)), path, aim=aim) if inputs is not None else None
             if part is None or part.other:
                 result = None
                 break
             found.append(part)
-        self._parts[function, path] = result
+        self._parts[function, path, aim] = result
         return result
 
     @staticmethod
@@ -234,22 +293,22 @@ class Edges:
     def _type(self, model: ContractModel, path: Path) -> TypeNode:
         return next(t for p, t in self.explorer._leaves(model) if p == path)
 
-    def line(self, function: str, inputs: Env, path: Path, values: Optional[list[int]] = None, valid: bool = False) -> Optional[Answer]:
+    def line(self, function: str, inputs: Env, path: Path, values: Optional[list[int]] = None, valid: bool = False, aim: Aim = None) -> Optional[Answer]:
         """For which values the answer is yes, or can be yes if there are no `inputs`. Raises Undecided.
         With `valid`: which values are acceptable.
 
         None if the contract permits both answers somewhere, or if there is no simple way to tell."""
         from zeta.scenes import Answer, get, type_range
 
-        key = repr((function, inputs, path, values, valid))
+        key = repr((function, inputs, path, values, valid, aim))
         if key in self._lines:
             return self._lines[key]
         model = self.explorer.models[function]
-        x, yes, no = self._on_line(model, inputs, path, valid)
+        x, yes, no = self._on_line(model, inputs, path, valid, aim)
 
         def sure(answer: Optional[bool]) -> bool:
             if answer is None:
-                raise Undecided(f"Z3 cannot tell for which values of {'.'.join(path)} {function} says yes")
+                raise Undecided(f"Z3 cannot tell for which values of {'.'.join(path)} {function} can {_named(aim)}")
             return answer
 
         result: Optional[Answer]
@@ -279,7 +338,7 @@ class Edges:
                     good, bad = (middle + 1, bad) if beyond(middle) else (good, middle)
                 ends.append(start + sign * good)
             if not inputs:
-                parts = self._together(function, path, [v for v in (e if e is not None else b for e, b in zip(ends, bounds)) if v is not None])
+                parts = self._together(function, path, [v for v in (e if e is not None else b for e, b in zip(ends, bounds)) if v is not None], aim)
                 if parts is None:
                     self._lines[key] = None
                     return None
@@ -333,11 +392,11 @@ class Edges:
             if model is not None:
                 return None
             try:
-                line = self.line(function, fact.inputs, fact.path, valid=fact.kind == "limit")
+                line = self.line(function, fact.inputs, fact.path, valid=fact.kind == "limit", aim=fact.aim)
                 return None if line is None else line.other
             except Undecided:
                 return None
-        x, yes, no = self._on_line(self.explorer.models[function] if model is None else model, fact.inputs, fact.path)
+        x, yes, no = self._on_line(self.explorer.models[function] if model is None else model, fact.inputs, fact.path, aim=fact.aim)
         claimed = self.inside(x, says, fact.of)
         asked = [z3.Or(*[x == v for v in fact.of])] if fact.of is not None else []
         wrong = [yes(*asked, z3.Not(claimed))]
@@ -350,7 +409,7 @@ class Edges:
                 if model is not None:
                     return None
                 try:
-                    mine = self.line(function, {}, fact.path)
+                    mine = self.line(function, {}, fact.path, aim=fact.aim)
                 except Undecided:
                     return None
                 if mine is None or mine.other:
@@ -373,65 +432,72 @@ class Edges:
     # ------------------------------------------------------------------
 
     def paths(self, function: str) -> list[Path]:
-        """The numbers and flags that the promises of a yes-or-no function look at."""
+        """The numbers and flags that the promises look at, for a function that answers yes or no, or with a code."""
         ex, model = self.explorer, self.explorer.models[function]
-        if not answers_yes(model):
+        if not self.aims(function):
             return []
         used = ex.influence.mentions(function).ensures
         return [path for path, t in ex._leaves(model) if path in used and not isinstance(t, ArrayType) and ex.influence.changes(function, path) is not False]
 
-    def _confirmed(self, function: str, known: Iterable[Fact]) -> Iterator[Env]:
-        """Situations for which somebody has said yes."""
+    def _confirmed(self, function: str, known: Iterable[Fact], aim: Aim) -> Iterator[Env]:
+        """Situations for which somebody has given this answer."""
         from zeta.scenes import get, put
 
         for fact in known:
             if fact.function != function or not fact.inputs:
                 continue
-            if fact.kind == "case" and fact.outcome is not None and fact.outcome.get("result") is True:
+            if fact.kind == "case" and fact.outcome is not None and _is(fact.outcome.get("result"), aim):
                 yield fact.inputs
-            elif fact.kind == "span":
+            elif fact.kind == "span" and fact.aim == aim:
                 values = [get(fact.inputs, fact.path), fact.says.low, fact.says.high, *sorted(fact.says.values)]
                 yield from (put(fact.inputs, fact.path, v) for v in values if v is not None and self.claims(fact.says, v, fact.of))
 
     def missing(self, function: str, known: list[Fact]) -> Iterator[tuple[Question, Answer]]:
         """Questions about borderline situations that nobody has answered yet. Raises Undecided."""
+        known = list(known)
+        for aim in self.aims(function):
+            for question, answer in self._missing(function, known, aim):
+                yield question, answer
+
+    def _missing(self, function: str, known: list[Fact], aim: Aim) -> Iterator[tuple[Question, Answer]]:
+        """The same for one of the results. What is asked here is added to `known`."""
         from zeta.scenes import Case, Span, facts_of, get
 
-        ex, known = self.explorer, list(known)
-        if not answers_yes(ex.models[function]) or not (corners := self.corners(function)):
+        ex = self.explorer
+        if not (corners := self.corners(function, aim)):
             return
-        limits, codes, model = [self.met(function, c) for c in corners], ex.codes(function), ex.models[function]
+        limits, codes, model = [self.met(function, c, aim) for c in corners], ex.codes(function), ex.models[function]
         for path in self.paths(function):
             flag = is_bool_type(self._type(model, path))
             values = [0, 1] if flag else self.shown(codes[path], self._type(model, path)) if path in codes else None
-            if self._alone(function, path) and not any(f.kind == "span" and f.function == function and f.path == path and not f.inputs
+            if self._alone(function, path) and not any(f.kind == "span" and f.function == function and f.path == path and f.aim == aim and not f.inputs
                        and (f.of is None if values is None else set(values) <= set(f.of or ())) for f in known):
-                answer = self.line(function, {}, path, values)
+                answer = self.line(function, {}, path, values, aim=aim)
                 if answer is not None and not answer.other:
-                    x, _, acceptable = self._on_line(model, {}, path)
+                    x, _, acceptable = self._on_line(model, {}, path, aim=aim)
                     refused = acceptable(z3.Not(self.inside(x, answer, values)))
                     if refused is None:
                         raise Undecided(f"Z3 cannot tell whether {function} always refuses some values of {'.'.join(path)}")
                     if refused:  # otherwise nothing is refused for this reason alone
-                        question = Span(function, {}, path, values)
+                        question = Span(function, {}, path, values, aim)
                         known += facts_of(question, answer)
                         yield question, answer
             if flag:
                 continue
-            about = [self._mentions(function, path, met) for met in limits]
+            about = [self._mentions(function, path, met, aim) for met in limits]
             for i in sorted(range(len(corners)), key=lambda i: (not about[i], -len(limits[i]), i)):
-                answer = self.line(function, corners[i], path, values)
+                answer = self.line(function, corners[i], path, values, aim=aim)
                 if answer is None or answer.other or values is None and answer.low is not None and answer.low == answer.high:
                     continue  # no simple answer, or no room to move
                 # Whoever chose the question: it only counts if the situation is as borderline as this one.
-                if not any(f.kind == "span" and f.function == function and f.path == path and f.inputs and limits[i] <= self.met(function, f.inputs)
+                if not any(f.kind == "span" and f.function == function and f.path == path and f.aim == aim and f.inputs and limits[i] <= self.met(function, f.inputs, aim)
                            and self.claims(f.says, get(f.inputs, path), f.of) and (f.of is None if values is None else set(values) <= set(f.of or ()))
                            for f in known):
-                    question = Span(function, corners[i], path, values)
+                    question = Span(function, corners[i], path, values, aim)
                     known += facts_of(question, answer)
                     yield question, answer
                 break
-        said = [self.met(function, inputs) for inputs in self._confirmed(function, known)]
+        said = [self.met(function, inputs, aim) for inputs in self._confirmed(function, known, aim)]
         for inputs, met in zip(corners, limits):
             if not any(met <= other for other in said):
                 asked_ = ex.ask(function, inputs)
@@ -439,6 +505,7 @@ class Edges:
                     raise Undecided(f"Z3 cannot tell what {function} does in a borderline situation")
                 if isinstance(asked_[0], Case) and asked_[1].outcome is not None:
                     said.append(met)
+                    known += facts_of(*asked_)
                     yield asked_
 
     @staticmethod
@@ -448,14 +515,15 @@ class Edges:
         bottom = type_range(t)[0]
         return [v for v in range(min(values[0], 0) - 1, values[-1] + 4) if bottom is None or bottom <= v]
 
-    def _mentions(self, function: str, path: Path, met: frozenset[int]) -> bool:
+    def _mentions(self, function: str, path: Path, met: frozenset[int], aim: Aim) -> bool:
         """Does one of these limits depend on the input?"""
-        limits = self.limits(function)
+        limits = self.limits(function, aim)
         return any(self._depends(function, limits[i], path) for i in met)
 
     def _alone(self, function: str, path: Path) -> bool:
         """Is there a condition about this input and nothing else? Only then people think of values that are always refused."""
-        self.limits(function)
+        if function not in self._conditions:
+            self.limits(function)
         others = [p for p, _ in self.explorer._leaves(self.explorer.models[function]) if p != path]
         return any(self._depends(function, c, path) and not any(self._depends(function, c, p) for p in others) for c in self._conditions[function])
 

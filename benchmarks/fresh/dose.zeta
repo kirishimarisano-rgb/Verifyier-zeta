@@ -1,0 +1,33 @@
+// Milligrams of a medicine. 10 per kilogram, at most 1000 at once and 4000 a day. Children below 12 get at most 500 at once.
+// Nothing within 4 hours of the last dose, and nothing at all with a liver disease.
+
+fn dose(weight: u32, age: u32, hours_since: u32, today: i64, liver: bool) -> i64
+    requires {
+        weight >= 3;
+        weight <= 300;
+        age <= 120;
+        today >= 0;
+        today <= 4000;
+    }
+    ensures {
+        liver || hours_since < 4 ==> result == 0;
+        !liver && hours_since >= 4 ==> result >= 0 && result <= weight * 10 && result <= 1000 && result + today <= 4000;
+        !liver && hours_since >= 4 && age < 12 ==> result <= 500;
+        !liver && hours_since >= 4 ==> result == weight * 10 || result == 1000 || result + today == 4000 || (age < 12 && result == 500);
+    }
+{
+    if liver || hours_since < 4 {
+        return 0;
+    }
+    let mut most: i64 = (weight as i64) * 10;
+    if most > 1000 {
+        most = 1000;
+    }
+    if age < 12 && most > 500 {
+        most = 500;
+    }
+    if most + today > 4000 {
+        most = 4000 - today;
+    }
+    return most;
+}

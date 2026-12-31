@@ -43,14 +43,15 @@ from zeta.ast_nodes import (
     StructType,
     TypeNode,
     is_bool_type,
+    type_to_str,
     types_equal,
 )
 from zeta.contract_checks import ContractModel, Leaf, Outcome, Typed, ValueMismatch, differ, find, from_model, to_z3
-from zeta.edges import Edges, answers_yes
+from zeta.edges import Edges, can_answer
 from zeta.influence import NOTHING, RESULT, VALID, Influence
-from zeta.instances import ground
+from zeta.instances import ground, limit_work
 from zeta.interp import Env, Interpreter, Undecided, Undefined, conforms, same
-from zeta.mutate import Mutant, edit_mutants, gap_mutants, inner_gap_mutants, walk
+from zeta.mutate import Mutant, amount_mutants, edge_mutants, edit_mutants, gap_mutants, inner_gap_mutants, walk
 from zeta.plugins import Budget
 from zeta.scales import Scales
 from zeta.typecheck import typecheck_program
@@ -64,9 +65,6 @@ _FAR = 10**30  # stands for "any size" when a value has no limit and its type ha
 _NICE = (100, 200, 500, 1000, 2000, 5000, 10_000)
 _SMALL = (2, 1, 3, 0, 4, 5)
 
-# Limits count what Z3 does, not how long it takes: the same review has to end the same way on a slow or busy computer.
-# A millisecond stands for the work an ordinary one does in that time. The clock only stops what goes wrong completely.
-_WORK_PER_MS, _PATIENCE = 1000, 10
 # (use a plain SMT solver, its options)
 _STRATEGIES: tuple[tuple[bool, dict[str, Any]], ...] = (
     (False, {}), (True, {"smt.mbqi": False}), (False, {"smt.random_seed": 7}), (True, {}), (False, {"smt.arith.solver": 2}), (False, {"auto_config": False}))
@@ -148,9 +146,11 @@ class Span:
     inputs: Env  # a borderline situation in which the answer is yes; empty: everything else is as favourable as can be
     path: Path
     values: Optional[list[int]] = None  # for codes: judge each of these; otherwise people give a range with exceptions
+    aim: Optional[int] = None  # the result that is asked about, for a function that answers with a code instead of yes or no
 
     def to_dict(self) -> dict[str, Any]:
-        return {"kind": "span", "function": self.function, "inputs": self.inputs, "path": list(self.path), "values": self.values}
+        return {"kind": "span", "function": self.function, "inputs": self.inputs, "path": list(self.path), "values": self.values,
+                **({} if self.aim is None else {"result": self.aim})}
 
 
 Question = Case | Choice | Limit | Reach | Matters | Compared | Span
@@ -183,6 +183,7 @@ class Fact:
     open: frozenset[Path] = frozenset()  # "case": the outcome is the only right one, except for these parts
     path: Path = ()
     of: Optional[tuple[int, ...]] = None  # "span" about codes: the values that were judged
+    aim: Optional[int] = None  # "span" about a result that is a code
 
 
 def facts_of(question: Question, answer: Answer) -> list[Fact]:
@@ -192,7 +193,7 @@ def facts_of(question: Question, answer: Answer) -> list[Fact]:
     if isinstance(question, Reach):
         return [Fact("reach", f, {}, sorted(answer.values), path=question.path)]
     if isinstance(question, Span):
-        return [Fact("span", f, question.inputs, answer, path=question.path, of=None if question.values is None else tuple(question.values))]
+        return [Fact("span", f, question.inputs, answer, path=question.path, of=None if question.values is None else tuple(question.values), aim=question.aim)]
     if isinstance(question, Matters):
         return [Fact("matters", f, {}, RESULT if path in answer.matters else VALID if path in answer.limited else NOTHING, path=path) for path in question.paths]
     if isinstance(question, Compared):
@@ -279,11 +280,6 @@ def type_range(t: TypeNode) -> tuple[Optional[int], Optional[int]]:
 # ---------------------------------------------------------------------------
 
 
-def limit_work(solver: z3.Solver, ms: int) -> None:
-    solver.set("timeout", ms * _PATIENCE)
-    solver.set("rlimit", ms * _WORK_PER_MS)
-
-
 class Contract:
     def __init__(self, items: Iterable[Item]) -> None:
         self.interp = Interpreter(items, fuel=_FUEL)
@@ -344,8 +340,12 @@ class Contract:
             if not self.interp.accepts_input(fn, inputs):
                 if yes:
                     return False
-            elif self.interp.accepts_outcome(fn, inputs, {**{p.name: inputs[p.name] for p in fn.params if p.mutable}, "result": not yes}):
-                return False
+            else:
+                others = [not yes] if fact.aim is None else [fact.aim] if not yes else [
+                    r for r in range(-1, MAX_CODES + 1) if r != fact.aim and conforms(r, fn.return_type, self.interp.structs)]
+                after = {p.name: inputs[p.name] for p in fn.params if p.mutable}
+                if any(self.interp.accepts_outcome(fn, inputs, {**after, "result": r}) for r in others):
+                    return False
         return None
 
     def contradicts(self, facts: Iterable[Fact]) -> bool:
@@ -382,7 +382,7 @@ def affected(mutant: Mutant, facts: Iterable[Fact]) -> list[Fact]:
 
 
 def near_misses(items: list[Item]) -> list[Mutant]:
-    return [*edit_mutants(items), *gap_mutants(items), *inner_gap_mutants(items)]
+    return [*edit_mutants(items), *gap_mutants(items), *inner_gap_mutants(items), *amount_mutants(items), *edge_mutants(items)]
 
 
 # ---------------------------------------------------------------------------
@@ -424,6 +424,7 @@ class Explorer:
         self._touched: dict[str, dict[str, frozenset[int]]] = {}
         self._answers: dict[str, Optional[tuple[Question, Answer]]] = {}
         self._storable: dict[str, Optional[int]] = {}
+        self._bounds: dict[tuple[int, str], tuple[z3.ExprRef, list[z3.BoolRef]]] = {}
         self.influence, self.edges, self.scales = Influence(self), Edges(self), Scales(self)
         self.must: set[int] = set()  # questions that look for errors of another kind than the near misses
         self.examples = {name: self._example(model, (examples or {}).get(name)) for name, model in self.models.items()}
@@ -449,14 +450,24 @@ class Explorer:
         answer = self._attempts(variables, claims, rounds)
         return True if answer == z3.unsat else False if answer == z3.sat else None
 
+    def bounds(self, variables: Typed) -> list[z3.BoolRef]:
+        """What the types say about the values."""
+        found = []
+        for v, t in variables:
+            key = (v.get_id(), type_to_str(t))
+            if key not in self._bounds:
+                self._bounds[key] = v, self.reg.type_bounds(v, t)  # `v` is kept, so its id stays taken
+            found += self._bounds[key][1]
+        return found
+
     def _grounded(self, variables: Typed, claims: Iterable[z3.BoolRef]) -> bool:
         """The claims are already impossible for a few obvious values of what they say about all k. False means nothing."""
-        simpler = ground([b for v, t in variables for b in self.reg.type_bounds(v, t)] + list(claims))
+        simpler = ground(self.bounds(variables) + list(claims))
         return simpler is not None and self._attempts([], simpler, [(0, 300)]) == z3.unsat
 
     def _attempts(self, variables: Typed, claims: Iterable[z3.BoolRef], rounds: Iterable[tuple[int, int]]) -> z3.CheckSatResult:
         """Try several strategies in turn. A proof that one of them misses for seconds often takes another no time."""
-        formulas = [b for v, t in variables for b in self.reg.type_bounds(v, t)] + list(claims)
+        formulas = self.bounds(variables) + list(claims)
         for i, timeout_ms in rounds:
             simple, options = _STRATEGIES[i]
             solver = z3.SimpleSolver() if simple else z3.Solver()
@@ -721,7 +732,7 @@ class Explorer:
         if not model.output_types:
             return None
         try:
-            old, post = self.constants(model, inputs), model.outcome("y")
+            old, post = self.constants(model, inputs), model.after
             claims = [m.ensures(post, old) for m in permit] + [z3.Not(m.ensures(post, old)) for m in forbid]
             for other in avoid:
                 values = flat(other)
@@ -740,10 +751,7 @@ class Explorer:
         """The near miss over the same symbolic inputs."""
         items = list(items)
         fn = next(it for it in items if isinstance(it, FnDecl) and it.name == model.fn.name)
-        twin = ContractModel(fn, SimpleNamespace(spec_fns={it.name: it for it in items if isinstance(it, SpecFnDecl)}), self.reg)  # type: ignore[arg-type]
-        twin.inputs = model.inputs
-        twin.requires = z3.And(*[twin.clause(r, model.inputs, model.inputs) for r in fn.requires])
-        return twin
+        return ContractModel(fn, SimpleNamespace(spec_fns={it.name: it for it in items if isinstance(it, SpecFnDecl)}), self.reg, beside=model)  # type: ignore[arg-type]
 
     def add(self, question: Question, answer: Answer) -> int:
         self.questions.append(question)
@@ -852,7 +860,7 @@ class Explorer:
             return False
         assert fact.outcome is not None
         model, right = self.models[fact.function], flat(fact.outcome)
-        old, post = self.constants(model, fact.inputs), model.outcome("y")
+        old, post = self.constants(model, fact.inputs), model.after
         found = self._find(model.typed(post), twin.ensures(post, old), self._unlike(model, post, right, fact.open))
         return isinstance(found, list)
 
@@ -891,7 +899,7 @@ class Explorer:
         if not model.output_types:
             return Case(function, inputs), Answer(True)
         right = self.right_outcome(model, inputs)
-        old, post = self.constants(model, inputs), model.outcome("y")
+        old, post = self.constants(model, inputs), model.after
         if right is None:
             # A contract that accepts these inputs but permits no outcome is wrong. Whoever says what should come out proves it.
             return (Case(function, inputs), Answer(True)) if self._impossible(model.typed(post), model.ensures(post, old)) else None
@@ -993,14 +1001,14 @@ class Explorer:
 
     def _same_meaning(self, model: ContractModel, twin: ContractModel) -> bool:
         """One quick proof for the whole contract of one fn. False means nothing."""
-        post = model.outcome("post")
+        post = model.after
         return self._impossible(model.typed(model.inputs) + model.typed(post), z3.Or(
             z3.Xor(model.requires, twin.requires), z3.And(model.requires, z3.Xor(model.ensures(post), twin.ensures(post)))))
 
     @staticmethod
     def _differences(model: ContractModel, twin: ContractModel) -> list[tuple[Typed, list[z3.BoolRef]]]:
         """Claims that are all impossible exactly if both contracts mean the same for this fn."""
-        inputs, post = model.typed(model.inputs), model.outcome("post")
+        inputs, post = model.typed(model.inputs), model.after
         both, mine, theirs = inputs + model.typed(post), model.ensures(post), twin.ensures(post)
         return [(inputs, [z3.Xor(model.requires, twin.requires)]),
                 (both, [model.requires, twin.requires, mine, z3.Not(theirs)]),
@@ -1009,7 +1017,7 @@ class Explorer:
     def _undefined(self, twins: dict[str, ContractModel]) -> bool:
         """Is there an input for which a clause of the near miss has no meaning, although all earlier clauses hold?"""
         for twin in twins.values():
-            post = twin.outcome("post")
+            post = twin.after
             for clauses, env, variables, known in (
                     (twin.fn.requires, twin.inputs, twin.typed(twin.inputs), []),
                     (twin.fn.ensures, {**twin.inputs, **post}, twin.typed(twin.inputs) + twin.typed(post), [twin.requires])):
@@ -1055,7 +1063,7 @@ class Explorer:
                 answer = z3.unknown
             certain = answer == z3.unsat
         if model.output_types:
-            post = model.outcome("post")
+            post = model.after
             mine, theirs = model.ensures(post), twin.ensures(post)
             if not mine.eq(theirs):
                 for claim in (z3.And(mine, z3.Not(theirs)), z3.And(theirs, z3.Not(mine))):
@@ -1182,7 +1190,7 @@ class Explorer:
         name = question.function
         if isinstance(question, Span):
             try:
-                return self.edges.line(name, question.inputs, question.path, question.values)
+                return self.edges.line(name, question.inputs, question.path, question.values, aim=question.aim)
             except Undecided:
                 return None
         if isinstance(question, Matters):
@@ -1229,7 +1237,7 @@ class Explorer:
         """
         if isinstance(question, Span) and answer.allowed and question.values is None and None in (answer.low, answer.high):
             try:
-                mine = self.edges.line(question.function, question.inputs, question.path)
+                mine = self.edges.line(question.function, question.inputs, question.path, aim=question.aim)
             except Undecided:
                 return answer
             if mine is None:
@@ -1256,7 +1264,7 @@ class Explorer:
         end, start = type_range(t)[up], get(limit.inputs, limit.path)
         if end is None or abs(end) < 2**63 - 1 or not model.output_types:
             return None
-        post, sign = model.outcome("y"), 1 if up else -1
+        post, sign = model.after, 1 if up else -1
         terms = model.typed(post)
         wide = [b for v, vt in terms for b in self._roomy(v, vt)]
 
@@ -1310,7 +1318,7 @@ class Explorer:
             if fact.kind == "compared":
                 mine = self.influence.compared(fact.function, fact.path)
                 return None if mine is None else mine == fact.says
-            if fact.kind == "span" and answers_yes(self.models[fact.function]):
+            if fact.kind == "span" and can_answer(self.models[fact.function], fact.aim):
                 return self.edges.agrees(fact) if self.contract.agrees(fact) is not False else False
             if fact.kind == "limit" and fact.says.other:
                 return self.edges.agrees(fact)
@@ -1349,7 +1357,7 @@ class Explorer:
         """The outcome is the only right one, except that its open parts can be anything at all."""
         assert fact.outcome is not None
         model, right = self.models[fact.function], flat(fact.outcome)
-        old, post = self.constants(model, fact.inputs), model.outcome("y")
+        old, post = self.constants(model, fact.inputs), model.after
         only = self._never(model.typed(post), model.ensures(post, old), self._unlike(model, post, right, fact.open))
         return only and self._free(model, right, fact.open, old) if fact.open else only
 
@@ -1358,7 +1366,7 @@ class Explorer:
         assert fact.kind == "case" and fact.outcome is not None
         model, right = self.models[fact.function], flat(fact.outcome)
         try:
-            old, post = self.constants(model, fact.inputs), model.outcome("y")
+            old, post = self.constants(model, fact.inputs), model.after
             found = self.near(model.typed(post), [model.ensures(post, old), self._unlike(model, post, right, fact.open)], [right[n] for n in post])
         except (ValueMismatch, z3.Z3Exception):
             return None

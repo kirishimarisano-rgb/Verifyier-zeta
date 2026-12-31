@@ -101,3 +101,17 @@ def all_rules(document) -> set[str]:
     if isinstance(document, dict):
         return ({document["rule"]} if isinstance(document.get("rule"), str) else set()).union(*map(all_rules, document.values()))
     return set().union(*map(all_rules, document)) if isinstance(document, list) else set()
+
+
+#: A page without a browser, for Node.js: enough of a document to press buttons and read the text. Continue with "eval(...)".
+PAGE = """
+const fs = require("fs"), page = fs.readFileSync(process.argv[2], "utf8"), pick = r => r.exec(page)[1], ids = {};
+class Node { constructor(tag) { this.tag = tag; this.kids = []; this.style = {}; this.attributes = {}; this.on = {}; }
+  append(...k) { this.kids.push(...k); } setAttribute(k, v) { this.attributes[k] = v; } addEventListener(k, f) { this.on[k] = f; }
+  replaceChildren(...k) { this.kids = k; } focus() {} querySelector() { return null; } set textContent(v) { this.kids = [v]; }
+  get textContent() { return this.kids.map(k => k instanceof Node ? k.textContent : String(k)).join(""); }
+  all(tag) { return this.kids.flatMap(k => k instanceof Node ? [...(k.tag === tag ? [k] : []), ...k.all(tag)] : []); } }
+globalThis.document = { getElementById: id => ids[id] || (ids[id] = new Node(id)), createElement: tag => new Node(tag), documentElement: {}, querySelector: () => new Node("x"), body: new Node("body") };
+globalThis.scrollTo = () => {}; globalThis.scrollY = 0; globalThis.localStorage = { getItem: () => null, setItem() {} };
+document.getElementById("data").textContent = pick(/id="data">(.*?)<\\/script>/s);
+"""

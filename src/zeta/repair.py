@@ -51,7 +51,7 @@ from zeta.edges import Edges
 from zeta.influence import RESULT
 from zeta.interp import Env, Undecided
 from zeta.lexer import _normalize, tokenize
-from zeta.mutate import Mutant, _edits, _finish, _output_gaps, _Scope, _type_of, contract_items, edit_mutants, gap_mutants, inner_gap_mutants, leaves, walk
+from zeta.mutate import Mutant, _edits, _finish, _output_gaps, _Scope, _type_of, amount_mutants, contract_items, edit_mutants, gap_mutants, inner_gap_mutants, leaves, walk
 from zeta.parser import parse_source
 from zeta.registry import ReviewError
 from zeta.review import Given, Record, contract_sha256, fits, opinion_of, question_id, says, standing
@@ -136,36 +136,39 @@ class Proposal:
             found += self._about_validity(name, [f for f in facts if f.function == name and f.kind in ("compared", "limit")], known)
             here = [f for f in facts if f.function == name and f.kind in ("matters", "span")]
             try:
-                corners, codes, used = explorer.edges.corners(name) if here else [], explorer.codes(name), explorer.edges.paths(name) if here else []
+                aims = explorer.edges.aims(name) if here else []
+                corners = {aim: found_ for aim in dict.fromkeys([*aims, *(f.aim for f in here if f.kind == "span")])
+                           if (found_ := explorer.edges.corners(name, aim))}
+                codes, used = explorer.codes(name), explorer.edges.paths(name) if here else []
             except Undecided:
                 continue
             if not corners:
                 continue
             types = {path: t for path, t in explorer._leaves(model) if not isinstance(t, ArrayType)}
 
-            def about(inputs: Env, path: Path) -> Span:
+            def about(inputs: Env, path: Path, aim: Optional[int]) -> Span:
                 flag = is_bool_type(types[path])
-                return Span(name, inputs, path, [0, 1] if flag else explorer.edges.shown(codes[path], types[path]) if path in codes else None)
+                return Span(name, inputs, path, [0, 1] if flag else explorer.edges.shown(codes[path], types[path]) if path in codes else None, aim)
 
             unknown = [f.path for f in here if f.kind == "matters" and f.says == RESULT and f.path in types and f.path not in used]
             for path in unknown:  # it matters, and the contract never uses it: how?
-                found += [about(corners[0], path), about({}, path)]
+                found += [q for aim in corners for q in (about(corners[aim][0], path, aim), about({}, path, aim))]
             if all(question_id(q) in known for q in found):  # that was no help: try the other unknown ones at both ends
-                for path, end in itertools.product(unknown, (0, 1)):
-                    there = corners[0]
+                for path, end, aim in itertools.product(unknown, (0, 1), corners):
+                    there = corners[aim][0]
                     for other in unknown:
                         if other != path:
                             t = types[other]
                             there = put(there, other, bool(end) if is_bool_type(t) else 10**6 if end else type_range(t)[0] or 0)
                     if explorer._accepts(name, there):
-                        found.append(about(there, path))
+                        found.append(about(there, path, aim))
             for f in here:
-                if f.kind == "span" and (v := self._differs(f)) is not None:
-                    if f.inputs and not any(self.said(about({}, f.path), v)):
-                        found.append(about({}, f.path))  # is that so whatever the rest is?
-                    if not f.inputs or True in self.said(about({}, f.path), v):
-                        there = put(f.inputs or corners[0], f.path, bool(v) if is_bool_type(types[f.path]) else v)
-                        found += [about(there, path) for path in dict.fromkeys([*used, *unknown]) if path != f.path]
+                if f.kind == "span" and f.aim in corners and (v := self._differs(f)) is not None:
+                    if f.inputs and not any(self.said(about({}, f.path, f.aim), v)):
+                        found.append(about({}, f.path, f.aim))  # is that so whatever the rest is?
+                    if not f.inputs or True in self.said(about({}, f.path, f.aim), v):
+                        there = put(f.inputs or corners[f.aim][0], f.path, bool(v) if is_bool_type(types[f.path]) else v)
+                        found += [about(there, path, f.aim) for path in dict.fromkeys([*used, *unknown]) if path != f.path]
         return list({i: q for q in found if (i := question_id(q)) not in known}.values())[:most]
 
     def _about_validity(self, name: str, facts: list[Fact], known: set[str]) -> list[Question]:
@@ -212,7 +215,7 @@ class Proposal:
     def _differs(self, fact: Fact) -> Optional[int]:
         """A value close to the borderline case for which the person says something else than the contract."""
         try:
-            mine = self.explorer.edges.line(fact.function, fact.inputs, fact.path, None if fact.of is None else list(fact.of), valid=fact.kind == "limit")
+            mine = self.explorer.edges.line(fact.function, fact.inputs, fact.path, None if fact.of is None else list(fact.of), valid=fact.kind == "limit", aim=fact.aim)
         except Undecided:
             return None
         if mine is None or mine.other or fact.says.other:
@@ -309,7 +312,7 @@ def _conditions(item: FnDecl, fact: Fact, structs: dict[str, StructDecl]) -> lis
 
 def _further_rules(items: list[Item], facts: Iterable[Fact]) -> Iterator[Mutant]:
     """Someone said for which values the answer is yes. As a further rule that turns `result == E` into `result == (E && rule)`;
-    as an exception that turns a condition of E into `(condition || exception)`."""
+    as an exception that turns a condition of E into `(condition || exception)`. The same for `(result == 2) == E`."""
     seen: set[str] = set()
     facts, structs = [f for f in facts if f.kind == "span"], {it.name: it for it in items if isinstance(it, StructDecl)}
     for index, item in enumerate(items):
@@ -319,7 +322,7 @@ def _further_rules(items: list[Item], facts: Iterable[Fact]) -> Iterator[Mutant]
         either = [functools.reduce(lambda a, b: BinOp("||", a, b, item.span), [c for _, c in some])
                   for n in (2, 3) for some in itertools.combinations(said, n) if len({p for p, _ in some}) == n]
         for position, clause in enumerate(item.ensures):
-            if isinstance(clause, BinOp) and clause.op == "==" and isinstance(clause.left, VarExpr) and clause.left.name == "result":
+            if isinstance(clause, BinOp) and clause.op == "==" and _is_answer(clause.left):
                 for rule in [*(c for _, c in said), *either]:
                     new = BinOp("==", clause.left, BinOp("&&", clause.right, rule, item.span), clause.span)
                     yield from _finish(items, index, "ensures", position, clause, new, "gap", "missing-rule", rule, None, seen)
@@ -346,6 +349,12 @@ def _valid_together(items: list[Item], facts: Iterable[Fact]) -> Iterator[Mutant
                 if len({path for path, _ in some}) == n:
                     new = functools.reduce(lambda a, b: BinOp("||", a, b, item.span), [c for _, c in some])
                     yield from _finish(items, index, "requires", -1, None, new, "gap", "missing-condition", new, None, seen)
+
+
+def _is_answer(e: Expr) -> bool:
+    """`result`, or `result == 2`"""
+    e = e.left if isinstance(e, BinOp) and e.op == "==" and isinstance(e.right, IntLit) else e
+    return isinstance(e, VarExpr) and e.name == "result"
 
 
 def _loosened(e: Expr, exception: Expr) -> Iterator[Expr]:
@@ -383,6 +392,7 @@ def _candidates(items: list[Item], wrong: list[Fact]) -> Iterator[Mutant]:
     yield from edit_mutants(items, _corrections(said, (n for f in wrong if f.kind == "case" and f.says for n in numbers(f.outcome or {}))))
     yield from gap_mutants(items)
     yield from inner_gap_mutants(items)
+    yield from amount_mutants(items)
     yield from _promises(items)
 
 

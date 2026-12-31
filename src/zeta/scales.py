@@ -22,6 +22,7 @@ import z3
 
 from zeta.ast_nodes import ArrayType, is_bool_type, is_int_type
 from zeta.contract_checks import ContractModel, Leaf
+from zeta.instances import limit_work
 from zeta.interp import Undecided
 
 if TYPE_CHECKING:
@@ -62,8 +63,10 @@ class Scales:
         leaves = ex._leaves(model)
         example = ex.examples[function]
         # The size of an array limits the numbers that go with it, and nobody fills in a million elements.
-        if example is None or any(isinstance(t, ArrayType) for _, t in [*leaves, *ex._output_leaves(model)]) or not any(
-                is_int_type(t) for _, t in ex._output_leaves(model)):
+        amounts = [path for path, t in ex._output_leaves(model) if is_int_type(t)]
+        if example is None or not amounts or any(isinstance(t, ArrayType) for _, t in [*leaves, *ex._output_leaves(model)]):
+            return {}
+        if amounts == [("result",)] and ex.edges.results(function):  # a code and no amount, see edges.py
             return {}
         used, codes = ex.influence.mentions(function).ensures, ex.codes(function)
         paths = [(path, t) for path, t in leaves if path in used and ex.influence.changes(function, path) is not False]
@@ -83,7 +86,13 @@ class Scales:
         ex = self.explorer
         value = model.get(model.inputs, Leaf(path[0], path[1:], dict(ex._leaves(model))[path]))
 
+        quick = z3.Solver()  # keeps what all these questions have in common
+        limit_work(quick, 100)
+        quick.add(*ex.bounds(model.typed(model.inputs)), model.requires)
+
         def beyond(distance: int) -> bool:
+            if (answer := quick.check(sign * value > distance)) != z3.unknown:
+                return answer == z3.sat
             never = ex._never(model.typed(model.inputs), model.requires, sign * value > distance)
             if never is None:
                 raise Undecided(f"Z3 cannot tell how large {'.'.join(path)} can be in {model.fn.name}")

@@ -1,0 +1,37 @@
+// Parking: the first 30 minutes are free, then 20 for every half hour that has begun, never more than 240.
+// Residents pay half. A lost ticket costs 300, whoever loses it.
+
+spec fn slots(minutes: i64) -> int {
+    if minutes <= 30 { 0 } else { (minutes - 30 + 29) / 30 }
+}
+
+spec fn normal(minutes: i64) -> int {
+    if slots(minutes) * 20 > 240 { 240 } else { slots(minutes) * 20 }
+}
+
+fn parking_fee(minutes: i64, resident: bool, lost: bool) -> i64
+    requires {
+        minutes >= 0;
+        minutes <= 1440;
+    }
+    ensures {
+        lost ==> result == 300;
+        !lost && resident ==> result == normal(minutes) / 2;
+        !lost && !resident ==> result == normal(minutes);
+    }
+{
+    if lost {
+        return 300;
+    }
+    let mut fee: i64 = 0;
+    if minutes > 30 {
+        fee = (minutes - 1) / 30 * 20;
+    }
+    if fee > 240 {
+        fee = 240;
+    }
+    if resident {
+        fee = fee / 2;
+    }
+    return fee;
+}

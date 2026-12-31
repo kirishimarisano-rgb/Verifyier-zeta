@@ -18,6 +18,10 @@ whoever keeps them also keeps the original.
 
     python benchmarks/contract_errors.py                    a sample, about one minute
     python benchmarks/contract_errors.py --full -o out.json everything (about an hour on 12 cores)
+    python benchmarks/contract_errors.py --group fresh         other contracts, which the review was not developed with
+
+The contracts in unseen/ were written when the review was finished and showed one more gap, which was closed. Those in fresh/
+were written before that and not looked at until the end.
 """
 
 from __future__ import annotations
@@ -60,7 +64,7 @@ from zeta.ast_nodes import (  # noqa: E402
 from zeta.auditor import audit_program  # noqa: E402
 from zeta.cases import load_cases  # noqa: E402
 from zeta.contract_checks import ambiguity_check, frame_check, golden_cases  # noqa: E402
-from zeta.mutate import _finish, contract_items, edit_mutants, gap_mutants, inner_gap_mutants, replace_at, walk, with_clause, _parts  # noqa: E402
+from zeta.mutate import _finish, amount_mutants, contract_items, edit_mutants, gap_mutants, inner_gap_mutants, replace_at, walk, with_clause, _parts  # noqa: E402
 from zeta.parser import parse_source  # noqa: E402
 from zeta.plugins import Budget, PluginContext  # noqa: E402
 from zeta.pretty import format_expr  # noqa: E402
@@ -70,11 +74,17 @@ from zeta.typecheck import TypeCheckError, typecheck_program  # noqa: E402
 from zeta.verifier import verify_program  # noqa: E402
 
 EXAMPLES = ("bank_transfer", "binary_search", "rbac_state_machine", "ring_buffer", "order_settlement")
+GROUPS = {"examples": EXAMPLES, **{g: tuple(sorted(p.stem for p in (ROOT / "benchmarks" / g).glob("*.zeta"))) for g in ("unseen", "fresh")}}
 Error = tuple[str, str, list[Item]]  # (set, description, broken contract)
 
 
+def source_of(name: str, suffix: str) -> str:
+    group = next(g for g, names in GROUPS.items() if name in names)
+    return (ROOT / "examples" / f"{name}{suffix}" if group == "examples" else ROOT / "benchmarks" / group / f"{name}.zeta").read_text(encoding="utf-8")
+
+
 def read(name: str, suffix: str) -> Program:
-    program = parse_source((ROOT / "examples" / f"{name}{suffix}").read_text(encoding="utf-8"))
+    program = parse_source(source_of(name, suffix))
     typecheck_program(program)
     return program
 
@@ -85,7 +95,7 @@ def read(name: str, suffix: str) -> Program:
 
 
 def near_errors(items: list[Item]) -> Iterator[Error]:
-    for m in [*edit_mutants(items), *gap_mutants(items), *inner_gap_mutants(items)]:
+    for m in [*edit_mutants(items), *gap_mutants(items), *inner_gap_mutants(items), *amount_mutants(items)]:
         yield "near", f"{m.owner}/{m.part}/{m.operator}: {m.before or '(nothing)'}  =>  {m.after}", list(m.items)
 
 
@@ -195,7 +205,7 @@ def forgotten_errors(items: list[Item]) -> Iterator[Error]:
 
 
 def business_errors(name: str) -> Iterator[Error]:
-    source = (ROOT / "examples" / f"{name}.zeta.spec").read_text(encoding="utf-8")
+    source = source_of(name, ".zeta.spec")
     for entry in json.loads((Path(__file__).parent / "business_errors.json").read_text(encoding="utf-8")):
         if entry["example"] == name:
             assert entry["old"] in source, entry
@@ -312,7 +322,7 @@ def isolated(job: tuple[str, str, str, list[Item], frozenset[str]], limit_s: int
 def summary(rows: list[dict[str, Any]]) -> str:
     lines = ["| set | contract | wrong contracts | noticed by v0.2 | noticed only by the old implementation | silent in v0.2 | an answer contradicts it | only left open | silent with review | of these harmless | questions (median) |",
              "|---|---|---|---|---|---|---|---|---|---|---|"]
-    groups = sorted({(r["set"], r["example"]) for r in rows}, key=lambda g: (("near", "heldout", "business", "forgotten").index(g[0]), EXAMPLES.index(g[1])))
+    groups = sorted({(r["set"], r["example"]) for r in rows}, key=lambda g: (("near", "heldout", "business", "forgotten").index(g[0]), sum(GROUPS.values(), ()).index(g[1])))
     for group in [*groups, *((s, "all") for s in dict.fromkeys(g[0] for g in groups))]:
         mine = [r for r in rows if r["set"] == group[0] and group[1] in ("all", r["example"]) and r["relation"] in ("wrong", "safe")]
         early = [r for r in mine if set(r["v02"]) - {"old implementation"}]
@@ -331,7 +341,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--full", action="store_true", help="examine every error instead of a sample")
     parser.add_argument("--sample", type=int, default=8, help="errors per set and contract without --full")
-    parser.add_argument("--examples", nargs="*", default=list(EXAMPLES), choices=EXAMPLES)
+    parser.add_argument("--group", default="examples", choices=GROUPS, help="which contracts")
+    parser.add_argument("--examples", nargs="*", default=[], choices=sum(GROUPS.values(), ()), help="only these contracts")
     parser.add_argument("--sets", nargs="*", default=["near", "heldout", "business", "forgotten"])
     parser.add_argument("--heldout", type=int, default=200, help="held-out errors per contract with --full")
     parser.add_argument("--seed", type=int, default=1, help="another seed examines other errors")
@@ -340,7 +351,7 @@ def main() -> int:
     args = parser.parse_args()
 
     jobs = []
-    for name in args.examples:
+    for name in args.examples or GROUPS[args.group]:
         items = contract_items(read(name, ".zeta.spec"))
         useless = frozenset(k for k, v in v02_checks(name, items).items() if v)  # a check that rejects the original says nothing
         for group, errors in (("near", list(near_errors(items))), ("heldout", heldout_errors(items, args.heldout if args.full else args.sample, 20261230 + args.seed)),
