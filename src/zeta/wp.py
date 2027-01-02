@@ -30,6 +30,8 @@ from zeta.ast_nodes import (
     BoolLit,
     CallExpr,
     CastExpr,
+    EnumDecl,
+    EnumLit,
     Expr,
     ExprStmt,
     FieldExpr,
@@ -39,6 +41,9 @@ from zeta.ast_nodes import (
     IndexExpr,
     IntLit,
     LetStmt,
+    MapLit,
+    MapType,
+    MatchExpr,
     PrimitiveType,
     Program,
     ReturnStmt,
@@ -118,14 +123,25 @@ class WPGenerator:
             raise WPUnsupported(f"Typecheck failed: {exc}") from exc
 
         self.structs = checker.structs
+        self.enums = checker.enums
         self.spec_fns = checker.spec_fns
         self.fns = checker.fns
-        self.reg = Z3TypeRegistry(self.structs)
+        self.reg = Z3TypeRegistry(self.structs, self.enums)
+        self._recursive_scc: dict[str, int] = {}
+        self._caller_dec: Optional[z3.ExprRef] = None
 
-        # Reject body-less functions or unmeasured recursion
+        # Reject body-less functions or unmeasured recursion cycles
         for fn in self.fns.values():
             if fn.body is None:
                 raise WPUnsupported(f"Function '{fn.name}' has no implementation body")
+        from zeta.verifier import Verifier as _V
+        _v = _V(self.program)
+        _v.load(checker, self.reg)
+        rec = _v._find_fn_recursion_cycles()
+        for name in rec:
+            if self.fns[name].decreases is None:
+                raise WPUnsupported(f"Unmeasured recursive function '{name}'")
+        self._recursive_scc = dict(_v._recursive_scc)
 
         all_queries: list[Query] = []
         for fn in self.fns.values():
@@ -201,8 +217,15 @@ class WPGenerator:
         fallthrough_post = ret_post if is_void else z3.BoolVal(False)
 
         # Compute backward WP of the entire function body
+        self._caller_dec = None
+        dec_entry_checks: list[z3.BoolRef] = []
+        if fn.decreases is not None:
+            d_dom: list[z3.BoolRef] = []
+            self._caller_dec = eval_spec_expr(fn.decreases, old_sym, old_sym, types, self.reg, self.spec_fns, d_dom)
+            dec_entry_checks.extend(d_dom)
+            dec_entry_checks.append(self._caller_dec >= 0)
         wp_body = self._wp_block(fn.body, fallthrough_post, ret_post, ret_sym, sym, types)
-        full_goal = z3.And(*req_domain_checks, wp_body) if req_domain_checks else wp_body
+        full_goal = z3.And(*req_domain_checks, *dec_entry_checks, wp_body) if (req_domain_checks or dec_entry_checks) else wp_body
 
         assumptions = [*param_qf_bounds, *old_eqs, *req_clauses]
         out: list[Query] = []
@@ -551,9 +574,17 @@ class WPGenerator:
         if isinstance(target, IndexExpr):
             arr_val, arr_safe, _, _ = self._eval_expr(target.target, sym, types)
             idx_val, idx_safe, _, _ = self._eval_expr(target.index, sym, types)
-            arr_t = _expr_type(target.target, types, self.structs, self.spec_fns)
-            assert isinstance(arr_t, ArrayType)
-            info = self.reg.array_sort_info(arr_t)
+            target_t = _expr_type(target.target, types, self.structs, self.spec_fns)
+            if isinstance(target_t, MapType):
+                minfo = self.reg.map_sort_info(target_t)
+                updated_map = minfo.ctor(
+                    z3.Store(minfo.data_acc(arr_val), idx_val, new_val),
+                    z3.Store(minfo.present_acc(arr_val), idx_val, z3.BoolVal(True)),
+                )
+                root, root_val, up_safe = self._build_lvalue_update(target.target, updated_map, sym, types)
+                return root, root_val, [*arr_safe, *idx_safe, *up_safe]
+            assert isinstance(target_t, ArrayType)
+            info = self.reg.array_sort_info(target_t)
             arr_len = info.len_acc(arr_val)
             bounds_ok = z3.And(idx_val >= 0, idx_val < arr_len)
             updated_arr = info.ctor(z3.Store(info.data_acc(arr_val), idx_val, new_val), arr_len)
@@ -665,17 +696,76 @@ class WPGenerator:
         if isinstance(expr, IndexExpr):
             arr_val, asafe, ahyps, asub = self._eval_expr(expr.target, sym, types)
             idx_val, isafe, ihyps, isub = self._eval_expr(expr.index, sym, types)
-            arr_t = _expr_type(expr.target, types, self.structs, self.spec_fns)
-            assert isinstance(arr_t, ArrayType)
-            info = self.reg.array_sort_info(arr_t)
+            target_t = _expr_type(expr.target, types, self.structs, self.spec_fns)
+            if isinstance(target_t, MapType):
+                minfo = self.reg.map_sort_info(target_t)
+                pres = z3.Select(minfo.present_acc(arr_val), idx_val)
+                val_e = z3.Select(minfo.data_acc(arr_val), idx_val)
+                hyps = [*ahyps, *ihyps]
+                vb = self.reg.type_bounds(val_e, target_t.val, include_array_quantifier=False)
+                if vb:
+                    hyps.append(z3.Implies(pres, z3.And(*vb)))
+                return val_e, [*asafe, *isafe, pres], hyps, [*asub, *isub]
+            assert isinstance(target_t, ArrayType)
+            info = self.reg.array_sort_info(target_t)
             arr_len = info.len_acc(arr_val)
             bounds_ok = z3.And(idx_val >= 0, idx_val < arr_len)
             elem = z3.Select(info.data_acc(arr_val), idx_val)
             hyps = [*ahyps, *ihyps]
-            eb = self.reg.type_bounds(elem, arr_t.elem, include_array_quantifier=False)
+            eb = self.reg.type_bounds(elem, target_t.elem, include_array_quantifier=False)
             if eb:
                 hyps.append(z3.Implies(bounds_ok, z3.And(*eb)))
             return elem, [*asafe, *isafe, bounds_ok], hyps, [*asub, *isub]
+
+        if isinstance(expr, EnumLit):
+            return self.reg.enum_sort_info(expr.enum_name).ctors[expr.variant], [], [], []
+
+        if isinstance(expr, MapLit):
+            mt = expr.inferred_type
+            assert isinstance(mt, MapType)
+            minfo = self.reg.map_sort_info(mt)
+            data = z3.K(minfo.key_sort, self.reg.default_value(mt.val))
+            pres = z3.K(minfo.key_sort, z3.BoolVal(False))
+            safe, hyps, subs = [], [], []
+            for k_e, v_e in expr.entries:
+                kv, ks, kh, ku = self._eval_expr(k_e, sym, types)
+                vv, vs, vh, vu = self._eval_expr(v_e, sym, types)
+                data = z3.Store(data, kv, vv)
+                pres = z3.Store(pres, kv, z3.BoolVal(True))
+                safe.extend([*ks, *vs])
+                hyps.extend([*kh, *vh])
+                subs.extend([*ku, *vu])
+            return minfo.ctor(data, pres), safe, hyps, subs
+
+        if isinstance(expr, MatchExpr):
+            scrut, ssafe, shyps, ssub = self._eval_expr(expr.scrutinee, sym, types)
+            arm_conds: list[z3.BoolRef] = []
+            prior_miss: list[z3.BoolRef] = []
+            arm_vals: list[z3.ExprRef] = []
+            safe = list(ssafe)
+            hyps = list(shyps)
+            subs = list(ssub)
+            for arm in expr.arms:
+                bv, bs, bh, bu = self._eval_expr(arm.body, sym, types)
+                if arm.pattern is None:
+                    guard = z3.And(*prior_miss) if prior_miss else z3.BoolVal(True)
+                    arm_conds.append(z3.BoolVal(True))
+                else:
+                    ctor = self.reg.enum_sort_info(arm.pattern[0]).ctors[arm.pattern[1]]
+                    hit = scrut == ctor
+                    guard = z3.And(*prior_miss, hit) if prior_miss else hit
+                    arm_conds.append(hit)
+                    prior_miss.append(z3.Not(hit))
+                if bs:
+                    safe.append(z3.Implies(guard, z3.And(*bs)))
+                if bh:
+                    hyps.append(z3.Implies(guard, z3.And(*bh)))
+                subs.extend(bu)
+                arm_vals.append(bv)
+            res_expr = arm_vals[-1]
+            for cond_a, val_a in zip(reversed(arm_conds[:-1]), reversed(arm_vals[:-1])):
+                res_expr = z3.If(cond_a, val_a, res_expr)
+            return res_expr, safe, hyps, subs
 
         if isinstance(expr, FieldExpr):
             obj_val, osafe, ohyps, osub = self._eval_expr(expr.target, sym, types)
@@ -727,6 +817,28 @@ class WPGenerator:
                 assert isinstance(arr_t, ArrayType)
                 return self.reg.array_sort_info(arr_t).len_acc(arr_val), asafe, ahyps, asub
 
+            if expr.callee == "has_key":
+                mv, ms, mh, mu = self._eval_expr(expr.args[0], sym, types)
+                kv, ks, kh, ku = self._eval_expr(expr.args[1], sym, types)
+                mt = _expr_type(expr.args[0], types, self.structs, self.spec_fns)
+                assert isinstance(mt, MapType)
+                return z3.Select(self.reg.map_sort_info(mt).present_acc(mv), kv), [*ms, *ks], [*mh, *kh], [*mu, *ku]
+
+            if expr.callee == "get_or":
+                mv, ms, mh, mu = self._eval_expr(expr.args[0], sym, types)
+                kv, ks, kh, ku = self._eval_expr(expr.args[1], sym, types)
+                dv, ds, dh, du = self._eval_expr(expr.args[2], sym, types)
+                mt = _expr_type(expr.args[0], types, self.structs, self.spec_fns)
+                assert isinstance(mt, MapType)
+                minfo = self.reg.map_sort_info(mt)
+                pres = z3.Select(minfo.present_acc(mv), kv)
+                val_e = z3.Select(minfo.data_acc(mv), kv)
+                hyps = [*mh, *kh, *dh]
+                vb = self.reg.type_bounds(val_e, mt.val, include_array_quantifier=False)
+                if vb:
+                    hyps.append(z3.Implies(pres, z3.And(*vb)))
+                return z3.If(pres, val_e, dv), [*ms, *ks, *ds], hyps, [*mu, *ku, *du]
+
             if expr.callee in self.fns:
                 callee = self.fns[expr.callee]
                 arg_vals: list[z3.ExprRef] = []
@@ -742,6 +854,16 @@ class WPGenerator:
                 callee_types = {p.name: p.type_ann for p in callee.params}
                 for req in callee.requires:
                     safe.append(eval_spec_expr(req, pre_env, pre_env, callee_types, self.reg, self.spec_fns))
+
+                if (
+                    self._current_fn.name in self._recursive_scc
+                    and self._recursive_scc.get(callee.name) == self._recursive_scc[self._current_fn.name]
+                    and callee.decreases is not None
+                    and self._caller_dec is not None
+                ):
+                    c_dec = eval_spec_expr(callee.decreases, pre_env, pre_env, callee_types, self.reg, self.spec_fns)
+                    safe.append(c_dec >= 0)
+                    safe.append(c_dec < self._caller_dec)
 
                 post_env = dict(pre_env)
                 for arg_expr, param in zip(expr.args, callee.params):

@@ -19,6 +19,8 @@ def run_script(cvc5: Any, text: str, options: dict[str, str], limit_ms: int, *, 
     """Everything the solver printed plus optional Alethe proof digest when `check_proofs` is enabled."""
     solver = cvc5.Solver(cvc5.TermManager())
     solver.setOption("tlimit-per", str(limit_ms))
+    if "(as const" in text:
+        solver.setOption("arrays-exp", "true")
     if check_proofs:
         solver.setOption("produce-proofs", "true")
         solver.setOption("proof-format-mode", "alethe")

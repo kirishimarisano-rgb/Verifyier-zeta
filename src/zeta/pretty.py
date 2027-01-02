@@ -8,11 +8,14 @@ from zeta.ast_nodes import (
     BoolLit,
     CallExpr,
     CastExpr,
+    EnumLit,
     Expr,
     FieldExpr,
     IfExpr,
     IndexExpr,
     IntLit,
+    MapLit,
+    MatchExpr,
     OldExpr,
     QuantifierExpr,
     StructLit,
@@ -74,6 +77,17 @@ def _render(e: Expr) -> tuple[str, int]:
     if isinstance(e, QuantifierExpr):
         binders = ", ".join(f"{name}: {type_to_str(t)}" for name, t in e.binders)
         return f"{e.kind} |{binders}| {format_expr(e.body)}", _IMPLIES
+    if isinstance(e, EnumLit):
+        return f"{e.enum_name}::{e.variant}", _POSTFIX
+    if isinstance(e, MapLit):
+        entries = ", ".join(f"{format_expr(k)}: {format_expr(v)}" for k, v in e.entries)
+        return (f"Map {{ {entries} }}" if entries else "Map {}"), _POSTFIX
+    if isinstance(e, MatchExpr):
+        arms = ", ".join(
+            f"{'_' if a.pattern is None else f'{a.pattern[0]}::{a.pattern[1]}'} => {format_expr(a.body)}"
+            for a in e.arms
+        )
+        return f"match {format_expr(e.scrutinee)} {{ {arms} }}", _IMPLIES
     if isinstance(e, IfExpr):
         # Struct literals are not allowed bare in a condition, so the condition always gets parentheses.
         return f"if ({format_expr(e.cond)}) {{ {format_expr(e.then_expr)} }} else {{ {format_expr(e.else_expr)} }}", _IMPLIES

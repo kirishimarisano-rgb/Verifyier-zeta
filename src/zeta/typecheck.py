@@ -17,6 +17,8 @@ from zeta.ast_nodes import (
     BoolLit,
     CallExpr,
     CastExpr,
+    EnumDecl,
+    EnumLit,
     Expr,
     ExprStmt,
     FieldExpr,
@@ -29,6 +31,9 @@ from zeta.ast_nodes import (
     IndexExpr,
     IntLit,
     LetStmt,
+    MapLit,
+    MapType,
+    MatchExpr,
     OldExpr,
     PrimitiveType,
     Program,
@@ -80,6 +85,7 @@ class TypeChecker:
         self.program = program
         self.errors: list[TypeErrorInfo] = []
         self.structs: dict[str, StructDecl] = {}
+        self.enums: dict[str, EnumDecl] = {}
         self.spec_fns: dict[str, SpecFnDecl] = {}
         self.fns: dict[str, FnDecl] = {}
         self._current_fn_return: Optional[TypeNode] = None
@@ -98,10 +104,20 @@ class TypeChecker:
                 self.error(f"Forbidden construct '{item.keyword}' is not allowed", item.span)
                 continue
             if isinstance(item, StructDecl):
-                if item.name in self.structs:
-                    self.error(f"Duplicate struct definition '{item.name}'", item.span)
+                if item.name in self.structs or item.name in self.enums:
+                    self.error(f"Duplicate type definition '{item.name}'", item.span)
                 else:
                     self.structs[item.name] = item
+            elif isinstance(item, EnumDecl):
+                if item.name in self.enums or item.name in self.structs:
+                    self.error(f"Duplicate type definition '{item.name}'", item.span)
+                else:
+                    seen_v: set[str] = set()
+                    for v in item.variants:
+                        if v in seen_v:
+                            self.error(f"Duplicate variant '{v}' in enum '{item.name}'", item.span)
+                        seen_v.add(v)
+                    self.enums[item.name] = item
             elif isinstance(item, SpecFnDecl):
                 if item.name in RESERVED_BUILTINS:
                     self.error(f"Cannot redefine reserved name '{item.name}'", item.span)
@@ -193,6 +209,10 @@ class TypeChecker:
                 et = self._check_expr(ens, ens_env, spec_ctx=True, allow_old=True, expected=PrimitiveType("bool", ens.span))
                 if et and not is_bool_type(et):
                     self.error(f"ensures clause must be bool, got {type_to_str(et)}", ens.span)
+            if fn.decreases is not None:
+                dt = self._check_expr(fn.decreases, env, spec_ctx=True, allow_old=False)
+                if dt and not is_int_type(dt):
+                    self.error(f"fn decreases expression must be an integer type, got {type_to_str(dt)}", fn.decreases.span)
             if fn.body is not None:
                 body_env = dict(env)
                 guaranteed_return = self._check_block(fn.body, body_env)
@@ -217,9 +237,16 @@ class TypeChecker:
             self._validate_type(t.elem)
             if isinstance(t.elem, PrimitiveType) and t.elem.name == "void":
                 self.error("Array element type cannot be void", t.span)
+        elif isinstance(t, MapType):
+            self._validate_type(t.key)
+            self._validate_type(t.val)
+            if isinstance(t.key, PrimitiveType) and t.key.name == "void":
+                self.error("Map key type cannot be void", t.span)
+            if isinstance(t.val, PrimitiveType) and t.val.name == "void":
+                self.error("Map value type cannot be void", t.span)
         elif isinstance(t, StructType):
-            if t.name not in self.structs:
-                self.error(f"Unknown struct type '{t.name}'", t.span)
+            if t.name not in self.structs and t.name not in self.enums:
+                self.error(f"Unknown type '{t.name}'", t.span)
 
     def _check_struct_cycles(self) -> None:
         visiting: set[str] = set()
@@ -230,6 +257,8 @@ class TypeChecker:
                 return [t.name]
             if isinstance(t, ArrayType):
                 return deps(t.elem)
+            if isinstance(t, MapType):
+                return deps(t.key) + deps(t.val)
             return []
 
         def dfs(name: str, span: Span) -> None:
@@ -281,6 +310,14 @@ class TypeChecker:
                 collect_calls(expr.cond, out)
                 collect_calls(expr.then_expr, out)
                 collect_calls(expr.else_expr, out)
+            elif isinstance(expr, MatchExpr):
+                collect_calls(expr.scrutinee, out)
+                for arm in expr.arms:
+                    collect_calls(arm.body, out)
+            elif isinstance(expr, MapLit):
+                for k, v in expr.entries:
+                    collect_calls(k, out)
+                    collect_calls(v, out)
 
         graph: dict[str, set[str]] = {}
         for name, sfn in self.spec_fns.items():
@@ -550,17 +587,26 @@ class TypeChecker:
             return self._check_call(expr, env, spec_ctx=spec_ctx, allow_old=allow_old)
 
         if isinstance(expr, IndexExpr):
-            arr_t = self._check_expr(expr.target, env, spec_ctx=spec_ctx, allow_old=allow_old)
+            target_t = self._check_expr(expr.target, env, spec_ctx=spec_ctx, allow_old=allow_old)
+            if isinstance(target_t, MapType):
+                idx_t = self._check_expr(expr.index, env, spec_ctx=spec_ctx, allow_old=allow_old, expected=target_t.key)
+                if idx_t and not self._type_assignable(idx_t, target_t.key, spec_ctx=spec_ctx):
+                    self.error(
+                        f"Map key type mismatch: expected {type_to_str(target_t.key)}, got {type_to_str(idx_t)}",
+                        expr.index.span,
+                    )
+                expr.inferred_type = target_t.val
+                return target_t.val
             idx_t = self._check_expr(expr.index, env, spec_ctx=spec_ctx, allow_old=allow_old)
             if idx_t and not is_int_type(idx_t):
                 self.error(f"Array index must be an integer type, got {type_to_str(idx_t)}", expr.index.span)
-            if arr_t is None:
+            if target_t is None:
                 return None
-            if not isinstance(arr_t, ArrayType):
-                self.error(f"Cannot index non-array type {type_to_str(arr_t)}", expr.target.span)
+            if not isinstance(target_t, ArrayType):
+                self.error(f"Cannot index non-array/non-map type {type_to_str(target_t)}", expr.target.span)
                 return None
-            expr.inferred_type = arr_t.elem
-            return arr_t.elem
+            expr.inferred_type = target_t.elem
+            return target_t.elem
 
         if isinstance(expr, FieldExpr):
             obj_t = self._check_expr(expr.target, env, spec_ctx=spec_ctx, allow_old=allow_old)
@@ -645,6 +691,86 @@ class TypeChecker:
             if bt and not is_bool_type(bt):
                 self.error(f"Quantifier body must be bool, got {type_to_str(bt)}", expr.body.span)
             return PrimitiveType("bool", expr.span)
+
+        if isinstance(expr, EnumLit):
+            edecl = self.enums.get(expr.enum_name)
+            if edecl is None:
+                self.error(f"Unknown enum '{expr.enum_name}'", expr.span)
+                return None
+            if expr.variant not in edecl.variants:
+                self.error(f"Enum '{expr.enum_name}' has no variant '{expr.variant}'", expr.span)
+                return None
+            et = StructType(expr.enum_name, expr.span)
+            expr.inferred_type = et
+            return et
+
+        if isinstance(expr, MatchExpr):
+            scrut_t = self._check_expr(expr.scrutinee, env, spec_ctx=spec_ctx, allow_old=allow_old)
+            edecl: Optional[EnumDecl] = None
+            if scrut_t is not None:
+                if not isinstance(scrut_t, StructType) or scrut_t.name not in self.enums:
+                    self.error(f"match scrutinee must have an enum type, got {type_to_str(scrut_t)}", expr.scrutinee.span)
+                else:
+                    edecl = self.enums[scrut_t.name]
+            covered: set[str] = set()
+            has_wildcard = False
+            result_t: Optional[TypeNode] = expected
+            for idx_arm, arm in enumerate(expr.arms):
+                if has_wildcard:
+                    self.error("Unreachable match arm after wildcard '_'", arm.span)
+                if arm.pattern is None:
+                    has_wildcard = True
+                else:
+                    ename, vname = arm.pattern
+                    if edecl is not None:
+                        if ename != edecl.name:
+                            self.error(f"Match arm pattern '{ename}::{vname}' does not match scrutinee enum '{edecl.name}'", arm.span)
+                        elif vname not in edecl.variants:
+                            self.error(f"Enum '{edecl.name}' has no variant '{vname}'", arm.span)
+                        elif vname in covered:
+                            self.error(f"Duplicate match arm for '{ename}::{vname}'", arm.span)
+                        else:
+                            covered.add(vname)
+                bt = self._check_expr(arm.body, env, spec_ctx=spec_ctx, allow_old=allow_old, expected=result_t)
+                if result_t is None and bt is not None:
+                    result_t = bt
+                elif result_t is not None and bt is not None and not self._type_assignable(bt, result_t, spec_ctx=spec_ctx):
+                    self.error(
+                        f"Match arm #{idx_arm + 1} has type {type_to_str(bt)}, expected {type_to_str(result_t)}",
+                        arm.body.span,
+                    )
+            if edecl is not None and not has_wildcard:
+                missing = [v for v in edecl.variants if v not in covered]
+                if missing:
+                    self.error(
+                        f"Non-exhaustive match on enum '{edecl.name}': missing variant(s) {', '.join(missing)}",
+                        expr.span,
+                    )
+            expr.inferred_type = result_t
+            return result_t
+
+        if isinstance(expr, MapLit):
+            k_expected = expected.key if isinstance(expected, MapType) else None
+            v_expected = expected.val if isinstance(expected, MapType) else None
+            k_type, v_type = k_expected, v_expected
+            for k_expr, v_expr in expr.entries:
+                kt = self._check_expr(k_expr, env, spec_ctx=spec_ctx, allow_old=allow_old, expected=k_type)
+                vt = self._check_expr(v_expr, env, spec_ctx=spec_ctx, allow_old=allow_old, expected=v_type)
+                if k_type is None and kt is not None:
+                    k_type = kt
+                elif k_type is not None and kt is not None and not self._type_assignable(kt, k_type, spec_ctx=spec_ctx):
+                    self.error(f"Map literal key type mismatch: expected {type_to_str(k_type)}, got {type_to_str(kt)}", k_expr.span)
+                if v_type is None and vt is not None:
+                    v_type = vt
+                elif v_type is not None and vt is not None and not self._type_assignable(vt, v_type, spec_ctx=spec_ctx):
+                    self.error(f"Map literal value type mismatch: expected {type_to_str(v_type)}, got {type_to_str(vt)}", v_expr.span)
+            if k_type is None:
+                k_type = PrimitiveType("int", expr.span)
+            if v_type is None:
+                v_type = PrimitiveType("int", expr.span)
+            mt = MapType(k_type, v_type, expr.span)
+            expr.inferred_type = mt
+            return mt
 
         if isinstance(expr, IfExpr):
             ct = self._check_expr(expr.cond, env, spec_ctx=spec_ctx, allow_old=allow_old, expected=PrimitiveType("bool", expr.cond.span))
@@ -785,6 +911,43 @@ class TypeChecker:
             t = PrimitiveType("int", expr.span)
             expr.inferred_type = t
             return t
+
+        # Built-in has_key(map, key) -> bool
+        if expr.callee == "has_key":
+            if len(expr.args) != 2:
+                self.error(f"has_key() expects 2 arguments (map, key), got {len(expr.args)}", expr.span)
+                return PrimitiveType("bool", expr.span)
+            mt = self._check_expr(expr.args[0], env, spec_ctx=spec_ctx, allow_old=allow_old)
+            if mt is not None and not isinstance(mt, MapType):
+                self.error(f"has_key() first argument must be Map<K, V>, got {type_to_str(mt)}", expr.args[0].span)
+                self._check_expr(expr.args[1], env, spec_ctx=spec_ctx, allow_old=allow_old)
+            elif isinstance(mt, MapType):
+                kt = self._check_expr(expr.args[1], env, spec_ctx=spec_ctx, allow_old=allow_old, expected=mt.key)
+                if kt and not self._type_assignable(kt, mt.key, spec_ctx=spec_ctx):
+                    self.error(f"has_key() key expects {type_to_str(mt.key)}, got {type_to_str(kt)}", expr.args[1].span)
+            t = PrimitiveType("bool", expr.span)
+            expr.inferred_type = t
+            return t
+
+        # Built-in get_or(map, key, default) -> V
+        if expr.callee == "get_or":
+            if len(expr.args) != 3:
+                self.error(f"get_or() expects 3 arguments (map, key, default), got {len(expr.args)}", expr.span)
+                return None
+            mt = self._check_expr(expr.args[0], env, spec_ctx=spec_ctx, allow_old=allow_old)
+            if mt is not None and not isinstance(mt, MapType):
+                self.error(f"get_or() first argument must be Map<K, V>, got {type_to_str(mt)}", expr.args[0].span)
+                return None
+            if isinstance(mt, MapType):
+                kt = self._check_expr(expr.args[1], env, spec_ctx=spec_ctx, allow_old=allow_old, expected=mt.key)
+                if kt and not self._type_assignable(kt, mt.key, spec_ctx=spec_ctx):
+                    self.error(f"get_or() key expects {type_to_str(mt.key)}, got {type_to_str(kt)}", expr.args[1].span)
+                dt = self._check_expr(expr.args[2], env, spec_ctx=spec_ctx, allow_old=allow_old, expected=mt.val)
+                if dt and not self._type_assignable(dt, mt.val, spec_ctx=spec_ctx):
+                    self.error(f"get_or() default expects {type_to_str(mt.val)}, got {type_to_str(dt)}", expr.args[2].span)
+                expr.inferred_type = mt.val
+                return mt.val
+            return None
 
         if expr.callee in self.spec_fns:
             sfn = self.spec_fns[expr.callee]

@@ -64,19 +64,31 @@ class _Printer:
             return "Int"
         if s.kind() == z3.Z3_ARRAY_SORT:
             return f"(Array {self.sort(s.domain())} {self.sort(s.range())})"
-        if s.kind() != z3.Z3_DATATYPE_SORT or s.num_constructors() != 1:
+        if s.kind() != z3.Z3_DATATYPE_SORT:
+            raise NotPrintable(f"sort {s}")
+        if s.num_constructors() > 1 and any(s.constructor(i).arity() != 0 for i in range(s.num_constructors())):
             raise NotPrintable(f"sort {s}")
         key = s.get_id()
         if key not in self.sorts:
-            constructor = s.constructor(0)
-            fields = [(s.accessor(0, i), self.sort(constructor.domain(i))) for i in range(constructor.arity())]
             name = self.sorts[key] = self._name("S")
             self.alive.append(s)
-            for decl, prefix in [(constructor, "mk"), *((f, "get") for f, _ in fields)]:
-                self.names[decl.get_id()] = self._name(prefix)
-                self.alive.append(decl)
-            parts = " ".join(f"({self.names[f.get_id()]} {of})" for f, of in fields)
-            self.head.append(f"(declare-datatypes (({name} 0)) ((({self.names[constructor.get_id()]} {parts}))))")
+            if s.num_constructors() == 1:
+                constructor = s.constructor(0)
+                fields = [(s.accessor(0, i), self.sort(constructor.domain(i))) for i in range(constructor.arity())]
+                for decl, prefix in [(constructor, "mk"), *((f, "get") for f, _ in fields)]:
+                    self.names[decl.get_id()] = self._name(prefix)
+                    self.alive.append(decl)
+                parts = " ".join(f"({self.names[f.get_id()]} {of})" for f, of in fields)
+                self.head.append(f"(declare-datatypes (({name} 0)) ((({self.names[constructor.get_id()]} {parts}))))")
+            else:
+                ctors_smt = []
+                for idx in range(s.num_constructors()):
+                    cdecl = s.constructor(idx)
+                    cname = self._name("E")
+                    self.names[cdecl.get_id()] = cname
+                    self.alive.append(cdecl)
+                    ctors_smt.append(f"({cname})")
+                self.head.append(f"(declare-datatypes (({name} 0)) (({' '.join(ctors_smt)})))")
         return self.sorts[key]
 
     def _function(self, decl: z3.FuncDeclRef) -> str:

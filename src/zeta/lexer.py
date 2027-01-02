@@ -31,6 +31,7 @@ KEYWORDS: dict[str, str] = {
     "fn": "FN",
     "spec": "SPEC",
     "struct": "STRUCT",
+    "enum": "ENUM",
     "let": "LET",
     "mut": "MUT",
     "if": "IF",
@@ -55,10 +56,13 @@ KEYWORDS: dict[str, str] = {
     "u32": "TYPE_PRIM",
     "bool": "TYPE_PRIM",
     "Array": "ARRAY",
+    "Map": "MAP",
 }
 
 MULTI_CHAR_OPS: list[tuple[str, str]] = [
     ("==>", "IMPLIES"),
+    ("=>", "FATARROW"),
+    ("::", "COLONCOLON"),
     ("->", "ARROW"),
     ("==", "EQ"),
     ("!=", "NEQ"),

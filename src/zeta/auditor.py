@@ -24,6 +24,7 @@ from zeta.ast_nodes import (
     ArrayType,
     Expr,
     FnDecl,
+    MapType,
     Param,
     PrimitiveType,
     Program,
@@ -169,7 +170,7 @@ class ContractAuditor:
                 errors=[{"rule": "EMPTY_CONTRACT", "message": "The spec declares no fn, so there is no contract to audit"}],
             )
 
-        reg = Z3TypeRegistry(checker.structs)
+        reg = Z3TypeRegistry(checker.structs, checker.enums)
         self._prover = Verifier(self.program, timeout_ms=self.timeout_ms)
         self._prover.load(checker, reg)
         results = [self._audit_function(fn, reg, checker.structs, checker.spec_fns) for fn in checker.fns.values()]
@@ -526,16 +527,23 @@ class ContractAuditor:
                 cands.append(("return 1", z3.IntVal(1)))
         elif isinstance(ret, ArrayType):
             cands.append(("return [] (empty array)", reg.default_value(ret)))
+        elif isinstance(ret, MapType):
+            cands.append(("return Map {} (empty map)", reg.default_value(ret)))
         elif isinstance(ret, StructType):
-            cands.append((f"return zero-initialized {ret.name}", reg.default_value(ret)))
-            # Check if struct fields match parameter names/types (no-op struct construction)
-            sdecl = structs.get(ret.name)
-            if sdecl is not None:
-                param_map = {p.name: p for p in fn.params}
-                if all(f.name in param_map and types_equal(param_map[f.name].type_ann, f.type_ann) for f in sdecl.fields):
-                    sinfo = reg.struct_sort_info(ret.name)
-                    noop_val = sinfo.ctor(*[env[f.name] for f in sdecl.fields])
-                    cands.append((f"return unchanged {ret.name} {{ ... }} (no-op)", noop_val))
+            if ret.name in reg.enums:
+                einfo = reg.enum_sort_info(ret.name)
+                for variant in einfo.decl.variants:
+                    cands.append((f"return {ret.name}::{variant}", einfo.ctors[variant]))
+            else:
+                cands.append((f"return zero-initialized {ret.name}", reg.default_value(ret)))
+                # Check if struct fields match parameter names/types (no-op struct construction)
+                sdecl = structs.get(ret.name)
+                if sdecl is not None:
+                    param_map = {p.name: p for p in fn.params}
+                    if all(f.name in param_map and types_equal(param_map[f.name].type_ann, f.type_ann) for f in sdecl.fields):
+                        sinfo = reg.struct_sort_info(ret.name)
+                        noop_val = sinfo.ctor(*[env[f.name] for f in sdecl.fields])
+                        cands.append((f"return unchanged {ret.name} {{ ... }} (no-op)", noop_val))
 
         # Also test returning any parameter with identical type unchanged
         for p in fn.params:
@@ -548,8 +556,21 @@ class ContractAuditor:
         if isinstance(t, ArrayType):
             info = reg.array_sort_info(t)
             return [info.len_acc(val) == 1, info.data_acc(val) == z3.K(z3.IntSort(), reg.default_value(t.elem))]
+        if isinstance(t, MapType):
+            minfo = reg.map_sort_info(t)
+            k = reg.fresh_const(reg.fresh_name("_mk_w"), t.key)
+            v = reg.fresh_const(reg.fresh_name("_mv_w"), t.val)
+            return [
+                z3.Or(
+                    val == reg.default_value(t),
+                    val == minfo.ctor(
+                        z3.Store(z3.K(minfo.key_sort, reg.default_value(t.val)), k, v),
+                        z3.Store(z3.K(minfo.key_sort, z3.BoolVal(False)), k, z3.BoolVal(True)),
+                    ),
+                )
+            ]
         hints = []
-        if isinstance(t, StructType):
+        if isinstance(t, StructType) and t.name not in reg.enums:
             info = reg.struct_sort_info(t.name)
             for field in info.decl.fields:
                 hints.extend(self._singleton_arrays(info.accessors[field.name](val), field.type_ann, reg))
@@ -589,7 +610,12 @@ class ContractAuditor:
                     el_expr = z3.Select(data_expr, z3.IntVal(idx))
                     clauses.extend(self._value_diff_clauses(model, el_expr, t.elem, reg))
             return clauses
+        if isinstance(t, MapType):
+            return [val != reg.concrete_map_expr(model, val, t)]
         if isinstance(t, StructType):
+            if t.name in reg.enums:
+                ev = model.eval(val, model_completion=True)
+                return [val != ev]
             sinfo = reg.struct_sort_info(t.name)
             clauses = []
             for f in sinfo.decl.fields:
@@ -623,7 +649,7 @@ class ContractAuditor:
             if isinstance(t, ArrayType):
                 info = reg.array_sort_info(t)
                 small_array_hints.append(info.len_acc(val) <= 4)
-            elif isinstance(t, StructType):
+            elif isinstance(t, StructType) and t.name not in reg.enums:
                 sinfo = reg.struct_sort_info(t.name)
                 for f in sinfo.decl.fields:
                     collect_array_hints(sinfo.accessors[f.name](val), f.type_ann)
@@ -667,7 +693,7 @@ def _blank(reg: Z3TypeRegistry, t: TypeNode, size: int) -> z3.ExprRef:
     """A value of type `t` in which every array, at every depth, has `size` elements."""
     if isinstance(t, ArrayType):
         return reg.array_sort_info(t).ctor(z3.K(z3.IntSort(), _blank(reg, t.elem, size)), z3.IntVal(size))
-    if isinstance(t, StructType):
+    if isinstance(t, StructType) and t.name not in reg.enums:
         info = reg.struct_sort_info(t.name)
         if info.decl.fields:
             return info.ctor(*[_blank(reg, f.type_ann, size) for f in info.decl.fields])
@@ -687,7 +713,7 @@ def _symbolic(
         for i in range(length.as_long()):
             data = z3.Store(data, i, _symbolic(reg, z3.Select(info.data_acc(constant), i), t.elem, leaves))
         return info.ctor(data, length)
-    if isinstance(t, StructType):
+    if isinstance(t, StructType) and t.name not in reg.enums:
         info = reg.struct_sort_info(t.name)
         if not info.decl.fields:
             return constant
@@ -718,6 +744,8 @@ def _small_witness(
 
 def _has_array(reg: Z3TypeRegistry, t: TypeNode) -> bool:
     if isinstance(t, StructType):
+        if t.name in reg.enums:
+            return False
         return any(_has_array(reg, f.type_ann) for f in reg.struct_sort_info(t.name).decl.fields)
     return isinstance(t, ArrayType)
 
@@ -741,7 +769,8 @@ class _ConstantSearch:
     def run(self) -> list[tuple[str, Optional[AuditFinding]]]:
         outcomes: list[tuple[str, Optional[AuditFinding]]] = []
         is_bool = isinstance(self.fn.return_type, PrimitiveType) and self.fn.return_type.name == "bool"
-        if self.has_result and not is_bool:  # the catalog already tries both booleans
+        is_enum = isinstance(self.fn.return_type, StructType) and self.fn.return_type.name in self.reg.enums
+        if self.has_result and not is_bool and not is_enum:  # the catalog already tries all booleans and enum variants
             outcomes.append(self._search("return any constant", []))
         if self.mutable and not any(f and f.rule == "WEAK_CONTRACT" for _, f in outcomes):
             outcomes.append(self._search("set every output to a constant", self.mutable))
@@ -875,7 +904,7 @@ class _ConstantSearch:
     def _small_arrays(self, value: z3.ExprRef, t: TypeNode) -> list[z3.BoolRef]:
         if isinstance(t, ArrayType):
             return [self.reg.array_sort_info(t).len_acc(value) <= 4]
-        if isinstance(t, StructType):
+        if isinstance(t, StructType) and t.name not in self.reg.enums:
             info = self.reg.struct_sort_info(t.name)
             return [h for f in info.decl.fields for h in self._small_arrays(info.accessors[f.name](value), f.type_ann)]
         return []
@@ -888,7 +917,7 @@ class _ConstantSearch:
                 if not z3.is_int_value(n) or n.as_long() > MAX_CONCRETE_ARRAY:
                     return "?"
                 return f"[{','.join(lengths(z3.Select(info.data_acc(constant), i), t.elem) for i in range(n.as_long()))}]"
-            if isinstance(t, StructType):
+            if isinstance(t, StructType) and t.name not in self.reg.enums:
                 info = self.reg.struct_sort_info(t.name)
                 return f"({','.join(lengths(info.accessors[f.name](constant), f.type_ann) for f in info.decl.fields)})"
             return "."
@@ -904,7 +933,9 @@ class _ConstantSearch:
                 for i in range(length.as_long()):
                     data = z3.Store(data, i, self._concrete(model, z3.Select(info.data_acc(value), i), t.elem))
                 return info.ctor(data, length)
-        if isinstance(t, StructType):
+        if isinstance(t, MapType):
+            return self.reg.concrete_map_expr(model, value, t)
+        if isinstance(t, StructType) and t.name not in self.reg.enums:
             info = self.reg.struct_sort_info(t.name)
             if info.decl.fields:
                 return info.ctor(*[self._concrete(model, info.accessors[f.name](value), f.type_ann) for f in info.decl.fields])
@@ -924,7 +955,7 @@ class _ConstantSearch:
                 for i in range(length.as_long()):
                     diffs += self._differences(z3.Select(info.data_acc(value), i), z3.Select(info.data_acc(constant), i), t.elem)
             return diffs
-        if isinstance(t, StructType):
+        if isinstance(t, StructType) and t.name not in self.reg.enums:
             info = self.reg.struct_sort_info(t.name)
             return [d for f in info.decl.fields
                     for d in self._differences(info.accessors[f.name](value), info.accessors[f.name](constant), f.type_ann)]

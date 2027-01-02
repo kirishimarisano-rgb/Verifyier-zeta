@@ -19,6 +19,8 @@ from zeta.ast_nodes import (
     BoolLit,
     CallExpr,
     CastExpr,
+    EnumDecl,
+    EnumLit,
     Expr,
     ExprStmt,
     FieldExpr,
@@ -32,6 +34,9 @@ from zeta.ast_nodes import (
     IntLit,
     Item,
     LetStmt,
+    MapLit,
+    MapType,
+    MatchExpr,
     OldExpr,
     Param,
     PrimitiveType,
@@ -142,6 +147,9 @@ def check_forbidden(program: Program) -> list[AnticheatViolation]:
             check_name(t.name, t.span.line, t.span.col, "type reference")
         elif isinstance(t, ArrayType):
             walk_type(t.elem)
+        elif isinstance(t, MapType):
+            walk_type(t.key)
+            walk_type(t.val)
 
     def walk_expr(e: Expr) -> None:
         if isinstance(e, ForbiddenExpr):
@@ -193,6 +201,20 @@ def check_forbidden(program: Program) -> list[AnticheatViolation]:
             walk_expr(e.cond)
             walk_expr(e.then_expr)
             walk_expr(e.else_expr)
+        elif isinstance(e, EnumLit):
+            check_name(e.enum_name, e.span.line, e.span.col, "enum literal")
+            check_name(e.variant, e.span.line, e.span.col, "enum variant")
+        elif isinstance(e, MatchExpr):
+            walk_expr(e.scrutinee)
+            for arm in e.arms:
+                if arm.pattern is not None:
+                    check_name(arm.pattern[0], arm.span.line, arm.span.col, "match pattern enum")
+                    check_name(arm.pattern[1], arm.span.line, arm.span.col, "match pattern variant")
+                walk_expr(arm.body)
+        elif isinstance(e, MapLit):
+            for k, v in e.entries:
+                walk_expr(k)
+                walk_expr(v)
 
     def walk_stmt(s: Stmt) -> None:
         if isinstance(s, ForbiddenStmt):
@@ -251,6 +273,10 @@ def check_forbidden(program: Program) -> list[AnticheatViolation]:
             for f in item.fields:
                 check_name(f.name, f.span.line, f.span.col, "struct field")
                 walk_type(f.type_ann)
+        elif isinstance(item, EnumDecl):
+            check_name(item.name, item.span.line, item.span.col, "enum declaration")
+            for v in item.variants:
+                check_name(v, item.span.line, item.span.col, "enum variant")
         elif isinstance(item, SpecFnDecl):
             check_name(item.name, item.span.line, item.span.col, "spec fn declaration")
             for p in item.params:
@@ -272,6 +298,8 @@ def check_forbidden(program: Program) -> list[AnticheatViolation]:
                 walk_expr(r)
             for e in item.ensures:
                 walk_expr(e)
+            if item.decreases is not None:
+                walk_expr(item.decreases)
             if item.body is not None:
                 for st in item.body:
                     walk_stmt(st)
@@ -289,6 +317,8 @@ def _canon_type(t: TypeNode) -> dict[str, Any]:
         return {"node": "PrimitiveType", "name": t.name}
     if isinstance(t, ArrayType):
         return {"node": "ArrayType", "elem": _canon_type(t.elem)}
+    if isinstance(t, MapType):
+        return {"node": "MapType", "key": _canon_type(t.key), "val": _canon_type(t.val)}
     if isinstance(t, StructType):
         return {"node": "StructType", "name": t.name}
     raise TypeError(f"Unsupported type node: {t!r}")
@@ -342,6 +372,19 @@ def _canon_expr(e: Expr) -> dict[str, Any]:
             "then_expr": _canon_expr(e.then_expr),
             "else_expr": _canon_expr(e.else_expr),
         }
+    if isinstance(e, EnumLit):
+        return {"node": "EnumLit", "enum_name": e.enum_name, "variant": e.variant}
+    if isinstance(e, MatchExpr):
+        return {
+            "node": "MatchExpr",
+            "scrutinee": _canon_expr(e.scrutinee),
+            "arms": [
+                {"pattern": list(arm.pattern) if arm.pattern is not None else None, "body": _canon_expr(arm.body)}
+                for arm in e.arms
+            ],
+        }
+    if isinstance(e, MapLit):
+        return {"node": "MapLit", "entries": [[_canon_expr(k), _canon_expr(v)] for k, v in e.entries]}
     if isinstance(e, ForbiddenExpr):
         return {"node": "ForbiddenExpr", "keyword": e.keyword}
     raise TypeError(f"Unsupported expr node: {e!r}")
@@ -371,8 +414,16 @@ def _canon_spec_fn(sfn: SpecFnDecl) -> dict[str, Any]:
     }
 
 
-def _canon_fn_contract(fn: FnDecl) -> dict[str, Any]:
+def _canon_enum(e: EnumDecl) -> dict[str, Any]:
     return {
+        "node": "EnumDecl",
+        "name": e.name,
+        "variants": list(e.variants),
+    }
+
+
+def _canon_fn_contract(fn: FnDecl) -> dict[str, Any]:
+    out: dict[str, Any] = {
         "node": "FnContract",
         "name": fn.name,
         "params": [_canon_param(p) for p in fn.params],
@@ -380,6 +431,9 @@ def _canon_fn_contract(fn: FnDecl) -> dict[str, Any]:
         "requires": [_canon_expr(r) for r in fn.requires],
         "ensures": [_canon_expr(e) for e in fn.ensures],
     }
+    if fn.decreases is not None:
+        out["decreases"] = _canon_expr(fn.decreases)
+    return out
 
 
 def canonical_json(obj: Any) -> str:
@@ -391,19 +445,20 @@ def sha256_canonical(obj: Any) -> str:
 
 
 def extract_contract_surface(program: Program) -> tuple[dict[str, Any], list[AnticheatViolation]]:
-    """Extract canonical structs, spec_fns, and fn contracts, detecting duplicates."""
+    """Extract canonical structs, enums (if any), spec_fns, and fn contracts, detecting duplicates."""
     structs: dict[str, dict[str, Any]] = {}
+    enums: dict[str, dict[str, Any]] = {}
     spec_fns: dict[str, dict[str, Any]] = {}
     fns: dict[str, dict[str, Any]] = {}
     violations: list[AnticheatViolation] = []
 
     for item in program.items:
         if isinstance(item, StructDecl):
-            if item.name in structs:
+            if item.name in structs or item.name in enums:
                 violations.append(
                     AnticheatViolation(
                         rule="DUPLICATE_DECLARATION",
-                        message=f"Duplicate struct '{item.name}'",
+                        message=f"Duplicate type '{item.name}'",
                         line=item.span.line,
                         col=item.span.col,
                         item=f"struct {item.name}",
@@ -411,6 +466,19 @@ def extract_contract_surface(program: Program) -> tuple[dict[str, Any], list[Ant
                 )
             else:
                 structs[item.name] = _canon_struct(item)
+        elif isinstance(item, EnumDecl):
+            if item.name in enums or item.name in structs:
+                violations.append(
+                    AnticheatViolation(
+                        rule="DUPLICATE_DECLARATION",
+                        message=f"Duplicate type '{item.name}'",
+                        line=item.span.line,
+                        col=item.span.col,
+                        item=f"enum {item.name}",
+                    )
+                )
+            else:
+                enums[item.name] = _canon_enum(item)
         elif isinstance(item, SpecFnDecl):
             if item.name in spec_fns or item.name in fns:
                 violations.append(
@@ -438,11 +506,13 @@ def extract_contract_surface(program: Program) -> tuple[dict[str, Any], list[Ant
             else:
                 fns[item.name] = _canon_fn_contract(item)
 
-    surface = {
+    surface: dict[str, Any] = {
         "structs": {k: structs[k] for k in sorted(structs)},
         "spec_fns": {k: spec_fns[k] for k in sorted(spec_fns)},
         "fns": {k: fns[k] for k in sorted(fns)},
     }
+    if enums:
+        surface["enums"] = {k: enums[k] for k in sorted(enums)}
     return surface, violations
 
 
@@ -465,6 +535,11 @@ def build_lock_data(program: Program, spec_file_name: str) -> dict[str, Any]:
             for name, canon in surface["fns"].items()
         },
     }
+    if "enums" in surface:
+        items_block["enums"] = {
+            name: {"sha256": sha256_canonical(canon), "canonical": canon}
+            for name, canon in surface["enums"].items()
+        }
     return {
         "schema_version": LOCK_SCHEMA_VERSION,
         "spec_file": spec_file_name,
@@ -527,7 +602,8 @@ def _validate_lock_structure(lock_data: Any) -> Optional[str]:
     items = lock_data.get("items")
     if not isinstance(items, dict):
         return "Lockfile missing 'items' object"
-    for section in ("structs", "spec_fns", "fns"):
+    sections = ("structs", "spec_fns", "fns") + (("enums",) if "enums" in items else ())
+    for section in sections:
         sec = items.get(section)
         if not isinstance(sec, dict):
             return f"Lockfile missing 'items.{section}'"
@@ -538,7 +614,7 @@ def _validate_lock_structure(lock_data: Any) -> Optional[str]:
                 return f"Lockfile tampered: item hash mismatch for {section}.{name}"
     reconstructed_surface = {
         section: {name: entry["canonical"] for name, entry in sorted(items[section].items())}
-        for section in ("structs", "spec_fns", "fns")
+        for section in sections
     }
     if sha256_canonical(reconstructed_surface) != lock_data["contract_sha256"]:
         return "Lockfile tampered: top-level contract_sha256 does not match items"
@@ -655,13 +731,18 @@ def monitor_files(
     impl_fn_map: dict[str, FnDecl] = {item.name: item for item in impl_prog.items if isinstance(item, FnDecl)}
 
     projected_impl_surface: dict[str, dict[str, Any]] = {"structs": {}, "spec_fns": {}, "fns": {}}
+    section_pairs: list[tuple[str, str]] = [("structs", "struct"), ("spec_fns", "spec fn"), ("fns", "fn")]
+    if "enums" in spec_surface:
+        projected_impl_surface["enums"] = {}
+        section_pairs.insert(1, ("enums", "enum"))
 
-    for section, label in (("structs", "struct"), ("spec_fns", "spec fn"), ("fns", "fn")):
+    for section, label in section_pairs:
+        impl_sec = impl_surface.get(section, {})
         for name, expected_canon in spec_surface[section].items():
             item_label = f"{label} {name}"
             checked_items.append(item_label)
             expected_hash = sha256_canonical(expected_canon)
-            if name not in impl_surface[section]:
+            if name not in impl_sec:
                 violations.append(
                     AnticheatViolation(
                         rule="MISSING_CONTRACT_ITEM",
@@ -671,7 +752,7 @@ def monitor_files(
                     )
                 )
                 continue
-            actual_canon = impl_surface[section][name]
+            actual_canon = impl_sec[name]
             projected_impl_surface[section][name] = actual_canon
             actual_hash = sha256_canonical(actual_canon)
             if actual_hash != expected_hash:

@@ -22,7 +22,7 @@ FORBIDDEN_KEYWORDS: frozenset[str] = frozenset(
     {"assume", "unsafe", "sorry", "admit", "extern", "panic"}
 )
 
-RESERVED_BUILTINS: frozenset[str] = frozenset({"len", "old", "result"})
+RESERVED_BUILTINS: frozenset[str] = frozenset({"len", "old", "result", "has_key", "get_or"})
 
 
 @dataclass(frozen=True)
@@ -53,6 +53,13 @@ class ArrayType(TypeNode):
 
 
 @dataclass(frozen=True)
+class MapType(TypeNode):
+    key: TypeNode
+    val: TypeNode
+    span: Span
+
+
+@dataclass(frozen=True)
 class StructType(TypeNode):
     name: str
     span: Span
@@ -63,6 +70,8 @@ def type_to_str(t: TypeNode) -> str:
         return t.name
     if isinstance(t, ArrayType):
         return f"Array<{type_to_str(t.elem)}>"
+    if isinstance(t, MapType):
+        return f"Map<{type_to_str(t.key)}, {type_to_str(t.val)}>"
     if isinstance(t, StructType):
         return t.name
     return repr(t)
@@ -73,6 +82,8 @@ def types_equal(a: TypeNode, b: TypeNode) -> bool:
         return a.name == b.name
     if isinstance(a, ArrayType) and isinstance(b, ArrayType):
         return types_equal(a.elem, b.elem)
+    if isinstance(a, MapType) and isinstance(b, MapType):
+        return types_equal(a.key, b.key) and types_equal(a.val, b.val)
     if isinstance(a, StructType) and isinstance(b, StructType):
         return a.name == b.name
     return False
@@ -208,6 +219,36 @@ class IfExpr(Expr):
 
 
 @dataclass
+class EnumLit(Expr):
+    enum_name: str
+    variant: str
+    span: Span
+    inferred_type: Optional[TypeNode] = field(default=None, repr=False, compare=False)
+
+
+@dataclass
+class MatchArm:
+    pattern: Optional[tuple[str, str]]  # (enum_name, variant) or None for wildcard `_`
+    body: Expr
+    span: Span
+
+
+@dataclass
+class MatchExpr(Expr):
+    scrutinee: Expr
+    arms: list[MatchArm]
+    span: Span
+    inferred_type: Optional[TypeNode] = field(default=None, repr=False, compare=False)
+
+
+@dataclass
+class MapLit(Expr):
+    entries: list[tuple[Expr, Expr]]
+    span: Span
+    inferred_type: Optional[TypeNode] = field(default=None, repr=False, compare=False)
+
+
+@dataclass
 class ForbiddenExpr(Expr):
     keyword: str
     detail: str
@@ -306,6 +347,13 @@ class StructDecl(Item):
 
 
 @dataclass
+class EnumDecl(Item):
+    name: str
+    variants: list[str]
+    span: Span
+
+
+@dataclass
 class Param:
     name: str
     mutable: bool
@@ -333,6 +381,7 @@ class FnDecl(Item):
     ensures: list[Expr]
     body: Optional[list[Stmt]]  # None for .zeta.spec declarations ending in ';'
     span: Span
+    decreases: Optional[Expr] = None
 
 
 @dataclass

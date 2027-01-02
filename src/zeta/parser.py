@@ -15,6 +15,8 @@ from zeta.ast_nodes import (
     BoolLit,
     CallExpr,
     CastExpr,
+    EnumDecl,
+    EnumLit,
     Expr,
     ExprStmt,
     FieldExpr,
@@ -28,6 +30,10 @@ from zeta.ast_nodes import (
     IntLit,
     Item,
     LetStmt,
+    MapLit,
+    MapType,
+    MatchArm,
+    MatchExpr,
     OldExpr,
     Param,
     PrimitiveType,
@@ -164,15 +170,40 @@ class Parser:
             return ForbiddenItem(keyword=tok.value, detail=detail, span=tok.span)
         if tok.kind == "STRUCT":
             return self.parse_struct_decl()
+        if tok.kind == "ENUM":
+            return self.parse_enum_decl()
         if tok.kind == "SPEC":
             return self.parse_spec_fn_decl()
         if tok.kind == "FN":
             return self.parse_fn_decl()
         raise ParseError(
-            f"Expected top-level declaration (struct, spec fn, fn), got {tok.kind} ({tok.value!r})",
+            f"Expected top-level declaration (struct, enum, spec fn, fn), got {tok.kind} ({tok.value!r})",
             tok.line,
             tok.col,
         )
+
+    def parse_enum_decl(self) -> EnumDecl:
+        kw = self.expect("ENUM")
+        if self.peek().kind == "FORBIDDEN":
+            ftok = self.advance()
+            if self.peek().kind == "LBRACE":
+                self._consume_balanced("LBRACE", "RBRACE")
+            return ForbiddenItem(keyword=ftok.value, detail="enum name", span=ftok.span)  # type: ignore[return-value]
+        name_tok = self.expect("IDENT", "expected enum name")
+        self.expect("LBRACE")
+        variants: list[str] = []
+        while self.peek().kind != "RBRACE":
+            if self.peek().kind == "FORBIDDEN":
+                v_tok = self.advance()
+            else:
+                v_tok = self.expect("IDENT", "expected enum variant name")
+            variants.append(v_tok.value)
+            if not self.match("COMMA"):
+                break
+        self.expect("RBRACE")
+        if not variants:
+            raise ParseError(f"Enum '{name_tok.value}' must declare at least one variant", kw.line, kw.col)
+        return EnumDecl(name=name_tok.value, variants=variants, span=kw.span)
 
     def parse_struct_decl(self) -> StructDecl:
         kw = self.expect("STRUCT")
@@ -284,7 +315,23 @@ class Parser:
             ret_type = self.parse_type()
         else:
             ret_type = PrimitiveType("void", kw.span)
-        requires, ensures = self.parse_contract_clauses()
+        requires: list[Expr] = []
+        ensures: list[Expr] = []
+        decreases: Optional[Expr] = None
+        while self.peek().kind in ("REQUIRES", "ENSURES", "DECREASES"):
+            kind = self.advance().kind
+            d_tok = self.peek()
+            clauses = self.parse_expr_clause_block()
+            if kind == "REQUIRES":
+                requires.extend(clauses)
+            elif kind == "ENSURES":
+                ensures.extend(clauses)
+            else:
+                if len(clauses) != 1:
+                    raise ParseError("fn decreases block must contain exactly one expression", d_tok.line, d_tok.col)
+                if decreases is not None:
+                    raise ParseError("duplicate decreases clause on fn", d_tok.line, d_tok.col)
+                decreases = clauses[0]
         if self.match("SEMI"):
             body: Optional[list[Stmt]] = None
         else:
@@ -297,6 +344,7 @@ class Parser:
             ensures=ensures,
             body=body,
             span=kw.span,
+            decreases=decreases,
         )
 
     # ------------------------------------------------------------------
@@ -318,6 +366,14 @@ class Parser:
             elem = self.parse_type()
             self.expect("GT", "expected '>' closing Array<T>")
             return ArrayType(elem=elem, span=tok.span)
+        if tok.kind == "MAP":
+            self.advance()
+            self.expect("LT", "expected '<' after Map")
+            key_t = self.parse_type()
+            self.expect("COMMA", "expected ',' between Map key and value types")
+            val_t = self.parse_type()
+            self.expect("GT", "expected '>' closing Map<K, V>")
+            return MapType(key=key_t, val=val_t, span=tok.span)
         if tok.kind == "IDENT":
             self.advance()
             return StructType(tok.value, tok.span)
@@ -614,6 +670,56 @@ class Parser:
             return True
         return self.peek(1).kind in ("IDENT", "FORBIDDEN") and self.peek(2).kind == "COLON"
 
+    def _looks_like_match_expr(self) -> bool:
+        """Contextual `match <scrutinee> { ... }` check (keeps `match` usable as a variable name)."""
+        tok = self.peek(0)
+        if tok.kind != "IDENT" or tok.value != "match":
+            return False
+        nxt = self.peek(1)
+        if nxt.kind in ("IDENT", "TRUE", "FALSE", "INT", "OLD"):
+            return True
+        if nxt.kind == "LPAREN":
+            # Scan balanced parens and confirm `{` follows (distinguishes `match (x) { ... }` from call `match(x)`)
+            depth = 0
+            off = 1
+            while True:
+                t = self.peek(off)
+                if t.kind == "EOF":
+                    return False
+                if t.kind == "LPAREN":
+                    depth += 1
+                elif t.kind == "RPAREN":
+                    depth -= 1
+                    if depth == 0:
+                        return self.peek(off + 1).kind == "LBRACE"
+                off += 1
+        return False
+
+    def parse_match_expr(self) -> MatchExpr:
+        kw = self.expect("IDENT")
+        scrutinee = self.parse_expr(allow_struct_lit=False)
+        self.expect("LBRACE", "expected '{' after match scrutinee")
+        arms: list[MatchArm] = []
+        while self.peek().kind != "RBRACE":
+            arm_tok = self.peek()
+            if arm_tok.kind == "IDENT" and arm_tok.value == "_":
+                self.advance()
+                pattern: Optional[tuple[str, str]] = None
+            else:
+                e_tok = self.expect("IDENT", "expected Enum::Variant or '_' in match arm")
+                self.expect("COLONCOLON", "expected '::' in enum pattern")
+                v_tok = self.expect("IDENT", "expected variant name after '::'")
+                pattern = (e_tok.value, v_tok.value)
+            self.expect("FATARROW", "expected '=>' in match arm")
+            body = self.parse_expr(allow_struct_lit=True)
+            arms.append(MatchArm(pattern=pattern, body=body, span=arm_tok.span))
+            if not self.match("COMMA"):
+                break
+        self.expect("RBRACE", "expected '}' closing match expression")
+        if not arms:
+            raise ParseError("match expression must have at least one arm", kw.line, kw.col)
+        return MatchExpr(scrutinee=scrutinee, arms=arms, span=kw.span)
+
     def parse_primary(self, allow_struct_lit: bool) -> Expr:
         tok = self.peek()
 
@@ -621,6 +727,24 @@ class Parser:
             self.advance()
             detail = self._consume_forbidden_tail(consume_semi=False)
             return ForbiddenExpr(keyword=tok.value, detail=detail, span=tok.span)
+
+        if self._looks_like_match_expr():
+            with self._nested("_expr_depth", MAX_EXPR_DEPTH, "Expression"):
+                return self.parse_match_expr()
+
+        if tok.kind == "MAP":
+            self.advance()
+            self.expect("LBRACE", "expected '{' after Map literal")
+            entries: list[tuple[Expr, Expr]] = []
+            while self.peek().kind != "RBRACE":
+                k_expr = self.parse_expr(allow_struct_lit=True)
+                self.expect("COLON", "expected ':' between Map literal key and value")
+                v_expr = self.parse_expr(allow_struct_lit=True)
+                entries.append((k_expr, v_expr))
+                if not self.match("COMMA"):
+                    break
+            self.expect("RBRACE")
+            return MapLit(entries=entries, span=tok.span)
 
         if tok.kind == "INT":
             self.advance()
@@ -675,6 +799,14 @@ class Parser:
 
         if tok.kind == "IDENT":
             self.advance()
+            # Enum variant literal: EnumName::Variant
+            if self.match("COLONCOLON"):
+                if self.peek().kind == "FORBIDDEN":
+                    v_tok = self.advance()
+                else:
+                    v_tok = self.expect("IDENT", "expected enum variant name after '::'")
+                return EnumLit(enum_name=tok.value, variant=v_tok.value, span=tok.span)
+
             # Function call: ident(args...)
             if self.match("LPAREN"):
                 args: list[Expr] = []
@@ -711,7 +843,7 @@ def _check_expression_depth(items: list[Item]) -> None:
         node, depth = stack.pop()
         if isinstance(node, (list, tuple)):
             stack.extend((child, depth) for child in node)
-        elif isinstance(node, (Item, Stmt, Expr)):
+        elif isinstance(node, (Item, Stmt, Expr, MatchArm)):
             if isinstance(node, Expr):
                 depth += 1
                 if depth > MAX_EXPR_DEPTH:

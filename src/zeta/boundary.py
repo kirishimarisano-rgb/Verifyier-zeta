@@ -24,12 +24,17 @@ from zeta.ast_nodes import (
     BoolLit,
     CallExpr,
     CastExpr,
+    EnumDecl,
+    EnumLit,
     Expr,
     FieldExpr,
     FnDecl,
     IfExpr,
     IndexExpr,
     IntLit,
+    MapLit,
+    MapType,
+    MatchExpr,
     PrimitiveType,
     Program,
     QuantifierExpr,
@@ -44,7 +49,7 @@ from zeta.ast_nodes import (
     is_bool_type,
     type_to_str,
 )
-from zeta.codegen import _RS_BORROW_MUT, _RS_CLONE, _RS_PRIM, _RS_USIZE, PythonCodegen, RustCodegen, _accept_owned_argument, _is_void
+from zeta.codegen import _RS_BORROW_MUT, _RS_BTREEMAP, _RS_CLONE, _RS_PRIM, _RS_USIZE, PythonCodegen, RustCodegen, _accept_owned_argument, _is_void
 from zeta.plugins import Finding, PluginContext, PluginOutput
 from zeta.pretty import format_expr
 
@@ -206,6 +211,10 @@ def _zeta_guard_undefined(what):
 
 
 def _zeta_guard_at(array, index):
+    if _zeta_builtins.isinstance(array, _zeta_builtins.dict):
+        if index not in array:
+            _zeta_guard_undefined("map key not present")
+        return array[index]
     if not 0 <= index < _zeta_builtins.len(array):
         _zeta_guard_undefined("array index out of range")
     return array[index]
@@ -231,6 +240,11 @@ def _zeta_guard_mismatch(name):
 
 def _zeta_guard_scalar(name, value, shape):
     kind = shape[0]
+    if kind == "enum":
+        cls = _zeta_guard_enums[shape[1]]
+        if _zeta_builtins.type(value) is not cls:
+            _zeta_guard_mismatch(name)
+        return value
     if (_zeta_builtins.type(value) is not (_zeta_builtins.bool if kind == "bool" else _zeta_builtins.int)
             or kind == "fixed" and not shape[1] <= value <= shape[2]):
         _zeta_guard_mismatch(name)
@@ -244,6 +258,10 @@ def _zeta_guard_copy(name, value, shape):
         if _zeta_builtins.type(value) is not _zeta_builtins.list:
             _zeta_guard_mismatch(name)
         return [_zeta_guard_copy(name, item, shape[1]) for item in value]
+    if kind == "map":
+        if _zeta_builtins.type(value) is not _zeta_builtins.dict:
+            _zeta_guard_mismatch(name)
+        return {_zeta_guard_copy(name, k, shape[1]): _zeta_guard_copy(name, v, shape[2]) for k, v in value.items()}
     if kind == "struct":
         cls, fields = _zeta_guard_structs[shape[1]]
         if _zeta_builtins.type(value) is not cls:
@@ -260,13 +278,13 @@ def _zeta_guard_mut(name, value, shape, seen):
             _zeta_guard_undefined("mut parameter '" + name + "' shares its _zeta_ref with another one")
         seen[_zeta_builtins.id(value)] = value
         value = value.value
-    elif kind not in ("array", "struct"):
+    elif kind not in ("array", "struct", "map"):
         _zeta_guard_undefined("mut parameter '" + name + "' must be a _zeta_ref")
     pending = [(value, shape)]
     while pending:
         item, shape = pending.pop()
         kind = shape[0]
-        if kind not in ("array", "struct"):
+        if kind not in ("array", "struct", "map"):
             _zeta_guard_scalar(name, item, shape)
             continue
         if _zeta_builtins.id(item) in seen:
@@ -276,6 +294,12 @@ def _zeta_guard_mut(name, value, shape, seen):
             if _zeta_builtins.type(item) is not _zeta_builtins.list:
                 _zeta_guard_mismatch(name)
             pending.extend((element, shape[1]) for element in item)
+        elif kind == "map":
+            if _zeta_builtins.type(item) is not _zeta_builtins.dict:
+                _zeta_guard_mismatch(name)
+            for k, v in item.items():
+                pending.append((k, shape[1]))
+                pending.append((v, shape[2]))
         else:
             cls, fields = _zeta_guard_structs[shape[1]]
             if _zeta_builtins.type(item) is not cls:
@@ -294,7 +318,11 @@ class _PythonGuard:
     def shape(self, t: TypeNode) -> str:
         if isinstance(t, ArrayType):
             return f"('array', {self.shape(t.elem)})"
+        if isinstance(t, MapType):
+            return f"('map', {self.shape(t.key)}, {self.shape(t.val)})"
         if isinstance(t, StructType):
+            if t.name in self.gen.enums:
+                return f"('enum', {t.name!r})"
             return f"('struct', {t.name!r})"
         assert isinstance(t, PrimitiveType)
         if t.name in INT_BOUNDS:
@@ -305,7 +333,8 @@ class _PythonGuard:
         rows = [
             f"    {s.name!r}: ({self.gen._py_struct(s.name)}, ({''.join(f'({self.gen._py_ident(f.name)!r}, {self.shape(f.type_ann)}), ' for f in s.fields)})),"
             for s in self.gen.structs.values()]
-        return "\n".join(["_zeta_guard_structs = {", *rows, "}"])
+        erows = [f"    {e.name!r}: {self.gen._py_struct(e.name)}," for e in self.gen.enums.values()]
+        return "\n".join(["_zeta_guard_structs = {", *rows, "}", "_zeta_guard_enums = {", *erows, "}"])
 
     @staticmethod
     def var(name: str) -> str:
@@ -340,12 +369,27 @@ class _PythonGuard:
             return f"{self.gen._py_struct(e.struct_name)}({fields})"
         if isinstance(e, ArrayLit):
             return f"[{', '.join(map(self.expr, e.elements))}]"
+        if isinstance(e, EnumLit):
+            return f"{self.gen._py_struct(e.enum_name)}.{self.gen._py_ident(e.variant)}"
+        if isinstance(e, MapLit):
+            return f"{{{', '.join(f'{self.expr(k)}: {self.expr(v)}' for k, v in e.entries)}}}"
+        if isinstance(e, MatchExpr):
+            body_str = self.expr(e.arms[-1].body)
+            for arm in reversed(e.arms[:-1]):
+                assert arm.pattern is not None
+                pat = f"{self.gen._py_struct(arm.pattern[0])}.{self.gen._py_ident(arm.pattern[1])}"
+                body_str = f"({self.expr(arm.body)} if (_zeta_gm == {pat}) else {body_str})"
+            return f"(lambda _zeta_gm: {body_str})({self.expr(e.scrutinee)})"
         if isinstance(e, IfExpr):
             return f"({self.expr(e.then_expr)} if {self.expr(e.cond)} else {self.expr(e.else_expr)})"
         if isinstance(e, CallExpr):
             args = ", ".join(map(self.expr, e.args))
             if e.callee == "len":
                 return f"_zeta_builtins.len({args})"
+            if e.callee == "has_key":
+                return f"({self.expr(e.args[1])} in {self.expr(e.args[0])})"
+            if e.callee == "get_or":
+                return f"({self.expr(e.args[0])}.get({self.expr(e.args[1])}, {self.expr(e.args[2])}))"
             self.needed[e.callee] = None
             return f"_zeta_spec_{e.callee}({', '.join(['_zeta_steps', *([args] if args else [])])})"
         if isinstance(e, QuantifierExpr):
@@ -440,28 +484,33 @@ class _RustGuard:
     def var(name: str) -> str:
         return f"_zeta_v_{name}"
 
-    @staticmethod
-    def _is_aggregate(t: object) -> bool:
-        return isinstance(t, (ArrayType, StructType))
+    def _is_enum(self, t: object) -> bool:
+        return isinstance(t, StructType) and t.name in self.gen.enums
+
+    def _is_aggregate(self, t: object) -> bool:
+        return isinstance(t, (ArrayType, MapType)) or (isinstance(t, StructType) and t.name not in self.gen.enums)
 
     def _value(self, place: str, t: TypeNode | None) -> str:
         """Read a scalar place (already dereferenced) in the guard's own domain."""
-        return place if t is not None and is_bool_type(t) else f"({place} as {_I128})"
+        return place if (t is not None and (is_bool_type(t) or self._is_enum(t))) else f"({place} as {_I128})"
 
     def owned(self, e: Expr, t: TypeNode) -> str:
         if self._is_aggregate(t):
             return f"{_RS_CLONE}({self.ref(e)})"
-        if is_bool_type(t):
+        if is_bool_type(t) or self._is_enum(t):
             return self.expr(e)
         return f"<{self.gen._rs_type(t)} as ::std::convert::TryFrom<{_I128}>>::try_from({self.expr(e)}).ok()?"
 
     def ref(self, e: Expr) -> str:
-        """An expression of type &T for an array or struct."""
+        """An expression of type &T for an array, map, or struct."""
         if isinstance(e, VarExpr):
             return self.var(e.name)
         if isinstance(e, FieldExpr):
             return f"(&({self.ref(e.target)}).{self.gen._rs_ident(e.field)})"
         if isinstance(e, IndexExpr):
+            target_t = getattr(e.target, "inferred_type", None)
+            if isinstance(target_t, MapType):
+                return f"({self.ref(e.target)}).get(&({self.owned(e.index, target_t.key)}))?"
             return f"self::_zeta_guard_at({self.ref(e.target)}, {self.expr(e.index)})?"
         t = getattr(e, "inferred_type", None)
         if isinstance(e, StructLit):
@@ -471,6 +520,9 @@ class _RustGuard:
         if isinstance(e, ArrayLit) and isinstance(t, ArrayType):
             items = ", ".join(self.owned(item, t.elem) for item in e.elements)
             return f"(&{{ let _zeta_items: {self.gen._rs_type(t)} = ::std::vec![{items}]; _zeta_items }})"
+        if isinstance(e, MapLit) and isinstance(t, MapType):
+            inserts = " ".join(f"_zeta_items.insert({self.owned(k, t.key)}, {self.owned(v, t.val)});" for k, v in e.entries)
+            return f"(&{{ let mut _zeta_items: {self.gen._rs_type(t)} = {_RS_BTREEMAP}::new(); {inserts} _zeta_items }})"
         if isinstance(e, IfExpr):
             return (f"(&(if {self.expr(e.cond)} {{ {_RS_CLONE}({self.ref(e.then_expr)}) }} "
                     f"else {{ {_RS_CLONE}({self.ref(e.else_expr)}) }}))")
@@ -497,7 +549,18 @@ class _RustGuard:
         if isinstance(e, FieldExpr):
             return self._value(f"({self.ref(e.target)}).{self.gen._rs_ident(e.field)}", t)
         if isinstance(e, IndexExpr):
+            target_t = getattr(e.target, "inferred_type", None)
+            if isinstance(target_t, MapType):
+                return self._value(f"(*({self.ref(e.target)}).get(&({self.owned(e.index, target_t.key)}))?)", t)
             return self._value(f"(*self::_zeta_guard_at({self.ref(e.target)}, {self.expr(e.index)})?)", t)
+        if isinstance(e, EnumLit):
+            return f"{self.gen._rs_ident(e.enum_name)}::{self.gen._rs_ident(e.variant)}"
+        if isinstance(e, MatchExpr):
+            arms_str = ", ".join(
+                f"{'_' if a.pattern is None else f'{self.gen._rs_ident(a.pattern[0])}::{self.gen._rs_ident(a.pattern[1])}'} => {{ {self.expr(a.body)} }}"
+                for a in e.arms
+            )
+            return f"(match ({self.expr(e.scrutinee)}) {{ {arms_str} }})"
         if isinstance(e, CastExpr):
             return self.expr(e.expr)  # contracts are proved to cast only values that fit
         if isinstance(e, UnaryOp):
@@ -519,6 +582,15 @@ class _RustGuard:
         if isinstance(e, CallExpr):
             if e.callee == "len":
                 return f"(({self.ref(e.args[0])}).len() as {_I128})"
+            if e.callee == "has_key":
+                mt = getattr(e.args[0], "inferred_type", None)
+                assert isinstance(mt, MapType)
+                return f"({self.ref(e.args[0])}).contains_key(&({self.owned(e.args[1], mt.key)}))"
+            if e.callee == "get_or":
+                mt = getattr(e.args[0], "inferred_type", None)
+                assert isinstance(mt, MapType)
+                val_place = f"({self.ref(e.args[0])}).get(&({self.owned(e.args[1], mt.key)}))"
+                return f"(match {val_place} {{ {_SOME}(_zeta_mv) => {self._value('(*_zeta_mv)', mt.val)}, {_NONE} => {self.expr(e.args[2])} }})"
             return self._call(e)
         if isinstance(e, QuantifierExpr):
             return self._quantifier(e)
@@ -541,7 +613,11 @@ class _RustGuard:
         return f"{{ let mut {flag} = {'true' if q.kind == 'forall' else 'false'}; {code} {flag} }}"
 
     def _param(self, name: str, t: TypeNode) -> str:
-        return f"{self.var(name)}: " + (f"&{self.gen._rs_type(t)}" if self._is_aggregate(t) else _BOOL if is_bool_type(t) else _I128)
+        if self._is_aggregate(t):
+            return f"{self.var(name)}: &{self.gen._rs_type(t)}"
+        if self._is_enum(t):
+            return f"{self.var(name)}: {self.gen._rs_type(t)}"
+        return f"{self.var(name)}: " + (_BOOL if is_bool_type(t) else _I128)
 
     def _function(self, name: str, params: list[str], returns: str, body: str) -> str:
         # The value is bound before returning, so references to temporaries inside it stay alive long enough.
@@ -551,7 +627,7 @@ class _RustGuard:
     def spec_fn(self, spec: SpecFnDecl) -> str:
         t = spec.return_type
         body = self.owned(spec.body, t) if self._is_aggregate(t) else self.expr(spec.body)
-        returns = self.gen._rs_type(t) if self._is_aggregate(t) else _BOOL if is_bool_type(t) else _I128
+        returns = self.gen._rs_type(t) if (self._is_aggregate(t) or self._is_enum(t)) else _BOOL if is_bool_type(t) else _I128
         return self._function(f"_zeta_spec_{spec.name}", [self._param(p.name, p.type_ann) for p in spec.params], returns, body)
 
     def wrapper(self, fn: FnDecl, clauses: list[tuple[str, str]]) -> str:
@@ -561,7 +637,7 @@ class _RustGuard:
         signature, setup, seen, passed = [], [], [], []
         for p in fn.params:
             name, t = gen._rs_var(p.name), gen._rs_type(p.type_ann)
-            if p.mutable and _accept_owned_argument(fn, p.type_ann):
+            if p.mutable and _accept_owned_argument(fn, p.type_ann, self.gen.enums):
                 signature.append(f"mut {name}: impl {_RS_BORROW_MUT}<{t}>")
                 setup.append(f"    let {name}: &mut {t} = {_RS_BORROW_MUT}::<{t}>::borrow_mut(&mut {name});")
             else:
@@ -603,7 +679,7 @@ def boundary_guard(ctx: PluginContext) -> PluginOutput:
     """`ctx.program` is the verified implementation; `ctx.data` names the target and the locked functions."""
     program, target, locked = ctx.program, ctx.data["target"], ctx.data["locked_functions"]
     spec_fns = {it.name: it for it in program.items if isinstance(it, SpecFnDecl)}
-    declared = {it.name for it in program.items if isinstance(it, (FnDecl, StructDecl))}
+    declared = {it.name for it in program.items if isinstance(it, (FnDecl, StructDecl, EnumDecl))}
     guard: _PythonGuard | _RustGuard = (_PythonGuard if target == "python" else _RustGuard)(program, spec_fns)
     if isinstance(guard, _RustGuard):
         guard.proved = ctx.data.get("proved", False)

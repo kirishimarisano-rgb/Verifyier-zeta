@@ -26,6 +26,8 @@ from zeta.ast_nodes import (
     BoolLit,
     CallExpr,
     CastExpr,
+    EnumDecl,
+    EnumLit,
     Expr,
     ExprStmt,
     FieldExpr,
@@ -35,6 +37,9 @@ from zeta.ast_nodes import (
     IndexExpr,
     IntLit,
     LetStmt,
+    MapLit,
+    MapType,
+    MatchExpr,
     OldExpr,
     PrimitiveType,
     QuantifierExpr,
@@ -98,14 +103,20 @@ def same(a: Any, b: Any) -> bool:
     return a == b
 
 
-def conforms(value: Any, t: TypeNode, structs: dict[str, StructDecl]) -> bool:
+def conforms(value: Any, t: TypeNode, structs: dict[str, StructDecl], enums: Optional[dict[str, EnumDecl]] = None) -> bool:
     """Does a plain value belong to a declared type, range included?"""
     if isinstance(t, ArrayType):
-        return isinstance(value, list) and all(conforms(v, t.elem, structs) for v in value)
+        return isinstance(value, list) and all(conforms(v, t.elem, structs, enums) for v in value)
+    if isinstance(t, MapType):
+        return isinstance(value, dict) and all(
+            conforms(k, t.key, structs, enums) and conforms(v, t.val, structs, enums) for k, v in value.items()
+        )
     if isinstance(t, StructType):
+        if enums and t.name in enums:
+            return isinstance(value, str) and value in {f"{t.name}::{v}" for v in enums[t.name].variants}
         fields = structs[t.name].fields
         return (isinstance(value, dict) and value.keys() == {f.name for f in fields}
-                and all(conforms(value[f.name], f.type_ann, structs) for f in fields))
+                and all(conforms(value[f.name], f.type_ann, structs, enums) for f in fields))
     if is_bool_type(t):
         return isinstance(value, bool)
     if not isinstance(value, int) or isinstance(value, bool):
@@ -141,6 +152,7 @@ class Interpreter:
         self.at_loop: Any = None  # called as at_loop(statement, frame, first) each time a loop condition is about to be tested
         items = list(items)
         self.structs = {it.name: it for it in items if isinstance(it, StructDecl)}
+        self.enums = {it.name: it for it in items if isinstance(it, EnumDecl)}
         self.spec_fns = {it.name: it for it in items if isinstance(it, SpecFnDecl)}
         self.fns = {it.name: it for it in items if isinstance(it, FnDecl)}
         self.fuel = fuel
@@ -209,16 +221,33 @@ class Interpreter:
         return self._spec(e.target, env, old)[e.field]
 
     def _s_index(self, e: IndexExpr, env: Env, old: Env) -> Any:
-        array, index = self._spec(e.target, env, old), self._spec(e.index, env, old)
-        if not 0 <= index < len(array):
-            raise Undefined(f"index {index} is outside an array of length {len(array)}")
-        return array[index]
+        target, index = self._spec(e.target, env, old), self._spec(e.index, env, old)
+        if isinstance(target, dict):
+            if index not in target:
+                raise Undefined(f"key {index!r} is not present in map")
+            return target[index]
+        if not 0 <= index < len(target):
+            raise Undefined(f"index {index} is outside an array of length {len(target)}")
+        return target[index]
 
     def _s_cast(self, e: CastExpr, env: Env, old: Env) -> Any:
         return _cast(self._spec(e.expr, env, old), e.target_type)
 
     def _s_if(self, e: IfExpr, env: Env, old: Env) -> Any:
         return self._spec(e.then_expr if self._spec(e.cond, env, old) else e.else_expr, env, old)
+
+    def _s_enum(self, e: EnumLit, env: Env, old: Env) -> Any:
+        return f"{e.enum_name}::{e.variant}"
+
+    def _s_map(self, e: MapLit, env: Env, old: Env) -> Any:
+        return {self._spec(k, env, old): self._spec(v, env, old) for k, v in e.entries}
+
+    def _s_match(self, e: MatchExpr, env: Env, old: Env) -> Any:
+        scrut = self._spec(e.scrutinee, env, old)
+        for arm in e.arms:
+            if arm.pattern is None or f"{arm.pattern[0]}::{arm.pattern[1]}" == scrut:
+                return self._spec(arm.body, env, old)
+        raise Undefined(f"non-exhaustive match on {scrut!r}")
 
     def _s_struct(self, e: StructLit, env: Env, old: Env) -> Any:
         return {name: self._spec(value, env, old) for name, value in e.fields}
@@ -230,6 +259,10 @@ class Interpreter:
         args = [self._spec(a, env, old) for a in e.args]
         if e.callee == "len":
             return len(args[0])
+        if e.callee == "has_key":
+            return args[1] in args[0]
+        if e.callee == "get_or":
+            return args[0].get(args[1], args[2])
         fn = self.spec_fns[e.callee]
         scope = {p.name: v for p, v in zip(fn.params, args)}
         if not all(self._spec(r, scope, scope) for r in fn.requires):
@@ -280,7 +313,7 @@ class Interpreter:
         for values in itertools.product(*[(False, True) if is_bool_type(t) else near for _, t in q.binders]):
             self._tick()
             bound = {name: v for (name, _), v in zip(q.binders, values)}
-            if all(conforms(v, t, self.structs) for v, (_, t) in zip(values, q.binders)) \
+            if all(conforms(v, t, self.structs, self.enums) for v, (_, t) in zip(values, q.binders)) \
                     and bool(self._spec(q.body, {**env, **bound}, {**old, **bound})) != universal:
                 return not universal
         raise Undecided(why)
@@ -322,6 +355,10 @@ class Interpreter:
         old = copy.deepcopy(inputs)
         if check:
             self._clauses(fn.requires, old, old, "call_precondition")
+            if fn.decreases is not None:
+                mval = self._spec(fn.decreases, old, old)
+                if mval < 0:
+                    raise Fault("fn_decreases_nonneg", f"termination measure of '{fn.name}' is negative ({mval})", fn.decreases.span.line)
         frame = _Frame(self, fn, inputs, old, check)
         result = None
         try:
@@ -347,7 +384,8 @@ class Interpreter:
 _SPEC: dict[type, Any] = {
     IntLit: Interpreter._s_literal, BoolLit: Interpreter._s_literal, VarExpr: Interpreter._s_name, OldExpr: Interpreter._s_old,
     BinOp: Interpreter._s_binary, UnaryOp: Interpreter._s_unary, FieldExpr: Interpreter._s_field, IndexExpr: Interpreter._s_index,
-    CastExpr: Interpreter._s_cast, IfExpr: Interpreter._s_if, StructLit: Interpreter._s_struct, ArrayLit: Interpreter._s_array,
+    CastExpr: Interpreter._s_cast, IfExpr: Interpreter._s_if, EnumLit: Interpreter._s_enum, MapLit: Interpreter._s_map,
+    MatchExpr: Interpreter._s_match, StructLit: Interpreter._s_struct, ArrayLit: Interpreter._s_array,
     CallExpr: Interpreter._s_call, QuantifierExpr: Interpreter._quantifier,
 }
 
@@ -437,9 +475,12 @@ class _Frame:
         elif isinstance(target, FieldExpr):
             self.expr(target.target)[target.field] = value
         elif isinstance(target, IndexExpr):
-            array, index = self.expr(target.target), self.expr(target.index)
-            self.in_bounds(array, index, target)
-            array[index] = value
+            container, index = self.expr(target.target), self.expr(target.index)
+            if isinstance(container, dict):
+                container[index] = value
+                return
+            self.in_bounds(container, index, target)
+            container[index] = value
         else:
             raise EvalError(f"cannot assign to {type(target).__name__}")
 
@@ -474,9 +515,23 @@ class _Frame:
         if isinstance(e, FieldExpr):
             return self.expr(e.target)[e.field]
         if isinstance(e, IndexExpr):
-            array, index = self.expr(e.target), self.expr(e.index)
-            self.in_bounds(array, index, e)
-            return array[index]
+            container, index = self.expr(e.target), self.expr(e.index)
+            if isinstance(container, dict):
+                if index not in container:
+                    raise Fault("map_key_present", f"key {index!r} is not present in map", e.span.line)
+                return container[index]
+            self.in_bounds(container, index, e)
+            return container[index]
+        if isinstance(e, EnumLit):
+            return f"{e.enum_name}::{e.variant}"
+        if isinstance(e, MapLit):
+            return {copy.deepcopy(self.expr(k)): copy.deepcopy(self.expr(v)) for k, v in e.entries}
+        if isinstance(e, MatchExpr):
+            scrut = self.expr(e.scrutinee)
+            for arm in e.arms:
+                if arm.pattern is None or f"{arm.pattern[0]}::{arm.pattern[1]}" == scrut:
+                    return self.expr(arm.body)
+            raise EvalError(f"non-exhaustive match on {scrut!r}")
         if isinstance(e, CastExpr):
             return self.fits(self.expr(e.expr), e.target_type, e)
         if isinstance(e, IfExpr):
@@ -488,6 +543,10 @@ class _Frame:
         if isinstance(e, CallExpr):
             if e.callee == "len":
                 return len(self.expr(e.args[0]))
+            if e.callee == "has_key":
+                return self.expr(e.args[1]) in self.expr(e.args[0])
+            if e.callee == "get_or":
+                return self.expr(e.args[0]).get(self.expr(e.args[1]), self.expr(e.args[2]))
             fn = self.owner.fns[e.callee]
             values = [copy.deepcopy(self.expr(a)) for a in e.args]
             return self.owner._call(fn, {p.name: v for p, v in zip(fn.params, values)}, self.check).result

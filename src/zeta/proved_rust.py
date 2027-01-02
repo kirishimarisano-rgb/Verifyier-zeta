@@ -28,6 +28,7 @@ from zeta.ast_nodes import (
     BinOp,
     CallExpr,
     CastExpr,
+    EnumDecl,
     Expr,
     FieldExpr,
     FnDecl,
@@ -91,7 +92,7 @@ class _Fits(_Collector):
         self.asked: dict[int, list[Optional[Query]]] = {}  # id(expression) -> one entry per path, None if Z3 has no proof
 
     def load(self, checker: TypeChecker, reg: Z3TypeRegistry) -> None:
-        super().load(checker, _MachineInts(checker.structs))
+        super().load(checker, _MachineInts(checker.structs, checker.enums))
 
     def _eval_exec_expr(self, expr: Expr, state: SymState, extra_conds: Optional[list[z3.BoolRef]] = None) -> z3.ExprRef:
         value = super()._eval_exec_expr(expr, state, extra_conds)
@@ -150,14 +151,14 @@ class ProvedRustCodegen(RustCodegen):
     def signature(self, fn: FnDecl) -> str:
         parts = []
         for p in fn.params:
-            borrow = "&mut " if p.mutable else "&" if _is_non_copy_rust(p.type_ann) else ""
+            borrow = "&mut " if p.mutable else "&" if _is_non_copy_rust(p.type_ann, self.enums) else ""
             parts.append(f"{self._rs_var(p.name)}: {borrow}{self._rs_type(p.type_ann)}")
         ret = "" if _is_void(fn.return_type) else f" -> {self._rs_type(fn.return_type)}"
         return f"pub unsafe fn {self.prefix}{fn.name}({', '.join(parts)}){ret}"
 
     def _emit_fn(self, fn: FnDecl) -> None:
         assert fn.body is not None
-        self._current_ref_params = {p.name for p in fn.params if p.mutable or _is_non_copy_rust(p.type_ann)}
+        self._current_ref_params = {p.name for p in fn.params if p.mutable or _is_non_copy_rust(p.type_ann, self.enums)}
         self.lines += [f"/// `{fn.name}` without the run-time checks that were proved to be superfluous.", "///", "/// # Safety",
                        "/// The caller guarantees:" if fn.requires else "/// Safe for every argument."]
         self.lines += [f"/// - `{format_expr(r)}`" for r in fn.requires]
@@ -173,15 +174,15 @@ class ProvedRustCodegen(RustCodegen):
         return f"(*{base}.get_unchecked{'_mut' if mutable else ''}({index}))"
 
     def _emit_lvalue(self, target: Expr, indices: list[str] | None = None) -> str:
-        if isinstance(target, IndexExpr):
+        if isinstance(target, IndexExpr) and isinstance(getattr(target.target, "inferred_type", None), ArrayType):
             assert indices is not None
             base = self._emit_lvalue(target.target, indices)
-            indices.append(self._emit_expr(target.index))
+            indices.append(f"({self._emit_expr(target.index)}) as {_RS_USIZE}")
             return self._at(base, f"_zeta_idx_{len(indices) - 1}", True)
         return super()._emit_lvalue(target, indices)
 
     def _emit_place(self, expr: Expr) -> str:
-        if isinstance(expr, IndexExpr):
+        if isinstance(expr, IndexExpr) and isinstance(getattr(expr.target, "inferred_type", None), ArrayType):
             return self._at(self._emit_place(expr.target), f"({self._emit_expr(expr.index)}) as {_RS_USIZE}", False)
         return super()._emit_place(expr)
 
@@ -199,7 +200,7 @@ class ProvedRustCodegen(RustCodegen):
             if isinstance(expr, CastExpr) and id(expr) in self.fits:
                 self.count["int operations"] += 1
                 return f"(({self._emit_expr(expr.expr)}) as {self._rs_type(expr.target_type)})"
-        if isinstance(expr, CallExpr) and expr.callee != "len":
+        if isinstance(expr, CallExpr) and expr.callee not in ("len", "has_key", "get_or"):
             return self._call(expr)
         return super()._emit_expr(expr)
 
@@ -220,7 +221,7 @@ class ProvedRustCodegen(RustCodegen):
         for i, (arg, param) in enumerate(zip(expr.args, callee.params)):
             if param.mutable:
                 args.append(f"&mut {self._emit_lvalue(arg)}")
-            elif not _is_non_copy_rust(param.type_ann):
+            elif not _is_non_copy_rust(param.type_ann, self.enums):
                 setup.append(f"let _zeta_arg_{i} = {self._emit_expr(arg)};")
                 args.append(f"_zeta_arg_{i}")
             elif isinstance(arg, (VarExpr, FieldExpr, IndexExpr)) and not writes:
@@ -237,7 +238,7 @@ def proved_rust(ctx: PluginContext) -> PluginOutput:
     span = Span(1, 1)
     if ctx.data["target"] != "rust":
         return PluginOutput([Finding("ERROR", "PROVED_RUST_ONLY", "proved-rust needs --target rust", None, span.line, span.col)])
-    declared = {it.name for it in program.items if isinstance(it, (FnDecl, StructDecl))}
+    declared = {it.name for it in program.items if isinstance(it, (FnDecl, StructDecl, EnumDecl))}
     findings = [Finding("ERROR", "PROVED_NAME_COLLISION", f"'{proved_name(name)}' is already declared", name)
                 for name in sorted(declared) if proved_name(name) in declared]
     if findings:
