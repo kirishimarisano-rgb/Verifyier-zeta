@@ -242,7 +242,8 @@ class Sampler:
                 yield [size == n, *differ]
                 yield from ([size == n, *differ, number == part] for i in range(n) for part in at(i) for number in numbers)
 
-    def samples(self, fn: FnDecl, count: int, budget: Budget, known: Optional[list[Env]] = None) -> Samples:
+    def samples(self, fn: FnDecl, count: int, budget: Budget, known: Optional[list[Env]] = None,
+                *, representable: Optional[Callable[[Env], bool]] = None) -> Samples:
         result, reference = Samples(), self.reference
         types = {p.name: p.type_ann for p in fn.params}
         seen: set[str] = set()
@@ -255,9 +256,10 @@ class Sampler:
             if key in seen or not all(conforms(inputs[name], t, self.structs) for name, t in types.items()):
                 return
             seen.add(key)
+            runnable = representable is None or representable(inputs)
             try:
                 if not reference.accepts_input(fn, inputs):
-                    if len(result.refused) < count:
+                    if runnable and len(result.refused) < count:
                         result.refused.append(inputs)
                     return
             except EvalError:
@@ -270,6 +272,9 @@ class Sampler:
                 return
             except Undecided:
                 result.undecided += 1
+                return
+            # Keep source faults above even when the target cannot run the input.
+            if not runnable:
                 return
             result.accepted.append(Sample(inputs, outcome, reference.wide))
             pool.setdefault(tuple(_sizes(inputs)), []).append(inputs)

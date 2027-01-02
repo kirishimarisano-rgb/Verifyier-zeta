@@ -135,8 +135,11 @@ class _Printer:
             raise NotPrintable(e.sexpr()[:80])
         kind, args = e.decl().kind(), e.children()
         if z3.is_int_value(e):
-            value = e.as_long()
-            return str(value) if value >= 0 else f"(- {-value})"
+            try:
+                value = e.as_long()
+                return str(value) if value >= 0 else f"(- {-value})"
+            except ValueError as exc:
+                raise NotPrintable("integer exceeds the decimal conversion limit") from exc
         if kind in (z3.Z3_OP_TRUE, z3.Z3_OP_FALSE):
             return "true" if kind == z3.Z3_OP_TRUE else "false"
         if kind in (z3.Z3_OP_AND, z3.Z3_OP_OR):
@@ -196,7 +199,7 @@ def queries(program: Program) -> list[Query]:
     """Every question `zeta verify` asks about a program that passes its other checks."""
     collector = _Collector(program)
     report = collector.verify()
-    if not report.passed or not collector.queries:
+    if not report.passed:
         raise NotPrintable("the program did not reach the proof stage")
     return collector.queries
 

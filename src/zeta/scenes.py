@@ -1367,22 +1367,26 @@ class Explorer:
                 return answer
             if mine is None:
                 return answer
-            low, high = (theirs if theirs is not None or own is None or abs(own) < _VAST else own
-                         for theirs, own in ((answer.low, mine.low), (answer.high, mine.high)))
-            return replace(answer, low=low, high=high)
+
+            def storage(theirs: Optional[int], own: Optional[int], up: bool) -> Optional[int]:
+                if theirs is not None or own is None or abs(own) < _VAST or not question.inputs:
+                    return theirs
+                return own if self._last_storable(question, up) == own else None
+
+            return replace(answer, low=storage(answer.low, mine.low, False), high=storage(answer.high, mine.high, True))
         if not isinstance(question, Limit) or not answer.allowed or answer.other:
             return answer
         low = answer.low if answer.low is not None else self._last_storable(question, up=False)
         high = answer.high if answer.high is not None else self._last_storable(question, up=True)
         return replace(answer, low=low, high=high)
 
-    def _last_storable(self, limit: Limit, up: bool) -> Optional[int]:
+    def _last_storable(self, limit: Limit | Span, up: bool) -> Optional[int]:
         key = json.dumps([limit.to_dict(), up], sort_keys=True)
         if key not in self._storable:
             self._storable[key] = self._find_last_storable(limit, up)
         return self._storable[key]
 
-    def _find_last_storable(self, limit: Limit, up: bool) -> Optional[int]:
+    def _find_last_storable(self, limit: Limit | Span, up: bool) -> Optional[int]:
         """The last value with an outcome that fits. None if the type is the only limit, or if it is not proved to be one of storage."""
         model = self.models[limit.function]
         t = next(t for path, t in self._leaves(model) if path == limit.path)
@@ -1396,6 +1400,9 @@ class Explorer:
         def possible(value: int, *, roomy: bool = False) -> z3.CheckSatResult:
             env = self.constants(model, put(limit.inputs, limit.path, value))
             claims = [z3.simplify(model.ensures(post, env)), *(wide if roomy else [])]
+            if roomy and isinstance(limit, Span):
+                # The requested outcome itself must remain possible with wider storage.
+                claims.append(post["result"] if limit.aim is None else post["result"] == limit.aim)
             return self._attempts([] if roomy else terms, claims, [(0, 200), (1, 200), (2, 200)])
 
         if possible(end) != z3.unsat or possible(start) != z3.sat:

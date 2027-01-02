@@ -337,3 +337,40 @@ Windows 防毒軟體可能把剛編譯的執行檔關進沙箱，使原生測試
 - 五份範例的 `.zeta.spec`、`.zeta.lock.json`、`.zeta` 與既有 558 項測試，和 `83599a8` 相比沒有任何修改；`examples/` 只多了一份詞彙表。
 - 防線總驗收：**196 項全部有測試發現**。186 項來自同一次完整執行，其餘 10 項修正後單獨重跑。
 - 沒有重跑、仍是舊版本數字的實驗：忘了欄位的大樣本、`consistent`、`repair_loop`，以及 `order_settlement` 與 `ring_buffer` 的攻擊實驗。
+
+## Audit Round 4 (Astra)
+
+Work began on `audit/astra-r4` from the available `feat/v0.3-stage1` tip `0f58610`. Both local refs pointed there. The requested `2a991be` was absent and the sandbox blocked fetching origin. This checkout had no `auditor._Solver`, so the auditor now routes both timeout spellings through a small Z3 wrapper without changing millisecond budgets.
+
+### Findings and changes
+
+- Rust storage bounds now apply to runtime parameters, loop havoc, array elements and call outputs, including nested fields. Quantifier binders and specification function parameters retain mathematical bounds. Proven nonliteral negation uses unchecked subtraction from zero. The regressions execute Python and Rust built with `rustc --edition=2021 -O -C debug-assertions=on -C overflow-checks=on`.
+- At `i64::MAX`, the finite existential and universal guards can see the mathematical successor in checked i128 arithmetic. The checked addition in the fast body traps. The unbounded universal reproducer has no executable guard, so the test checks guard refusal and runs the fast function on a mathematically valid input. Guard arithmetic overflow and exhausted iteration budgets still refuse calls.
+- Translation sampling previously allowed positive mathematical integers through `u64::MAX` into signed Rust arguments. It now checks nested argument types before counting executable samples and covered branches, keeps the full u64 range, and retains source faults. A function without a runnable input still fails.
+- Contract comparison checks void postconditions with an empty outcome. Span answers require evidence of storage exhaustion and the requested outcome with widened storage. An explicit business cap or an unbounded input cannot supply that evidence. General spans without concrete inputs retain the submitted answer.
+- Reviewer identity strips invisible characters. Receipt validation checks reviewer structure and session digests and counts distinct listed auditors. Decisions compare valid input pairs. Reviewer disagreements are checked per overlapping path while preserving the copied-input exception for Matters.
+- Verified programs may export zero SMT queries. Oversized decimal conversion raises NotPrintable. Hint insertion uses the parser for loop conditions, repair uses token offsets, both wrap invalid rewrites, and review HTML uses one substitution pass.
+- Windows denied creation of multiprocessing named pipes in the contract-error benchmark. On PermissionError only, a separate child writes the same evaluation into a temporary JSON file. Timeouts and crashes remain unknown. Defence selection also accepts the exact test filename so substring matches in unrelated descriptions do not select extra modules.
+
+### Verification
+
+Windows, Python 3.12.10, Z3 5.5.0, cvc5 1.5.0, rustc 1.98.1. The workspace virtual environment had an editable link to a different checkout. Commands used `PYTHONPATH=src` relative to each working copy.
+
+- The final regression module contains 44 reproductions and three additional controls for existing defences. `python -m pytest -q tests/test_v03_astra_r4.py` yielded **44 failed, 3 passed in 8.88s** on an isolated archive of `0f58610` and **47 passed in 13.88s** on the audit branch.
+- `python -m pytest -v tests/test_v03_questions.py::test_benchmark_runs tests/test_v03_astra_r4.py` yielded **45 passed in 53.25s** after the named-pipe fix, before the three additional controls.
+- Before the approved correction, `python -m pytest -v tests -n 4 --basetemp=.venv/r4last --tb=short` yielded **1 failed, 1256 passed, 0 skipped in 803.51s**. The first unfiltered defence run also stopped at the same review control.
+- The owner authorized changing one expected result in `tests/test_v03_review.py::test_no_limit_means_as_far_as_the_system_can_store_it`. An answer of no upper limit now conflicts with the explicit cap `x <= 9223372036854775000`. At `x = 9223372036854775001, y = 3`, both the input and `x + 5` fit i64. The cap alone makes the result false. The test still accepts the explicit cap. All other pre-existing tests and all examples remain unchanged.
+- After that correction, the isolated review test passed in 56.97s. `python -m pytest -v tests -n 4 --basetemp=.venv/approvedpytest4 --tb=short` yielded **1257 passed in 981.70s, 0 failed, 0 skipped**.
+- Five list mutations originally assigned to questions now run against the list tests. Three new controls detect four more mutations involving unknown answers, result-code identity and quantified weakening. All original mutations remain in the registry.
+- The review control then passed. `python benchmarks/defences.py --only test_v03_review.py --jobs 7 --folder .venv/approved4` detected 34 of 35 mutations. The survivor let a refusal confirm a span corner. A new assertion in the Round 4 span coverage test caught it. The same mutation now runs there. `python benchmarks/defences.py --only test_v03_astra_r4.py --jobs 3 --folder .venv/approvedreg4` detected 24 of 24. Across the separate module runs, matching each current group and mutation name to a detected failure yielded **211 of 211 detected in 15 groups**.
+- Final run after the additional span assertion, `python -m pytest -v tests -n 4 --basetemp=.venv/confirmedpytest4 --tb=short`, yielded **1257 passed in 871.50s, 0 failed, 0 skipped**.
+
+### Rebase onto `2a991be` (`origin/feat/v0.3-stage1`)
+
+- Rebased `audit/astra-r4` (`cbb2720`) cleanly onto `2a991be`, preserving all six cloud commits (`fe2d365..2a991be`) alongside all nine Round 4 fixes.
+- Unified `auditor._Solver` so retry-with-other-seeds (`fe2d365`) also captures and forwards keyword `timeout=` arguments (`self._limit` updated for both positional and keyword calls).
+- Deduplicated the `lists` group in `benchmarks/defences.py` (215 unique defences across 16 groups: 196 from `2a991be` + 19 new Round 4 defences; all 215 target patterns verified unique).
+- Verification on `2a991be` + Round 4 (Windows, Python 3.12.10, Z3 5.5.0, cvc5 1.5.0, rustc 1.98.1):
+  - `python -m pytest -n 6 tests --tb=short` → **1271 passed in 873.57s, 0 failed, 0 skipped**.
+  - `python benchmarks/defences.py --only test_v03_audit.py --jobs 4` → **4 of 4 noticed**.
+  - `python benchmarks/defences.py --only test_v03_astra_r4.py --jobs 4` → **24 of 24 noticed**.

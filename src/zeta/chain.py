@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from zeta.cases import strict_json
-from zeta.keys import RECEIPT_DOMAIN, Signer, Signers, valid
+from zeta.keys import RECEIPT_DOMAIN, Signer, Signers, person, valid
 from zeta.plugins import Finding
 from zeta.receipt import RECEIPT_SCHEMA_VERSION
 from zeta.registry import ReviewError
@@ -79,8 +79,22 @@ def _authentic(path: Path, sig_path: Path, signers: Signers) -> tuple[list[Findi
 
 def _review_in(receipt: dict[str, Any]) -> dict[str, Any]:
     """The one successful review that the build checked, or nothing."""
-    reviews = [p for p in receipt.get("plugins", []) if isinstance(p, dict) and p.get("name") == "human-review" and p.get("status") == "PASS"]
-    return reviews[0].get("details", {}) if len(reviews) == 1 else {}
+    plugins = receipt.get("plugins", [])
+    if not isinstance(plugins, list) or not all(isinstance(p, dict) for p in plugins):
+        raise ReviewError("Invalid receipt plugins")
+    reviews = [p for p in plugins if p.get("name") == "human-review"]
+    if len(reviews) != 1 or reviews[0].get("status") != "PASS":
+        return {}
+    review = reviews[0].get("details")
+    if not isinstance(review, dict) or not isinstance(review.get("reviewers"), list):
+        raise ReviewError("Invalid receipt review details")
+    for r in review["reviewers"]:
+        if (not isinstance(r, dict) or not isinstance(r.get("name"), str) or not person(r["name"])
+                or not isinstance(r.get("complete"), bool) or not isinstance(r.get("sessions"), list)
+                or not r["sessions"] or not all(isinstance(s, str) and len(s) == 64 and
+                    all(c in "0123456789abcdef" for c in s) for s in r["sessions"])):
+            raise ReviewError("Invalid receipt reviewer or session list")
+    return review
 
 
 def _answers_in(review: dict[str, Any]) -> dict[str, str]:
@@ -106,13 +120,15 @@ def verify_receipt(receipt_path: Path, sig_path: Path, signers: Signers, files: 
         if actual != receipt.get(f"{label}_sha256"):
             fail("RECEIPT_FILE_MISMATCH", f"{label}: {path.name} is not the file the receipt is about")
     review = _review_in(receipt)
-    complete = [r for r in review.get("reviewers", []) if r.get("complete") is True]
+    complete = {person(r["name"]): r["name"] for r in review.get("reviewers", []) if r["complete"]}
     if not review:
         fail("RECEIPT_NOT_REVIEWED", "The build did not check a review of the contract")
     elif review.get("signers_sha256") != signers.sha256:
         fail("RECEIPT_NOT_REVIEWED", "The review was checked against another signers file, or without one")
-    elif review.get("contract_sha256") != receipt.get("contract_sha256"):
+    elif not isinstance(review.get("contract_sha256"), str) or review["contract_sha256"] != receipt.get("contract_sha256"):
         fail("RECEIPT_NOT_REVIEWED", "The review is about another contract")
+    elif complete.keys() - signers.auditors.keys():
+        fail("RECEIPT_NOT_REVIEWED", "A complete reviewer is not a listed auditor")
     elif len(complete) < signers.min_reviewers:
         fail("RECEIPT_NOT_REVIEWED", f"{len(complete)} complete review(s), {signers.min_reviewers} required")
     if record is not None:
@@ -129,4 +145,4 @@ def verify_receipt(receipt_path: Path, sig_path: Path, signers: Signers, files: 
             people = ", ".join(sorted({remembered[digest] for digest in missing}))
             fail("RECEIPT_ROLLBACK", f"{len(missing)} signed session(s) of answers by {people} were there in {after.name} and are gone. This may be an older contract")
     return findings, {"builder": builder, "target": receipt.get("target"), "contract_sha256": receipt.get("contract_sha256"),
-                      "artifact_sha256": receipt.get("artifact_sha256"), "reviewers": [r.get("name") for r in complete]}
+                      "artifact_sha256": receipt.get("artifact_sha256"), "reviewers": list(complete.values())}

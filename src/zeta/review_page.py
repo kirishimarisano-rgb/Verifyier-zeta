@@ -20,6 +20,7 @@ import base64
 import hashlib
 import html
 import json
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
@@ -182,6 +183,4 @@ def render(program: Program, deck: Deck, *, title: str, reviewer: str = "", word
     embedded = json.dumps(data, ensure_ascii=False).replace("<", "\\u003c").replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
     parts = {"@@HASH@@": base64.b64encode(hashlib.sha256(script.encode("utf-8")).digest()).decode(), "@@TITLE@@": html.escape(title),
              "@@SCRIPT@@": script, "@@DATA@@": embedded}
-    for mark, text in parts.items():  # the data comes last, so nothing in it is ever taken for a mark
-        page = page.replace(mark, text, 1)
-    return page
+    return re.sub("|".join(parts), lambda match: parts[match.group()], page)

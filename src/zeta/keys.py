@@ -88,9 +88,20 @@ def valid(public: str, signature: str, domain: bytes, data: bytes) -> bool:
     return True
 
 
+def _invisible(c: str) -> bool:
+    # Default-ignorable characters outside Cf, plus blank cells and controls.
+    n = ord(c)
+    return (unicodedata.category(c) in {"Cf", "Cc", "Cs"}
+            or n in {0x034F, 0x2800, 0x3164, 0xFFA0}
+            or 0x115F <= n <= 0x1160 or 0x17B4 <= n <= 0x17B5
+            or 0x180B <= n <= 0x180F or 0xFE00 <= n <= 0xFE0F
+            or 0x2060 <= n <= 0x206F or 0xFFF0 <= n <= 0xFFF8
+            or 0xE0000 <= n <= 0xE0FFF)
+
+
 def person(name: str) -> str:
     """Names that look alike to a reader are the same name: one person must not count twice because of another keyboard."""
-    visible = "".join(c for c in unicodedata.normalize("NFKC", name) if unicodedata.category(c) != "Cf")
+    visible = "".join(c for c in unicodedata.normalize("NFKC", name) if not _invisible(c))
     return " ".join(unicodedata.normalize("NFKC", visible.casefold()).split())
 
 

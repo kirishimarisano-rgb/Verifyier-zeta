@@ -122,8 +122,7 @@ def _compare(explorer: Explorer, a: ContractModel, b: ContractModel, result: Com
     inputs, post = a.typed(a.inputs), a.outcome("post")
     both = inputs + a.typed(post)
 
-    def look(side: str, clause: Expr, variables: Typed, claims: list[z3.BoolRef]) -> None:
-        with_outcome = len(variables) > len(inputs)
+    def look(side: str, clause: Expr, variables: Typed, claims: list[z3.BoolRef], *, with_outcome: bool = False) -> None:
         found: Any = None
         for s in situations:  # a situation that is on the list anyway is better than a new one
             fixed = explorer.constants(a, s.inputs)
@@ -151,11 +150,9 @@ def _compare(explorer: Explorer, a: ContractModel, b: ContractModel, result: Com
             holds = strict.clause(clause, a.inputs, a.inputs)
             look(side, clause, inputs, [*known, z3.Not(holds)])
             known.append(holds)
-        if not a.output_types:
-            continue
         known = [a.requires, b.requires, loose.ensures(post)]
         for clause in strict.fn.ensures:
             holds = strict.clause(clause, {**a.inputs, **post}, a.inputs)
-            look(side, clause, both, [*known, z3.Not(holds)])
+            look(side, clause, both, [*known, z3.Not(holds)], with_outcome=True)
             known.append(holds)
     result.situations += situations

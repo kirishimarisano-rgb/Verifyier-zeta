@@ -65,8 +65,10 @@ def proved_name(fn_name: str) -> str:
 class _MachineInts(Z3TypeRegistry):
     """`int` values as they exist in generated Rust. Every stored one is an i64, and no Vec whose elements need memory is longer than that."""
 
-    def type_bounds(self, val: z3.ExprRef, t: TypeNode, *, include_array_quantifier: bool = True) -> list[z3.BoolRef]:
-        bounds = super().type_bounds(val, t, include_array_quantifier=include_array_quantifier)
+    def type_bounds(self, val: z3.ExprRef, t: TypeNode, *, include_array_quantifier: bool = True, stored: bool = False) -> list[z3.BoolRef]:
+        bounds = super().type_bounds(val, t, include_array_quantifier=include_array_quantifier, stored=stored)
+        if not stored:
+            return bounds
         if isinstance(t, PrimitiveType) and t.name == "int":
             return [val >= _LO, val <= _HI]
         if isinstance(t, ArrayType) and not takes_no_memory(t.elem, self.structs):
@@ -93,7 +95,8 @@ class _Fits(_Collector):
 
     def _eval_exec_expr(self, expr: Expr, state: SymState, extra_conds: Optional[list[z3.BoolRef]] = None) -> z3.ExprRef:
         value = super()._eval_exec_expr(expr, state, extra_conds)
-        arithmetic = isinstance(expr, BinOp) and expr.op in ("+", "-", "*", "/") or isinstance(expr, UnaryOp) and expr.op == "-"
+        arithmetic = isinstance(expr, BinOp) and expr.op in ("+", "-", "*", "/") or (
+            isinstance(expr, UnaryOp) and expr.op == "-" and RustCodegen._literal_value(expr) is None)
         if arithmetic and _is_int(expr) or isinstance(expr, CastExpr) and isinstance(expr.target_type, PrimitiveType) and expr.target_type.name == "int":
             self._add_obligation(_FITS, "fits into 64 bits", expr.span, z3.And(value >= _LO, value <= _HI), state, extra_conds)
             self.owner[id(self._obligations[-1])] = id(expr)
@@ -190,6 +193,9 @@ class ProvedRustCodegen(RustCodegen):
                 if name != "int" or id(expr) in self.fits:
                     self.count["int operations" if name == "int" else "fixed-width operations"] += 1
                     return self._arithmetic(expr.op, self._emit_expr(expr.left), self._emit_expr(expr.right), "i64" if name == "int" else name)
+            if isinstance(expr, UnaryOp) and expr.op == "-" and id(expr) in self.fits:
+                self.count["int operations"] += 1
+                return self._arithmetic("-", "0i64", self._emit_expr(expr.operand), "i64")
             if isinstance(expr, CastExpr) and id(expr) in self.fits:
                 self.count["int operations"] += 1
                 return f"(({self._emit_expr(expr.expr)}) as {self._rs_type(expr.target_type)})"

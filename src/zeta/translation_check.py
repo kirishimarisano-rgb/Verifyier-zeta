@@ -308,12 +308,13 @@ def plan(fn: FnDecl, name: str, guard: Optional[str], proved: Optional[str], tar
             yield Call(fn, guard, styles[0], "refusal", refused)
 
 
-def _fits_rust(value: Any) -> bool:
-    if isinstance(value, dict):
-        return all(map(_fits_rust, value.values()))
-    if isinstance(value, list):
-        return all(map(_fits_rust, value))
-    return -(2**63) <= value < 2**64
+def _fits_rust(value: Any, t: TypeNode, structs: dict[str, StructDecl]) -> bool:
+    """The sampler already checks fixed-width types. Only mathematical int narrows in Rust."""
+    if isinstance(t, StructType):
+        return all(_fits_rust(value[f.name], f.type_ann, structs) for f in structs[t.name].fields)
+    if isinstance(t, ArrayType):
+        return all(_fits_rust(v, t.elem, structs) for v in value)
+    return not isinstance(t, PrimitiveType) or t.name != "int" or -(2**63) <= value < 2**63
 
 
 @dataclass
@@ -341,13 +342,15 @@ def prepare(program: Program, target: str, guards: dict[str, str], cases: Option
     report: dict[str, Any] = {}
     total = hashlib.sha256()
     for i, fn in enumerate(functions):
-        found = sampler.samples(fn, INPUTS_PER_FUNCTION, budget.share(len(functions) - i), known.get(fn.name))
+        def representable(inputs: Env) -> bool:
+            return all(_fits_rust(inputs[p.name], p.type_ann, sampler.structs) for p in fn.params)
+
+        found = sampler.samples(fn, INPUTS_PER_FUNCTION, budget.share(len(functions) - i), known.get(fn.name),
+                                representable=representable if target == "rust" else None)
         for inputs, fault in found.faults[:1]:
             trial.findings.append(Finding("ERROR", "PROOF_CONTRADICTED", f"'{fn.name}' breaks a rule that was proved ({fault.rule}): {fault}",
                                           fn.name, fault.line or fn.span.line, evidence=inputs))
         accepted, refused = found.accepted, found.refused
-        if target == "rust":  # `int` parameters are 64 bits wide there
-            accepted, refused = [s for s in accepted if _fits_rust(s.inputs)], [e for e in refused if _fits_rust(e)]
         if not accepted:
             trial.findings.append(Finding("ERROR", "TRANSLATION_NOT_TESTED", f"No input for '{fn.name}' could be found and evaluated",
                                           fn.name, fn.span.line, fn.span.col))

@@ -751,8 +751,19 @@ def _disagreements(explorer: Explorer, opinions: list[Opinion]) -> list[Finding]
     said: dict[str, list[tuple[str, Given]]] = {}
     for opinion in opinions:
         for given in opinion.standing.given:
-            if isinstance(given.question, (Matters, Changes, Decides)):
-                continue  # for inputs that are only copied both answers are right, and any other difference contradicts the contract
+            q, answer = given.question, given.answer
+            if isinstance(q, (Matters, Changes, Decides)) and answer is not None:
+                # A later deck may ask only a subset. Compare the shared paths separately.
+                for path in q.paths:
+                    if isinstance(q, Matters) and q.function in explorer.models:
+                        seen = explorer.influence.mentions(q.function)
+                        if path in seen.copied and path not in seen.ensures:
+                            continue
+                    part = replace(q, paths=[path])
+                    fields = {k: getattr(answer, k) & {path} for k in ("matters", "limited", "changes", "decides")}
+                    item = Given(question_id(part), part, replace(answer, **fields), given.note)
+                    said.setdefault(item.id, []).append((opinion.standing.name, item))
+                continue
             said.setdefault(given.id, []).append((opinion.standing.name, given))
     findings = []
     for entries in said.values():

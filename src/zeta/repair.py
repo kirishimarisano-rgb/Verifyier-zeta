@@ -50,15 +50,15 @@ from zeta.contract_diff import Comparison, _compare
 from zeta.edges import Edges
 from zeta.influence import RESULT
 from zeta.interp import Env, Undecided
-from zeta.lexer import _normalize, tokenize
+from zeta.lexer import LexError, _normalize, tokenize
 from zeta.mutate import Mutant, _edits, _finish, _output_gaps, _Scope, _type_of, amount_mutants, contract_items, edit_mutants, gap_mutants, inner_gap_mutants, leaves, walk
-from zeta.parser import parse_source
+from zeta.parser import ParseError, parse_source
 from zeta.registry import ReviewError
 from zeta.review import Given, Record, contract_sha256, fits, opinion_of, question_id, says, standing
 from zeta.scenes import (
     Answer, Choice, Contract, Explorer, Fact, Limit, Path, Question, Span, affected, facts_of, get, numbers, put, scalar_paths, type_range,
 )
-from zeta.typecheck import typecheck_program
+from zeta.typecheck import TypeCheckError, typecheck_program
 
 MAX_CHANGES = 3
 _BEAM = 6
@@ -533,14 +533,14 @@ def propose(program: Program, record: Record, *, limit_s: float = 120.0, most: i
 # ---------------------------------------------------------------------------
 
 
-def _places(text: str) -> tuple[dict[tuple[str, str, Optional[int]], tuple[int, int]], dict[tuple[str, str], int], dict[str, int]]:
-    """Where each clause stands: (fn, part, index) -> (start, end); the end of each block; the end of each fn's header."""
+def _places(text: str) -> tuple[dict[tuple[str, str, Optional[int]], tuple[int, int]], dict[tuple[str, str], tuple[int, int]], dict[str, int]]:
+    """Where each clause stands: (fn, part, index) -> (start, end); the first keyword and last closing brace of each part; the end of each fn's header."""
     starts = [0]
     for line in text.split("\n"):
         starts.append(starts[-1] + len(line) + 1)
     tokens = [(t.kind, starts[t.line - 1] + t.col - 1, t.value) for t in tokenize(text)]
     clauses: dict[tuple[str, str, Optional[int]], tuple[int, int]] = {}
-    blocks: dict[tuple[str, str], int] = {}
+    blocks: dict[tuple[str, str], tuple[int, int]] = {}
     headers: dict[str, int] = {}
     i = 0
 
@@ -571,7 +571,8 @@ def _places(text: str) -> tuple[dict[tuple[str, str, Optional[int]], tuple[int, 
                         count[part] += 1
                     first = k + 1
                 k = closing(k) + 1 if k < end and tokens[k][0] in ("LBRACE", "LPAREN", "LBRACKET") else k + 1
-            blocks[name, part] = tokens[end][1]
+            start = blocks[name, part][0] if (name, part) in blocks else tokens[i][1]
+            blocks[name, part] = (start, tokens[end][1])
             i = end + 1
         headers[name] = tokens[i][1]
         if tokens[i][0] == "LBRACE":
@@ -591,7 +592,8 @@ def rewrite(text: str, repair: Repair) -> str:
     for change in repair.changes:
         clauses, blocks, headers = _places(text)
         if change.position == -1:
-            if (at := blocks.get((change.owner, change.part))) is not None:
+            if (block := blocks.get((change.owner, change.part))) is not None:
+                at = block[1]
                 before = text[:at].rstrip()
                 gap = "" if before.endswith(("{", ";", ",")) else ";"
                 line = before.rsplit("\n", 1)[-1]
@@ -600,13 +602,16 @@ def rewrite(text: str, repair: Repair) -> str:
             else:
                 at = headers[change.owner]
                 if change.part == "requires" and (change.owner, "ensures") in blocks:
-                    at = text.rindex("ensures", 0, blocks[change.owner, "ensures"])
+                    at = blocks[change.owner, "ensures"][0]
                 text = f"{text[:at].rstrip()}\n    {change.part} {{ {change.after}; }}\n    {text[at:]}"
         else:
             start, end = clauses[change.owner, change.part, change.position]
             text = f"{text[:start]}{change.after}{' ' if change.position is None else ''}{text[end:]}"
-    program = parse_source(text)
-    typecheck_program(program)
+    try:
+        program = parse_source(text)
+        typecheck_program(program)
+    except (LexError, ParseError, TypeCheckError) as exc:
+        raise ReviewError(f"Invalid repair proposal: {exc}") from exc
     if contract_sha256(program) != contract_sha256(Program(repair.items)):
         raise ReviewError("The proposal could not be written into the file; apply it by hand")
     return text

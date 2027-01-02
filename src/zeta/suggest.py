@@ -53,9 +53,9 @@ from zeta.ast_nodes import (
     types_equal,
 )
 from zeta.interp import EvalError, Fault, Undecided
-from zeta.lexer import _normalize, tokenize
+from zeta.lexer import LexError, _normalize, tokenize
 from zeta.mutate import leaves, replace_at, walk
-from zeta.parser import parse_source
+from zeta.parser import ParseError, Parser, parse_source
 from zeta.plugins import Budget
 from zeta.pretty import format_expr
 from zeta.review import contract_sha256
@@ -595,15 +595,19 @@ def insert(text: str, hints: Suggestions) -> str:
     for loop in sorted(hints.loops, key=lambda h: -h.line):
         i = next(i for i, t in enumerate(tokens) if t.kind == "WHILE" and t.line == loop.line)
         indent = lines[loop.line - 1][:len(lines[loop.line - 1]) - len(lines[loop.line - 1].lstrip())]
-        depth = 0
-        while depth or tokens[i].kind not in ("LBRACE", "INVARIANT", "DECREASES"):
-            depth += {"LPAREN": 1, "LBRACKET": 1, "RPAREN": -1, "RBRACKET": -1}.get(tokens[i].kind, 0)
-            i += 1
+        parser = Parser(tokens)
+        parser.pos = i + 1
+        parser.parse_expr(allow_struct_lit=False)
+        i = parser.pos
         at = starts[tokens[i].line - 1] + tokens[i].col - 1
         new = [f"invariant {{ {'; '.join(loop.invariants)}; }}"] if loop.invariants else []
         new += [f"decreases {{ {loop.decreases} }}"] if loop.decreases else []
         text = f"{text[:at].rstrip()}\n" + "".join(f"{indent}    {line}\n" for line in new) + f"{indent}{'    ' if tokens[i].kind != 'LBRACE' else ''}{text[at:]}"
-    program = parse_source(text)
+    try:
+        program = parse_source(text)
+        typecheck_program(program)
+    except (LexError, ParseError, TypeCheckError) as exc:
+        raise SuggestionError(f"Invalid suggested program: {exc}") from exc
     if contract_sha256(program) != contract or not verify_program(program).passed:
         raise SuggestionError("The suggestions could not be written into the file; insert them by hand")
     return text

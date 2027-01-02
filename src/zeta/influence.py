@@ -345,7 +345,8 @@ class Influence:
             return _not(self.decides(function, path, output))
         ways = [lambda: self.decides(function, path, output)]
         if path in seen.ensures:
-            ways += [lambda i=i: self.exists(i, function, path) for i, clause in enumerate(model.fn.ensures) if _only_about(clause, model.fn, output)]
+            ways += [lambda i=i: self._exists(model, *self.pairs(model, path, i, valid_only=True))
+                     for i, clause in enumerate(model.fn.ensures) if _only_about(clause, model.fn, output)]
         if path in seen.requires:
             ways.append(lambda: _not(self.exists("both", function, path)))
         return _any(way() for way in ways)
@@ -381,12 +382,12 @@ class Influence:
             apart = z3.And(apart, length(one) == length(two))
         return leaf, two, model.replace(model.inputs, leaf, two), [*model.typed(model.inputs), (two, t)], apart
 
-    def pairs(self, model: ContractModel, path: Path, what: str | int) -> tuple[Typed, list[z3.BoolRef]]:
+    def pairs(self, model: ContractModel, path: Path, what: str | int, *, valid_only: bool = False) -> tuple[Typed, list[z3.BoolRef]]:
         """Pairs of situations that differ only at `path`, as variables and claims.
 
         "both": both are acceptable. "valid": only one is. "outcome": both are, but something may come out in the first
         one that may not in the second, and this is still so if the two values are exchanged in what comes out.
-        Otherwise the input only keeps its value. A number: the same for this ensures clause alone, in any situations.
+        Otherwise the input only keeps its value. A number: the same for this ensures clause alone. Decides requires both inputs to be valid.
         """
         reg = self.explorer.reg
         leaf, two, changed, both, apart = self._twins(model, path)
@@ -403,7 +404,7 @@ class Influence:
 
         post = model.outcome("y")
         variables, claims = [*both, *model.typed(post)], [apart, permits(post, model.inputs), z3.Not(permits(post, changed))]
-        if what == "outcome":
+        if what == "outcome" or valid_only:
             claims += [model.requires, accepted]
         if path[0] in post:
             other = model.outcome("z")

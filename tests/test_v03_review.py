@@ -288,7 +288,7 @@ def test_a_question_that_is_not_borderline_does_not_count():
 def test_no_limit_means_as_far_as_the_system_can_store_it():
     program = load("fn f(x: i64, y: i64) -> bool ensures { result == (x + 5 >= y && x <= 9223372036854775000 && y >= 3); };")
     asked, explorer = deck(program), Explorer(contract_items(program))
-    for low, high, good in ((-2, None, True), (-2, 9223372036854775000, True), (-2, 10**14, False), (None, None, False), (-1, None, False)):
+    for low, high, good in ((-2, None, False), (-2, 9223372036854775000, True), (-2, 10**14, False), (None, None, False), (-1, None, False)):
         x = next(q for q in asked.questions if isinstance(q, Span) and q.path == ("x",) and q.inputs)
         said = [(q, Answer(True, low=low, high=high) if q is x else explorer.reply(q)) for q in asked.questions]
         assert x.inputs == {"x": -2, "y": 3}

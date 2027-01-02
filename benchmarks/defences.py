@@ -22,6 +22,32 @@ ROOT = Path(__file__).resolve().parent.parent
 
 # test file: [(what is removed, source file, before, after)]
 DEFENCES: dict[str, list[tuple[str, str, str, str]]] = {
+    "astra_r4": [
+        ("a case for which the answer is no", "edges.py", "                           and self.claims(f.says, get(f.inputs, path), f.of) and (", "                           and ("),
+        ("only what is weaker is tried first", "instances.py", "        return e if not any(z3.is_quantifier(p) for p in _parts([e])) else z3.BoolVal(True)", "        return e if not any(z3.is_quantifier(p) for p in _parts([e])) else z3.BoolVal(False)"),
+        ("which result somebody confirmed", "edges.py", "    return result is True if aim is None else result == aim and not isinstance(result, bool)", "    return result is not None"),
+        ("which result was asked about", "edges.py", "f.function == function and f.path == path and f.aim == aim and f.inputs and", "f.function == function and f.path == path and f.inputs and"),
+        ("a doubt about borderline cases", "edges.py", "                if never is None:\n                    raise Undecided(f\"Z3 cannot tell whether {function} can only just", "                if never is None:\n                    break\n                    raise Undecided(f\"Z3 cannot tell whether {function} can only just"),
+        ("Rust input widths", "translation_check.py", "or -(2**63) <= value < 2**63", "or -(2**63) <= value < 2**64"),
+        ('mathematical binders', 'verifier.py', 'reg.type_bounds(qv, btype, stored=False)', 'reg.type_bounds(qv, btype, stored=True)'),
+        ('void promises', 'contract_diff.py', '        known = [a.requires, b.requires, loose.ensures(post)]', '        if not a.output_types:\n            continue\n        known = [a.requires, b.requires, loose.ensures(post)]'),
+        ('explicit span caps', 'scenes.py', 'return own if self._last_storable(question, up) == own else None', 'return own'),
+        ('invisible reviewer characters', 'keys.py', 'if not _invisible(c)', 'if unicodedata.category(c) != "Cf"'),
+        ('valid inputs for decisions', 'influence.py', 'path, i, valid_only=True', 'path, i, valid_only=False'),
+        ('opposite answers', 'review.py', '                for path in q.paths:\n                    if isinstance(q, Matters)', '                for path in ():\n                    if isinstance(q, Matters)'),
+        ('receipt schema', 'chain.py', 'or not isinstance(r.get("complete"), bool) or', 'or'),
+        ('distinct auditors', 'chain.py', 'len(complete) < signers.min_reviewers', 'len(review["reviewers"]) < signers.min_reviewers'),
+        ('listed auditors', 'chain.py', 'elif complete.keys() - signers.auditors.keys():', 'elif False:'),
+        ('zero proofs', 'smt2.py', 'if not report.passed:', 'if not report.passed or not collector.queries:'),
+        ('large numerals', 'smt2.py', 'except ValueError as exc:\n                raise NotPrintable("integer', 'except OverflowError as exc:\n                raise NotPrintable("integer'),
+        ('condition blocks', 'suggest.py', '        parser.parse_expr(allow_struct_lit=False)', "        while tokens[parser.pos].kind != 'LBRACE':\n            parser.pos += 1"),
+        ('invalid hints', 'suggest.py', 'except (LexError, ParseError, TypeCheckError)', 'except LexError'),
+        ('contract keyword', 'repair.py', 'at = blocks[change.owner, "ensures"][0]', 'at = text.rindex("ensures", 0, blocks[change.owner, "ensures"][1])'),
+        ('invalid repairs', 'repair.py', 'except (LexError, ParseError, TypeCheckError)', 'except LexError'),
+        ('proved negation', 'proved_rust.py', 'if isinstance(expr, UnaryOp) and expr.op == "-" and id(expr) in self.fits:', 'if False:'),
+        ('single pass template', 'review_page.py', '    return re.sub("|".join(parts), lambda match: parts[match.group()], page)', '    for mark, text in parts.items():\n        page = page.replace(mark, text, 1)\n    return page'),
+        ('keyword timeout', 'auditor.py', 'if "timeout" in kwargs:', 'if False:'),
+    ],
     "review": [
         ("a contradicting answer blocks", "review.py", "False: result.against, None: result.unclear}", "False: result.usable, None: result.unclear}"),
         ("an answer that cannot be compared blocks", "review.py", "None: result.unclear}", "None: result.usable}"),
@@ -37,7 +63,6 @@ DEFENCES: dict[str, list[tuple[str, str, str, str]]] = {
         ("a contract that may have no meaning", "review.py", "    if (undefined := explorer._undefined(explorer.models)) is not False:", "    if undefined := explorer._undefined(explorer.models):"),
         ("the questions about borderline cases", "review.py", " for q, _ in explorer.edges.missing(name, facts)]", " for q, _ in []]"),
         ("a case that is not borderline", "edges.py", "and f.inputs and limits[i] <= self.met(function, f.inputs, aim)\n", "and f.inputs\n"),
-        ("a case for which the answer is no", "edges.py", "                           and self.claims(f.says, get(f.inputs, path), f.of) and (", "                           and ("),
         ("ranges that were judged for a few codes only", "edges.py", "f.of) and (f.of is None if values is None else set(values) <= set(f.of or ()))", "f.of) and True"),
         ("rules that are too strict", "edges.py", "            if self._alone(function, path) and not any(", "            if False and not any("),
         ("one person, two answers", "review.py", "        if len(said) > 1:", "        if False:"),
@@ -66,9 +91,7 @@ DEFENCES: dict[str, list[tuple[str, str, str, str]]] = {
         ("a question with a situation stands alone", "review_page.js", "const free = q => q.kind === \"span\" && !Object.keys(q.inputs).length;", "const free = q => q.kind === \"span\";"),
         ("results that are codes", "edges.py", "            self._aims[function] = [None] if answers_yes(model) else [v for v in codes if v != spare]", "            self._aims[function] = [None] if answers_yes(model) else []"),
         ("all results but one", "edges.py", "else [v for v in codes if v != spare]", "else [v for v in codes if v != spare][:1]"),
-        ("which result was asked about", "edges.py", "f.function == function and f.path == path and f.aim == aim and f.inputs and", "f.function == function and f.path == path and f.inputs and"),
         ("which result was asked about, whatever the rest is", "edges.py", "and f.path == path and f.aim == aim and not f.inputs\n", "and f.path == path and not f.inputs\n"),
-        ("which result somebody confirmed", "edges.py", "    return result is True if aim is None else result == aim and not isinstance(result, bool)", "    return result is not None"),
         ("a doubt about the results", "edges.py", "                    raise Undecided(f\"Z3 cannot tell which results {function} can have\")", "                    return []"),
         ("an index is no code", "mutate.py", "                    return False\n                compared = True", "                    pass\n                compared = True"),
         ("the result is part of the question", "scenes.py", "                **({} if self.aim is None else {\"result\": self.aim})}", "                }"),
@@ -113,7 +136,6 @@ DEFENCES: dict[str, list[tuple[str, str, str, str]]] = {
         ("what is refused whatever the rest is", "edges.py", "                    if refused:  # otherwise", "                    if False:  # otherwise"),
         ("what is never refused", "edges.py", "                    if refused:  # otherwise", "                    if True:  # otherwise"),
         ("the borderline case itself", "edges.py", "            if not any(met <= other for other in said):", "            if False:"),
-        ("a doubt about borderline cases", "edges.py", "                if never is None:\n                    raise Undecided(f\"Z3 cannot tell whether {function} can only just", "                if never is None:\n                    break\n                    raise Undecided(f\"Z3 cannot tell whether {function} can only just"),
     ],
     "lists": [
         ("what is in a list, apart from its length", "influence.py", "([path, (*path, _ELEMENT)] if isinstance(t, ArrayType) else [path])", "[path]"),
@@ -155,7 +177,6 @@ DEFENCES: dict[str, list[tuple[str, str, str, str]]] = {
         ("exceptions within the limits are compared", "scenes.py", "Edges.inside(x, fact.says)))", "Edges.inside(x, replace(fact.says, gaps=frozenset()))))"),
         ("exceptions have to be asked for", "review.py", '        _keys(raw, {"allowed", "low", "high", "gaps"}, set(), where)', '        _keys(raw, {"allowed", "low", "high"}, {"gaps"}, where)\n        raw.setdefault("gaps", [])'),
         ("one item alone cannot be compared", "review_page.js", "[p.join(\".\")]]) && !lonely(q, a);", "[p.join(\".\")]]);"),
-        ("only what is weaker is tried first", "instances.py", "        return e if not any(z3.is_quantifier(p) for p in _parts([e])) else z3.BoolVal(True)", "        return e if not any(z3.is_quantifier(p) for p in _parts([e])) else z3.BoolVal(False)"),
         ("an instance of another formula", "instances.py", "            done[key] = e, _without(e, depth)\n", "            done[key] = None, _without(e, depth)\n"),
         ("proofs without luck", "scenes.py", "        if self._grounded(variables, claims):\n            return True\n", ""),
         ("the limit is work and not time", "instances.py", '    solver.set("rlimit", ms * _WORK_PER_MS)\n', ""),
@@ -179,7 +200,7 @@ DEFENCES: dict[str, list[tuple[str, str, str, str]]] = {
         ("files that are not the ones in the receipt", "chain.py", '        if actual != receipt.get(f"{label}_sha256"):', "        if False:"),
         ("a build without a review", "chain.py", "    if not review:\n", "    if False:\n"),
         ("a review checked with other signers", "chain.py", '    elif review.get("signers_sha256") != signers.sha256:', "    elif False:"),
-        ("a review of another contract", "chain.py", '    elif review.get("contract_sha256") != receipt.get("contract_sha256"):', "    elif False:"),
+        ("a review of another contract", "chain.py", '    elif not isinstance(review.get("contract_sha256"), str) or review["contract_sha256"] != receipt.get("contract_sha256"):', "    elif False:"),
         ("too few reviewers in the receipt", "chain.py", "    elif len(complete) < signers.min_reviewers:", "    elif False:"),
         ("answers that are not the ones in the receipt", "chain.py", '        if record.sha256 != review.get("record_sha256"):', "        if False:"),
         ("going back to an old contract", "chain.py", "        if missing := remembered.keys() - _answers_in(review).keys():", "        if missing := set():"),
@@ -196,7 +217,7 @@ DEFENCES: dict[str, list[tuple[str, str, str, str]]] = {
         ("only unsat, sat and unknown are answers", "cross_check.py", '            if reply["answer"] not in ("unsat", "sat", "unknown"):', "            if False:"),
         ("a missing solver", "cross_check.py", '        return PluginOutput([Finding("ERROR", "CROSS_CHECK_UNAVAILABLE", str(exc))], details)', "        return PluginOutput([], details)"),
         ("only the complete question can be refuted", "smt_worker.py", '(answer == "sat" and i == last)', 'answer == "sat"'),
-        ("a program that never reached the proofs", "smt2.py", "    if not report.passed or not collector.queries:", "    if False:"),
+        ("a program that never reached the proofs", "smt2.py", "    if not report.passed:", "    if False:"),
         ("operators outside the list", "smt2.py", '            raise NotPrintable(f"operator {e.decl().name()}")', '            name = "true"'),
     ],
     "translation": [
@@ -260,7 +281,8 @@ def main() -> int:
     if args.folder:
         args.folder = args.folder.resolve()
         args.folder.mkdir(parents=True, exist_ok=True)
-    work = [(test, *entry) for test, entries in DEFENCES.items() for entry in entries if args.only in f"{test} {entry[0]}"]
+    work = [(test, *entry) for test, entries in DEFENCES.items() for entry in entries
+            if args.only in f"{test} {entry[0]}" or args.only == f"test_v03_{test}.py"]
     controls = [(test, "", "__init__.py", "", "") for test in dict.fromkeys(w[0] for w in work)]
     for _, what, file, before, _ in work:
         if (count := (ROOT / "src/zeta" / file).read_text(encoding="utf-8").count(before)) != 1:

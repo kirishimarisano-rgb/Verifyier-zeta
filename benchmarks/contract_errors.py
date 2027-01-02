@@ -39,6 +39,7 @@ import multiprocessing
 import os
 import random
 import sys
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -355,9 +356,34 @@ def _child(job: Any, pipe: Any) -> None:
     pipe.send(examine(job))
 
 
+def _child_file(job: Any, path: Path) -> None:
+    path.write_text(json.dumps(examine(job)), encoding="utf-8")
+
+
+def _without_pipe(job: Any, limit_s: int) -> dict[str, Any]:
+    """Restricted Windows sessions can start processes but deny named pipes."""
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / "result.json"
+        process = multiprocessing.Process(target=_child_file, args=(job, path), daemon=True)
+        process.start()
+        try:
+            process.join(limit_s)
+            if process.exitcode == 0:
+                return json.loads(path.read_text(encoding="utf-8"))
+            reason = "timeout" if process.exitcode is None else f"crashed with exit code {process.exitcode}"
+        finally:
+            if process.is_alive():
+                process.kill()
+                process.join()
+        return {"example": job[0], "set": job[1], "error": job[2], "relation": "unknown", "failed": reason, "seconds": limit_s}
+
+
 def isolated(job: tuple[str, str, str, list[Item], frozenset[str]], limit_s: int = 1200) -> dict[str, Any]:
     """One process per contract: a crash or a hang inside a solver must not take other results with it."""
-    receive, send = multiprocessing.Pipe(duplex=False)
+    try:
+        receive, send = multiprocessing.Pipe(duplex=False)
+    except PermissionError:
+        return _without_pipe(job, limit_s)
     process = multiprocessing.Process(target=_child, args=(job, send), daemon=True)
     process.start()
     send.close()

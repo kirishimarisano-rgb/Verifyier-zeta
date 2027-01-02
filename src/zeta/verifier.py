@@ -202,7 +202,7 @@ class Z3TypeRegistry:
             return sinfo.ctor(*[self.default_value(f.type_ann) for f in sinfo.decl.fields])
         raise TypeError(f"Unsupported type for default value: {t!r}")
 
-    def type_bounds(self, val: z3.ExprRef, t: TypeNode, *, include_array_quantifier: bool = True) -> list[z3.BoolRef]:
+    def type_bounds(self, val: z3.ExprRef, t: TypeNode, *, include_array_quantifier: bool = True, stored: bool = False) -> list[z3.BoolRef]:
         if isinstance(t, PrimitiveType):
             if t.name in INT_BOUNDS:
                 lo, hi = INT_BOUNDS[t.name]
@@ -215,7 +215,7 @@ class Z3TypeRegistry:
             if include_array_quantifier:
                 k = z3.Int(self.fresh_name("_k"))
                 sel = z3.Select(info.data_acc(val), k)
-                elem_bounds = self.type_bounds(sel, t.elem, include_array_quantifier=False)
+                elem_bounds = self.type_bounds(sel, t.elem, stored=stored, include_array_quantifier=False)
                 if elem_bounds:
                     constraints.append(
                         z3.ForAll(
@@ -233,7 +233,7 @@ class Z3TypeRegistry:
                     self.type_bounds(
                         sinfo.accessors[f.name](val),
                         f.type_ann,
-                        include_array_quantifier=include_array_quantifier,
+                        include_array_quantifier=include_array_quantifier, stored=stored,
                     )
                 )
             return constraints
@@ -528,7 +528,8 @@ def eval_spec_expr(
         for bname, btype in expr.binders:
             qv = reg.fresh_const(reg.fresh_name(f"q_{bname}"), btype)
             q_vars.append(qv)
-            q_bounds.extend(reg.type_bounds(qv, btype))
+            # A binder ranges over mathematical values even in a machine-storage proof.
+            q_bounds.extend(reg.type_bounds(qv, btype, stored=False))
             q_env[bname] = qv
             q_old[bname] = qv
             q_types[bname] = btype
@@ -802,10 +803,11 @@ class Verifier:
             types[p.name] = p.type_ann
             tracked[p.name] = (zv, p.type_ann)
             # Keep quantifier-free bounds in base path_conds; defer Array<T> quantified element bounds to Stage 2
-            path_conds.extend(self.reg.type_bounds(zv, p.type_ann, include_array_quantifier=False))
-            full_b = self.reg.type_bounds(zv, p.type_ann, include_array_quantifier=True)
-            qf_b_len = len(self.reg.type_bounds(zv, p.type_ann, include_array_quantifier=False))
-            if len(full_b) > qf_b_len:
+            stored = isinstance(fn, FnDecl)
+            qf_b = self.reg.type_bounds(zv, p.type_ann, stored=stored, include_array_quantifier=False)
+            path_conds.extend(qf_b)
+            full_b = self.reg.type_bounds(zv, p.type_ann, stored=stored, include_array_quantifier=True)
+            if len(full_b) > len(qf_b):
                 self._array_elem_axioms.extend(full_b)
 
         self._old_env = dict(env)
@@ -1210,9 +1212,9 @@ class Verifier:
                 fresh = self.reg.fresh_const(self.reg.fresh_name(f"{v}_{suffix}"), st.types[v])
                 st.env[v] = fresh
                 st.tracked[v] = (fresh, st.types[v])
-                qf_b = self.reg.type_bounds(fresh, st.types[v], include_array_quantifier=False)
+                qf_b = self.reg.type_bounds(fresh, st.types[v], stored=True, include_array_quantifier=False)
                 st.path_conds.extend(qf_b)
-                full_b = self.reg.type_bounds(fresh, st.types[v], include_array_quantifier=True)
+                full_b = self.reg.type_bounds(fresh, st.types[v], stored=True, include_array_quantifier=True)
                 if len(full_b) > len(qf_b):
                     self._array_elem_axioms.extend(full_b)
         return st
@@ -1454,7 +1456,7 @@ class Verifier:
             )
             elem = z3.Select(info.data_acc(arr_val), idx_val)
             # Explicitly propagate element bounds under valid index for fast Z3 reasoning
-            eb = self.reg.type_bounds(elem, arr_t.elem, include_array_quantifier=False)
+            eb = self.reg.type_bounds(elem, arr_t.elem, stored=True, include_array_quantifier=False)
             if eb:
                 state.path_conds.append(z3.Implies(z3.And(idx_val >= 0, idx_val < arr_len), z3.And(*eb)))
             return elem
@@ -1520,7 +1522,7 @@ class Verifier:
                         callee_post_env[param.name] = new_v
                         state.env[arg_expr.name] = new_v
                         state.tracked[arg_expr.name] = (new_v, param.type_ann)
-                        state.path_conds.extend(self.reg.type_bounds(new_v, param.type_ann))
+                        state.path_conds.extend(self.reg.type_bounds(new_v, param.type_ann, stored=True))
 
                 is_void = isinstance(callee.return_type, PrimitiveType) and callee.return_type.name == "void"
                 if is_void:
@@ -1529,7 +1531,7 @@ class Verifier:
                     ret_sym = self.reg.fresh_const(self.reg.fresh_name(f"ret_{callee.name}"), callee.return_type)
                     callee_post_env["result"] = ret_sym
                     callee_types["result"] = callee.return_type
-                    state.path_conds.extend(self.reg.type_bounds(ret_sym, callee.return_type))
+                    state.path_conds.extend(self.reg.type_bounds(ret_sym, callee.return_type, stored=True))
 
                 # Assume callee postconditions
                 for ens in callee.ensures:

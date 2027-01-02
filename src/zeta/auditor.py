@@ -120,10 +120,13 @@ class _Solver(z3.Solver):
         super().__init__()
         self._limit, self._answered = 0, None
 
-    def set(self, *args: Any, **keys: Any) -> None:
-        super().set(*args, **keys)
-        if args and args[0] == "timeout":
+    def set(self, *args: Any, **kwargs: Any) -> None:
+        if "timeout" in kwargs:
+            self._limit = kwargs["timeout"]
+            args = (*args, "timeout", kwargs.pop("timeout"))
+        elif args and args[0] == "timeout":
             self._limit = args[1]
+        super().set(*args, **kwargs)
 
     def check(self, *assumptions: z3.BoolRef) -> z3.CheckSatResult:
         self._answered = None
@@ -365,7 +368,7 @@ class ContractAuditor:
 
         # Check whether ANY valid input/output pair can satisfy ensures (detect impossible postcondition)
         feas_solver = _Solver()
-        feas_solver.set("timeout", self.timeout_ms)
+        feas_solver.set(timeout=self.timeout_ms)
         for c in param_bounds:
             feas_solver.add(c)
         feas_solver.add(req_conj)
@@ -649,7 +652,7 @@ class ContractAuditor:
                 if witness is None:
                     break
                 shape, found = witness
-                pinned = z3.Solver()
+                pinned = _Solver()
                 pinned.add(*[value == found.eval(filled, model_completion=True) for value, filled in shape])
                 pinned.check()
                 model = pinned.model()
@@ -705,7 +708,7 @@ def _small_witness(
         constraints = list(constraints)
         for size in SHAPE_SIZES:
             shape = [(value, _symbolic(reg, _blank(reg, t, size), t, [])) for value, t in values]
-            solver = z3.Solver()
+            solver = _Solver()
             solver.set("timeout", max(1, timeout_ms // 10))
             solver.add(*[z3.simplify(z3.substitute(c, *shape)) for c in constraints])
             if solver.check() == z3.sat:
@@ -928,7 +931,7 @@ class _ConstantSearch:
         return [value != constant]
 
     def _describe(self, outputs: dict[str, tuple[z3.ExprRef, TypeNode]], constants: dict[str, z3.ExprRef]) -> str:
-        solver = z3.Solver()
+        solver = _Solver()
         solver.check()
         model = solver.model()
 
