@@ -1,0 +1,42 @@
+// Pay with a gift card. 0 = paid, 1 = there is no such card, 2 = the card is locked, 3 = there is not enough money on it.
+// A card without money left is taken out of the list. Nobody else's card changes.
+
+struct Card {
+    money: i64,
+    locked: bool,
+}
+
+fn pay(mut cards: Map<u64, Card>, number: u64, price: i64) -> u32
+    requires {
+        price > 0;
+        price <= 100000;
+        forall |k: u64| has_key(cards, k) ==> cards[k].money > 0 && cards[k].money <= 100000;
+    }
+    ensures {
+        result <= 3;
+        (result == 1) == !has_key(old(cards), number);
+        (result == 2) == (has_key(old(cards), number) && old(cards)[number].locked);
+        (result == 3) == (has_key(old(cards), number) && !old(cards)[number].locked && old(cards)[number].money < price);
+        result != 0 ==> cards == old(cards);
+        result == 0 ==> remove(cards, number) == remove(old(cards), number);
+        result == 0 ==> has_key(cards, number) == (old(cards)[number].money > price);
+        result == 0 && has_key(cards, number) ==> cards[number].money == old(cards)[number].money - price && !cards[number].locked;
+    }
+{
+    if !has_key(cards, number) {
+        return 1;
+    }
+    let card: Card = cards[number];
+    if card.locked {
+        return 2;
+    }
+    if card.money < price {
+        return 3;
+    }
+    if card.money == price {
+        cards = remove(cards, number);
+    } else {
+        cards[number] = Card { money: card.money - price, locked: false };
+    }
+    return 0;
+}

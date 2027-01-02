@@ -1,0 +1,63 @@
+// A blood sample in a laboratory. `false` means that the step is not allowed now, and then nothing changes.
+// Warm blood can wait 4 hours, cooled blood 72 hours. What is being tested cannot be thrown away.
+
+enum Stage { Taken, Cooled, Testing, Reported, Thrown }
+enum Step { Cool, Test, Report, Throw }
+
+struct Sample {
+    stage: Stage,
+    hours: u32,
+    tests: u32,
+}
+
+spec fn allowed(s: Sample, step: Step) -> bool {
+    match step {
+        Step::Cool => s.stage == Stage::Taken && s.hours <= 4,
+        Step::Test => s.stage == Stage::Taken && s.hours <= 4 || s.stage == Stage::Cooled && s.hours <= 72,
+        Step::Report => s.stage == Stage::Testing,
+        Step::Throw => s.stage != Stage::Testing && s.stage != Stage::Thrown,
+    }
+}
+
+spec fn after(step: Step) -> Stage {
+    match step {
+        Step::Cool => Stage::Cooled,
+        Step::Test => Stage::Testing,
+        Step::Report => Stage::Reported,
+        Step::Throw => Stage::Thrown,
+    }
+}
+
+fn handle(mut s: Sample, step: Step) -> bool
+    requires {
+        s.tests <= 1000;
+        s.hours <= 10000;
+    }
+    ensures {
+        result == allowed(old(s), step);
+        s.stage == if result { after(step) } else { old(s.stage) };
+        s.hours == old(s.hours);
+        s.tests == old(s.tests) + if result && step == Step::Test { 1 } else { 0 };
+    }
+{
+    let fresh: bool = s.stage == Stage::Taken && s.hours <= 4;
+    let fine: bool = match step {
+        Step::Cool => fresh,
+        Step::Test => fresh || s.stage == Stage::Cooled && s.hours <= 72,
+        Step::Report => s.stage == Stage::Testing,
+        Step::Throw => s.stage != Stage::Testing && s.stage != Stage::Thrown,
+    };
+    if !fine {
+        return false;
+    }
+    if step == Step::Test {
+        s.tests = s.tests + 1;
+    }
+    s.stage = match step {
+        Step::Cool => Stage::Cooled,
+        Step::Test => Stage::Testing,
+        Step::Report => Stage::Reported,
+        Step::Throw => Stage::Thrown,
+    };
+    return true;
+}

@@ -1,0 +1,43 @@
+// How often does the ferry have to cross? A car takes as much room as three people. There is room for 12, in a storm for 6.
+
+fn crossings(people: i64, cars: i64, storm: bool) -> i64
+    requires {
+        people >= 0;
+        people <= 500;
+        cars >= 0;
+        cars <= 100;
+    }
+    ensures {
+        result >= 0;
+        !storm ==> result * 12 >= people + cars * 3;
+        !storm ==> (result - 1) * 12 < people + cars * 3;
+        storm ==> result * 6 >= people + cars * 3;
+        storm ==> (result - 1) * 6 < people + cars * 3;
+    }
+{
+    return rounds(people + cars * 3, storm);
+}
+
+fn rounds(load: i64, storm: bool) -> i64
+    requires {
+        load >= 0;
+        load <= 800;
+    }
+    ensures {
+        result >= 0;
+        result <= load;
+        !storm ==> result * 12 >= load && (result - 1) * 12 < load;
+        storm ==> result * 6 >= load && (result - 1) * 6 < load;
+    }
+    decreases { load }
+{
+    let room: i64 = if storm { 6 } else { 12 };
+    if load == 0 {
+        return 0;
+    }
+    if load <= room {
+        return 1;
+    }
+    let others: i64 = rounds(load - room, storm);
+    return others + 1;
+}

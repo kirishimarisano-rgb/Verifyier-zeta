@@ -25,7 +25,11 @@ The contracts in unseen/ were written when the review was finished and showed on
 were written before that and not looked at until the end. They showed a forgotten exception, which is why there are
 exception_mutants now. Those in sealed/ were written after that and showed two gaps, and those in changing/ after those were
 closed: they are about data that changes, lists and several people. They showed rules that forgot something which is counted
-anyway, which is why the review asks what can change the answer. For an honest number, write new ones.
+anyway, which is why the review asks what can change the answer. Those in kinds/ use what came with v0.4: an enum with states, a
+Map, and recursion. They were written when v0.4 was finished. For an honest number, write new ones.
+
+The old implementation is proved under each broken contract by both frontends (zeta verify, and the wp-cross-check plugin). They
+should always agree, and the last line says how often they did.
 """
 
 from __future__ import annotations
@@ -79,9 +83,10 @@ from zeta.review import Record, check, deck, make_session  # noqa: E402
 from zeta.scenes import Explorer  # noqa: E402
 from zeta.typecheck import TypeCheckError, typecheck_program  # noqa: E402
 from zeta.verifier import verify_program  # noqa: E402
+from zeta.wp import wp_cross_check  # noqa: E402
 
 EXAMPLES = ("bank_transfer", "binary_search", "rbac_state_machine", "ring_buffer", "order_settlement")
-GROUPS = {"examples": EXAMPLES, **{g: tuple(sorted(p.stem for p in (ROOT / "benchmarks" / g).glob("*.zeta"))) for g in ("unseen", "fresh", "sealed", "changing")}}
+GROUPS = {"examples": EXAMPLES, **{g: tuple(sorted(p.stem for p in (ROOT / "benchmarks" / g).glob("*.zeta"))) for g in ("unseen", "fresh", "sealed", "changing", "kinds")}}
 Error = tuple[str, str, list[Item]]  # (set, description, broken contract)
 
 
@@ -294,6 +299,12 @@ def v02_checks(name: str, broken: list[Item]) -> dict[str, bool]:
     return noticed
 
 
+def frontends(name: str, broken: list[Item]) -> dict[str, bool]:
+    """Is the old implementation proved under the broken contract?"""
+    second = wp_cross_check(PluginContext("verify", transplant(name, broken), Budget(120_000)))
+    return {"forward": verify_program(transplant(name, broken), timeout_ms=10_000).passed, "backward": not any(f.severity == "ERROR" for f in second.findings)}
+
+
 def transplant(name: str, broken: list[Item]) -> Program:
     """The existing implementation under the broken contract."""
     contract = {it.name: it for it in broken}
@@ -348,6 +359,7 @@ def examine(job: tuple[str, str, str, list[Item], frozenset[str]]) -> dict[str, 
             row["review"] = review(original, broken)
         except TypeCheckError as exc:
             row["review"] = {"questions": 0, "rules": ["TYPE_ERROR"], "note": str(exc)[:200]}
+        row["frontends"] = frontends(name, broken)
     row["seconds"] = round(time.monotonic() - start, 1)
     return row
 
@@ -456,6 +468,9 @@ def main() -> int:
     if args.out:
         args.out.write_text(json.dumps(rows, indent=1), encoding="utf-8")
     print(summary(rows))
+    both = [r["frontends"] for r in rows if "frontends" in r]
+    print(f"both frontends prove it: {sum(b['forward'] and b['backward'] for b in both)}, both refuse it: {sum(not b['forward'] and not b['backward'] for b in both)}, "
+          f"they disagree: {sum(b['forward'] != b['backward'] for b in both)}")
     for r in rows:
         if "failed" in r:
             print(f"NO RESULT ({r['failed']}) {r['example']} [{r['set']}] {r['error'][:300]}")
