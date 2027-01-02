@@ -1,20 +1,21 @@
-# Verifyier-zeta (v0.3)
+# Verifyier-zeta (v0.4)
 
-A mini Rust-like formal verification language (**Zeta**, `.zeta` / `.zeta.spec`) built on **Python 3.12 + Z3**, featuring:
+A mini Rust-like formal verification language (**Zeta**, `.zeta` / `.zeta.spec`) built on **Python 3.12 + Z3 + cvc5**, featuring:
 
-- **Static Frontend & Purity Typechecker** (`lexer.py`, `ast_nodes.py`, `parser.py`, `typecheck.py`): `int`, `i64`, `u64`, `i32`, `u32`, `bool`, `Array<T>`, `struct`, `spec fn`, `requires`, `ensures`, `old(...)`, `invariant`, `decreases`, `assert`, `forall`, `exists`, `==>`, `let`, `let mut`, `if/else`, `while`, `return`, `as`.
+- **Static Frontend & Purity Typechecker** (`lexer.py`, `ast_nodes.py`, `parser.py`, `typecheck.py`): `int`, `i64`, `u64`, `i32`, `u32`, `bool`, `Array<T>`, `Map<K, V>`, `enum` + exhaustive `match`, `struct`, `spec fn`, `requires`, `ensures`, `old(...)`, `invariant`, `decreases` (loops & terminating direct/mutual recursive `fn`), `assert`, `forall`, `exists`, `==>`, `let`, `let mut`, `if/else`, `while`, `return`, `as`, `len`, `has_key`, `get_or`.
   Contracts and code are read strictly: no chained comparisons, no invisible or bidirectional control characters, and clean errors for over-deep input. See the [language cheat sheet](docs/zeta-lang.md).
 - **AST-Level Anticheat & Lockfile Monitor** (`anticheat.py`): Blocks `assume`, `unsafe`, `sorry`, `admit`, `extern`, `panic` across the entire AST (plus ASCII-only identifiers blocking Unicode homoglyph spoofing), canonicalizes contract ASTs to SHA-256 lockfiles (`.zeta.lock.json`), and rejects any contract drift or unimplemented helper axioms.
-- **Z3 Mathematical Verifier** (`verifier.py`): Automatically proves absence of div/mod by zero, signed `MIN / -1` overflow, fixed-width integer overflow (`+`, `-`, `*`, unary `-`, narrowing `as` casts), array read/write out-of-bounds, loop invariant entry/preservation, mandatory `decreases` termination, callee preconditions, `assert`, and `ensures`, emitting concrete Z3 counterexamples on failure. Contracts must be well defined too: an out-of-range index, zero divisor, narrowing cast or unmet `spec fn` precondition inside a specification is an error unless an earlier clause or guard rules it out.
-- **Contract Auditor** (`auditor.py`): Detects contradictory `requires` (including those of a `spec fn`), infeasible `ensures` and undefined contract expressions, generates 2 valid + 2 invalid concrete inputs, and rejects overly loose specs by trying lazy implementations (`false`, `true`, `[]`, zero-struct, no-op, unchanged param) and searching for **any** constant that satisfies `ensures` on every valid input.
-- **Verified-Only Code Generator** (`codegen.py`): `zeta build --target python|rust` emits executable Python 3.12 or Rust ONLY after both `monitor` and `verify` pass (no bypass flag), with optional `--compile-check` via `rustc`. If the target compiler rejects the code, no file is written. User names may collide with anything in the target language (`struct Vec`, `struct std`, `fn drop`, a parameter named like a function).
+- **Z3 Mathematical Verifier & Minimal Counterexamples** (`verifier.py`): Automatically proves absence of div/mod by zero, signed `MIN / -1` overflow, fixed-width integer overflow (`+`, `-`, `*`, unary `-`, narrowing `as` casts), array read/write out-of-bounds, `Map` key presence (`map_key_present`), loop invariant entry/preservation, mandatory `decreases` termination (loops and direct/mutual recursion), callee preconditions, `assert`, and `ensures`, refining counterexamples with bounded `z3.Optimize` minimization for small, human-readable witnesses. Contracts must be well defined too: an out-of-range index, missing map key, zero divisor, narrowing cast or unmet `spec fn` precondition inside a specification is an error unless an earlier clause or guard rules it out.
+- **Independent Dual-Frontend Verifier + cvc5 Alethe Proof Checking** (`wp.py`, `smt_worker.py`): `--plugin wp-cross-check` independently regenerates verification conditions via Dijkstra-style backward Weakest Precondition (with linear-size branch merging) and verifies them in cvc5 with Alethe proof checking (`produce-proofs=true`, `proof-format-mode=alethe`, `check-proofs=true`).
+- **Contract Auditor** (`auditor.py`): Detects contradictory `requires` (including those of a `spec fn`), infeasible `ensures` and undefined contract expressions, generates 2 valid + 2 invalid concrete inputs, and rejects overly loose specs by trying lazy implementations (`false`, `true`, enum variants, `[]`, `Map {}`, zero-struct, no-op, unchanged param) and searching for **any** constant that satisfies `ensures` on every valid input.
+- **Verified-Only Code Generator & First-Class Targets** (`codegen.py`, `proved_rust.py`): `zeta build --target python|rust|rust-crate|wasm [--nostd]` emits executable Python 3.12, standalone Rust, ready-to-depend Cargo crates (`Cargo.toml` + `src/lib.rs`), or WebAssembly C-ABI wrappers ONLY after both `monitor` and `verify` pass (no bypass flag), with optional `--compile-check` via `rustc`. `proved-rust` 2.0 borrows read-only arrays as zero-copy slices (`&[T]`) and supports `--nostd`.
 - **Plugin Bus** (`registry.py`, `plugins.py`): opt-in checks that can only make a verdict stricter. Contract plugins find unlocked fields, ambiguous outcomes and disagreement with hand-written golden cases. Build plugins add runtime entry guards and a verification receipt. External plugins run as subprocesses. Without plugin options nothing changes, including the speed.
-- **Contract Review by People Who Cannot Read Contracts** (`review.py`, `scenes.py`, `influence.py`, `edges.py`, `scales.py`, `instances.py`, `mutate.py`, `interp.py`, `review_page.*`): `zeta review ask` writes a self-contained page with concrete situations ("500 paid, 501 to be refunded: is that possible, and what comes out?"). The answers rule out every contract that is almost like this one, and Z3 proves the rest to mean the same. For rules that nobody wrote down, one question per function asks which inputs can change what comes out at all, and functions that answer yes or no, or with a code, are examined where every limit is only just met (a missing rule) and where everything is as favourable as possible (a rule that is too strict). Functions that calculate something get one table with small, medium and large numbers (a missing cap, minimum or step). Two people can answer independently, and after a change only the difference is asked again.
-- **From Two Contracts, or From Answers, to the Right One** (`contract_diff.py`, `repair.py`): `zeta review diff` finds the situations in which two independently written contracts disagree. `zeta review repair` proposes the small change that makes a contract agree with every answer. If a whole rule is missing, it asks further questions and then writes the rule down.
-- **Signed Chain** (`keys.py`, `chain.py`): Ed25519 signatures bind answers to auditors and receipts to build systems. `zeta receipt verify` walks from an artifact back to the people, and notices a return to an older contract.
-- **No Single Point of Trust** (`cross_check.py`, `smt2.py`, `translation_check.py`, `sampling.py`): cvc5 proves every obligation a second time from plain SMT-LIB2. The finished Python or Rust is run against an independent reference interpreter on hundreds of inputs.
-- **Speed From Proofs** (`proved_rust.py`): `--plugin proved-rust` appends `unsafe fn proved_*` without the run-time checks that were proved to be superfluous. The verified code in front stays as it is.
-- **Loop Invariants, Suggested** (`suggest.py`): `zeta suggest` finds invariants and measures that Z3 can prove, or an input that breaks the program.
+- **Contract Review by People Who Cannot Read Contracts** (`review.py`, `scenes.py`, `influence.py`, `edges.py`, `scales.py`, `instances.py`, `mutate.py`, `interp.py`, `review_page.*`): `zeta review ask` writes a self-contained page with concrete situations, including range-constrained array length `Span` questions, 2-wise condition pairing for code-returning functions, and `Case -> Choice` upgrade when a revised contract becomes non-deterministic.
+- **From Two Contracts, or From Answers, to the Right One** (`contract_diff.py`, `repair.py`): `zeta review diff` finds the situations in which two independently written contracts disagree. `zeta review repair` proposes the small change that makes a contract agree with every answer.
+- **Hardened Signed Chain** (`keys.py`, `chain.py`): Ed25519 signatures with optional passphrase-encrypted PKCS#8 private keys (`--passphrase-env`, `--sign-key-passphrase-env`) and key revocation list (`revoked` in `signers.json`). `zeta receipt verify` walks from an artifact back to the people, rejects revoked keys (`REVIEW_KEY_REVOKED`, `RECEIPT_KEY_REVOKED`), and detects rollback (`--after`).
+- **No Single Point of Trust** (`cross_check.py`, `wp.py`, `smt2.py`, `translation_check.py`, `sampling.py`): Independent forward + backward WP VCs checked by Z3 and cvc5 (with Alethe proofs), plus differential testing of generated Python/Rust against an independent reference interpreter.
+- **Speed From Proofs** (`proved_rust.py`): `--plugin proved-rust` appends `unsafe fn proved_*` with zero-copy `&[T]` slice borrowing and proof-elided checks (`binary_search` 15.3× faster, `payload_checksum` 1.8× faster under `rustc -O`).
+- **Loop Invariants, Suggested & Agent-Integrated** (`suggest.py`, `agent.py`): `zeta suggest` discovers provable loop invariants and measures; `zeta run-agent --auto-suggest` embeds discovered invariants and concrete bug witnesses directly into agent repair feedback.
 - **Model-Agnostic Agent Dispatch & Circuit Breaker** (`agent.py`): `zeta run-agent` orchestrates any external agent CLI with automatic trip conditions (`CHEAT_ATTEMPT_TRIP`, `REPEATED_FAILURE_SIGNATURE`, `NO_PROGRESS_DIFF`, `OSCILLATION_DETECTED`, `MAX_ITERS_EXCEEDED`, `CONTRACT_CHANGED`, `AGENT_TIMEOUT`, `AGENT_NONZERO_EXIT`, `AGENT_LAUNCH_FAILED`, `AGENT_CMD_INVALID`).
 
 ## Quickstart
@@ -118,6 +119,7 @@ zeta receipt verify build/my.receipt.json --artifact build/my.rs --signers signe
 |---|---|---|
 | `human-review` (`--review`) | audit, lock, build | An answer contradicts the contract, or a contract that is almost like it is not ruled out by the answers |
 | `cross-check` | verify, build | cvc5 does not confirm a proof of Z3. Needs `pip install "verifyier-zeta[cvc5]"` |
+| `wp-cross-check` | verify, build | Independent Backward WP VC generator + cvc5 (with Alethe proof checking) disagrees with forward Z3 |
 | `translation-check` | build | The generated code does something else than the source, or a run breaks a rule that was proved |
 | `proved-rust` | build | Its two solvers, its guard or its tests object. Always brings `cross-check`, `boundary-guard` and `translation-check` |
 
@@ -142,6 +144,9 @@ The template is split into arguments first; each placeholder is then filled in i
 | `examples/rbac_state_machine` | Multi-function modular verification, `u32` + `bool` state transitions, struct field mutation, lockout & non-escalation |
 | `examples/ring_buffer` | Nested struct array mutation (`rb.buf[rb.tail] = val`), wrap-around modulo invariants, `forall` + `exists`, modular call inside loop |
 | `examples/order_settlement` | Order lifecycle (created → paid → shipped → settled / refunded), escrow and partial refunds, basis-point commission split that conserves every cent, first-match queue scan over `Array<Order>` |
+| `examples/protocol_frame` | Binary frame parser with `enum FrameKind`, exhaustive `match`, `Array<u32>`, `struct FrameHeader`, and verified checksum loop (`#![no_std]` + `alloc` & zero-copy `&[u32]` slice compatible) |
+| `examples/verified_ledger` | Multi-account ledger using `Map<u64, i64>` (`has_key`, `get_or`, `m[k] = v`), conservation of funds, overflow safety, and quantified frame preservation |
+| `examples/recursive_math` | Direct (`triangular`) and mutual (`is_even_nat`/`is_odd_nat`) recursion with `fn ... decreases { ... }`, pure `#![no_std]` & `--target wasm` C-ABI compatible |
 
 ## Repository Layout
 
@@ -175,16 +180,16 @@ src/zeta/
   contract_diff.py  # zeta review diff
   repair.py      # zeta review repair
   keys.py, chain.py  # Ed25519 signatures, signers file, zeta receipt verify
-  smt2.py, smt_worker.py, cross_check.py  # Proof obligations as SMT-LIB2, judged by cvc5
+  smt2.py, smt_worker.py, cross_check.py, wp.py  # SMT-LIB2, cvc5 Alethe proof check, independent Backward WP VC generator
   sampling.py, generated_runner.py, translation_check.py  # Generated code against the interpreter
-  proved_rust.py # Rust without the checks that were proved to be superfluous
+  proved_rust.py # Zero-copy &[T] slice borrowing & proof-elided Rust (--nostd compatible)
   suggest.py     # Loop invariants and measures
-  agent.py       # Model-agnostic repair orchestrator & loop circuit breaker
+  agent.py       # Model-agnostic repair orchestrator, --auto-suggest & loop circuit breaker
   cli.py         # `zeta` CLI entry point
 docs/            # zeta-lang.md: language cheat sheet, executed by the tests
-examples/        # 5 verified specs, lockfiles, and implementations; golden cases for order_settlement
+examples/        # 8 verified specs, lockfiles, and implementations; golden cases for order_settlement
 benchmarks/      # Reproducible experiments: wrong contracts, attacks, random programs, broken tools, missing defences, speed
   unseen/, fresh/, sealed/, changing/  # Contracts from other fields. PROGRESS_V03.md has the first result with each, before anything was improved with it
 prompts/         # Role prompts: spec interviewer, implementer, security auditor
-tests/           # 1271 pytest tests (functional, bug-injection, rustc execution, red-team, plugins)
+tests/           # 1307 pytest tests (functional, bug-injection, rustc execution, red-team, plugins, v0.4)
 ```

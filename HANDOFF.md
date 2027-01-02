@@ -374,3 +374,49 @@ Windows, Python 3.12.10, Z3 5.5.0, cvc5 1.5.0, rustc 1.98.1. The workspace virtu
   - `python -m pytest -n 6 tests --tb=short` → **1271 passed in 873.57s, 0 failed, 0 skipped**.
   - `python benchmarks/defences.py --only test_v03_audit.py --jobs 4` → **4 of 4 noticed**.
   - `python benchmarks/defences.py --only test_v03_astra_r4.py --jobs 4` → **24 of 24 noticed**.
+
+## v0.4 "Beyond Rattle" (`feat/v0.4-beyond-rattle`)
+
+Built on top of `v0.3.0` (`4f10e30`) without modifying any of the 5 locked v0.1–v0.3 examples or breaking any of the 215 existing defence mutations.
+
+### Delivered Pillars
+
+1. **Dual-Frontend Proof Independence & Minimal Counterexamples (`wp.py`, `smt_worker.py`, `verifier.py`, `registry.py`)**:
+   - Independent Dijkstra-style Backward Weakest Precondition VC generator (`wp-cross-check` plugin for `verify` & `build`) with distinct entry `old` symbols, Flanagan-Saxe linear-size `If` summarization (handles 20 sequential `if`s / $2^{20}$ paths in milliseconds), and positive conjunction splitting.
+   - Optional cvc5 1.5.0 Alethe proof generation & checking (`produce-proofs=true`, `proof-format-mode=alethe`, `check-proofs=true`, reporting `alethe_proof_checked` and `alethe_proof_sha256` honestly).
+   - Bounded 250ms quantifier-free `z3.Optimize` counterexample minimization in `verifier.py` (minimizing `sum(|scalar|) + sum(len(arr))` with safe fallback to `solver.model()`).
+2. **Language Power Leap (`enum`/`match`, `Map<K, V>`, Terminating Recursion)**:
+   - `enum Name { V1, V2, ... }` + exhaustive `match` expressions (contextual `match` keyword preserving full backward compatibility with identifiers named `match`), verified in Z3, Backward WP + cvc5 Alethe, `auditor`, `interp`, `boundary-guard`, `translation-check`, Python (`Enum`), and Rust (`Copy + PartialOrd + Ord + Hash`).
+   - First-class `Map<K, V>` with `Map { ... }`, `has_key(m, k)`, `get_or(m, k, d)`, `m[k]` (verified `map_key_present`), and `m[k] = v`, lowering to Python `dict` and Rust `::std::collections::BTreeMap` (`::alloc::collections::BTreeMap` under `--nostd`), with Z3 `Lambda` / `Store` model extraction and 2-entry parametric witness hints in `auditor.py`.
+   - Verified direct & mutual terminating recursion via `fn ... decreases { ... }` (Tarjan SCC check requiring every function in a recursive cycle to declare `decreases`, proving `fn_decreases_nonneg` and `fn_decreases_strict`; unmeasured recursion remains rejected with `UNSUPPORTED_RECURSION`).
+   - Existing `.zeta.lock.json` SHA-256 hashes remain byte-for-byte identical when `enum` and `fn.decreases` are unused.
+3. **Review Engine Gaps Closed & Hardened Key Management (`edges.py`, `scenes.py`, `review.py`, `review_page.js`, `keys.py`, `chain.py`)**:
+   - Range-constrained array length `len(a)` `Span` questions (`path = (..., "#")`), rendered in both `zh` and `en` in `review_page.js`, filtering out mere non-emptiness domain guards (`len > 0` / `>= 1`).
+   - Pairwise (2-wise) condition pairing in `edges.py` `corners()` for code-returning functions with numeric limits so missing 2-condition interaction rules (`A && B ==> reject`) are caught.
+   - Non-deterministic contract revision confirmation: `deck()` upgrades a previously deterministic `Case` to `Choice` when a revised contract permits multiple outcomes, and `standing()` supersedes the earlier `Case` only when the later `Choice` session cryptographically follows it.
+   - Passphrase-encrypted Ed25519 PKCS#8 private keys (`--passphrase-env`, `--sign-key-passphrase-env`) and optional `revoked` public key list in `signers.json` enforced by `authenticate`, `builder_problem`, and `verify_receipt` (`REVIEW_KEY_REVOKED`, `RECEIPT_KEY_REVOKED`).
+4. **Systems Packaging, `proved-rust` 2.0, `--auto-suggest` & New Examples (`proved_rust.py`, `codegen.py`, `agent.py`, `cli.py`, `examples/`)**:
+   - `proved-rust` 2.0 borrows non-`mut` top-level `Array<T>` parameters as zero-copy slices `&[T]` and supports `--nostd`.
+   - New verified-only build targets: `--target rust-crate` (`Cargo.toml` + `src/lib.rs` with `[package.metadata.zeta]`, checked via `cargo check --offline`) and `--target wasm` (`#[no_mangle] pub extern "C" fn zeta_export_*` C-ABI wrappers, emitting `.wasm` when `wasm32-unknown-unknown` is installed and validating with host `rustc` otherwise), plus `--nostd` (pure `#![no_std]` for scalar programs; `#![no_std]` + `extern crate alloc;` when `Array`/`Map` are used).
+   - `zeta run-agent --auto-suggest`: invokes Houdini invariant discovery (`zeta suggest`) on loop verification failures and embeds discovered invariants/decreases/bugs directly into agent JSON & Markdown feedback.
+   - Three new locked systems examples: `examples/protocol_frame`, `examples/verified_ledger`, and `examples/recursive_math`.
+
+### Real `rustc -O` Speed Benchmark (Windows 11, `rustc 1.98.1`, 200,000 iterations)
+- `binary_search` (`n = 4096`, `Array<i64>`): standard owned `Vec` = **1,002.4 ns** vs `proved-rust` 2.0 zero-copy `&[i64]` = **65.6 ns** (**15.3× speedup**).
+- `payload_checksum` (`1024` bytes, `Array<u32>`): standard owned `Vec` = **257.5 ns** vs `proved-rust` 2.0 zero-copy `&[u32]` = **146.4 ns** (**1.8× speedup**).
+
+### Verification Record (Windows 11, Python 3.12.10, Z3 5.5.0, cvc5 1.5.0, rustc 1.98.1, Node 24.13.0)
+- `python -m pytest -n 6 tests --tb=short` → **1,307 passed in 425.67s, 0 failed, 0 skipped** (all 1,271 v0.3 tests + 36 new v0.4 tests across `test_v04_wp_and_optimize.py`, `test_v04_lang_features.py`, `test_v04_review_and_keys.py`, `test_v04_packaging_and_examples.py`).
+- Static uniqueness check across all 215 entries in `benchmarks/defences.py`: **215/215 unique (`broken: 0`)**.
+- Live defence mutation runs on touched groups:
+  - `test_v03_audit.py`: **4 of 4 noticed**
+  - `test_v03_chain.py`: **14 of 14 noticed**
+  - `test_v03_lists.py`: **5 of 5 noticed**
+  - `test_v03_proved_rust.py`: **9 of 9 noticed**
+- `git diff v0.3.0 -- examples/bank_transfer.* examples/binary_search.* examples/rbac_state_machine.* examples/ring_buffer.* examples/order_settlement.*` → empty (all 5 locked v0.1–v0.3 examples untouched).
+
+### Known Remaining Limitations (Honest Boundaries)
+- `wasm32-unknown-unknown` binary emission requires installing that rustup target (`rustup target add wasm32-unknown-unknown`); without it, `--target wasm --compile-check` validates host Rust compilation and reports `wasm32_compiled: false`.
+- `Map<K, V>` does not yet have a `len(m)` cardinality operator or `translation-check` random map harness (verified statically by both Z3 and Backward WP + cvc5 Alethe, plus direct unit/codegen tests).
+- Unbounded `int` still lowers to checked `i64` in Rust unless proven to fit 64 bits by both solvers under `proved-rust`.
+

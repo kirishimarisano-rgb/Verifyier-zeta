@@ -573,7 +573,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_build.add_argument("--impl", required=True, help="Path to .zeta implementation file")
     p_build.add_argument("--target", required=True, choices=["python", "rust", "rust-crate", "wasm"], help="Target output format")
     p_build.add_argument("-o", "--out", default=None, help="Output file path (or crate directory for rust-crate)")
-    p_build.add_argument("--no-std", action="store_true", default=False, help="Emit `#![no_std]` Rust code (rust/rust-crate/wasm)")
+    p_build.add_argument("--nostd", dest="no_std", action="store_true", default=False, help="Emit `#![no_std]` Rust code (rust/rust-crate/wasm)")
     p_build.add_argument("--compile-check", action="store_true", default=False, help="Compile-check emitted code with rustc/python")
     p_build.add_argument("--timeout-ms", type=_positive_int, default=5000, help="Per-obligation Z3 timeout in ms")
     p_build.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit structured JSON output")

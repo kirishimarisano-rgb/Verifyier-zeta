@@ -25,7 +25,7 @@ const T = {
     reach: "這一項有可能出現哪些值？", possible: "會出現", never: "不會出現", back: "上一題", next: "下一題", overview: "全部題目", note: "想補充的話（可以不填）",
     finish: "檢查並匯出", left: n => `還有 ${n} 題沒有回答。`, all: "全部回答完了。匯出之後，把檔案交給請你審計的人。", export: "匯出答案", sign: "用我的金鑰簽名後匯出", make: "幫我建立一把金鑰",
     signing: "簽名可以證明這些答案真的是你給的，而且事後沒有人改過。", keynote: "已下載你的私鑰。請自己收好，不要交給任何人。請把下面這串公鑰交給專案負責人：", nokey: "這個瀏覽器不支援這種簽名。請先匯出，再請人用 zeta review sign 簽名。", badkey: "這個檔案不是可以使用的金鑰。",
-    answered: "已回答", open: "未回答", t: "是", f: "否", empty: "空的", items: n => `共 ${n} 項`, within: name => `${name}裡面的內容（項數不變）`, first: "編號從 0 開始", add: "加一項", remove: "移除最後一項", integer: "請填整數", range: (a, b) => `這一項只能是 ${a} 到 ${b}`, order: "最小值比最大值還大", restart: "清除這一頁的答案", sure: "再按一次就會清除", of: "的", saved: "檔案已下載。"},
+    answered: "已回答", open: "未回答", t: "是", f: "否", empty: "空的", items: n => `共 ${n} 項`, within: name => `${name}裡面的內容（項數不變）`, lengthOf: name => `${name} 的項目數`, first: "編號從 0 開始", add: "加一項", remove: "移除最後一項", integer: "請填整數", range: (a, b) => `這一項只能是 ${a} 到 ${b}`, order: "最小值比最大值還大", restart: "清除這一頁的答案", sure: "再按一次就會清除", of: "的", saved: "檔案已下載。"},
   en: {
     lang: "中文", heading: "Please judge these situations", intro: [
       "Each question describes one concrete situation. First judge whether the data is valid. If it is, write down the result the system should give.",
@@ -51,7 +51,7 @@ const T = {
     reach: "Which values can occur here at all?", possible: "Can occur", never: "Never", back: "Back", next: "Next", overview: "All questions", note: "Anything to add? (optional)",
     finish: "Check and export", left: n => `${n} question(s) are still open.`, all: "All questions are answered. Export the file and give it to the person who asked you.", export: "Export answers", sign: "Sign with my key and export", make: "Create a key for me",
     signing: "A signature proves that these answers are yours and that nobody changed them afterwards.", keynote: "Your private key was downloaded. Keep it to yourself. Give this public key to the project owner:", nokey: "This browser cannot make such signatures. Export the file and have it signed with zeta review sign.", badkey: "This file is not a usable key.",
-    answered: "answered", open: "open", t: "yes", f: "no", empty: "empty", items: n => `${n} item(s)`, within: name => `What is in ${name} (with the same number of items)`, first: "numbered from 0", add: "Add an item", remove: "Remove the last item", integer: "Enter a whole number", range: (a, b) => `This can only be ${a} to ${b}`, order: "The smallest value is larger than the largest", restart: "Clear the answers on this page", sure: "Press again to clear", of: " / ", saved: "The file was downloaded."},
+    answered: "answered", open: "open", t: "yes", f: "no", empty: "empty", items: n => `${n} item(s)`, within: name => `What is in ${name} (with the same number of items)`, lengthOf: name => `Number of items in ${name}`, first: "numbered from 0", add: "Add an item", remove: "Remove the last item", integer: "Enter a whole number", range: (a, b) => `This can only be ${a} to ${b}`, order: "The smallest value is larger than the largest", restart: "Clear the answers on this page", sure: "Press again to clear", of: " / ", saved: "The file was downloaded."},
 };
 const D = JSON.parse(document.getElementById("data").textContent);
 const KEY = "zeta-review:" + D.id;
@@ -207,7 +207,7 @@ function lonely(q, a) {
 function limitWords(q, path = q.path) {
   let type = Object.fromEntries(D.functions[q.function].params)[path[0]], w = words(words(D.words.functions, q.function).inputs, path[0]);
   const names = [label(w, path[0])];
-  for (const n of path.slice(1)) { if (n === "[]") return [{}, t("within")(names.join(t("of"))), type.of]; w = words(words(D.words.structs, type.name).fields, n); names.push(label(w, n)); type = Object.fromEntries(type.fields)[n]; }
+  for (const n of path.slice(1)) { if (n === "[]") return [{}, t("within")(names.join(t("of"))), type.of]; if (n === "#") return [{}, t("lengthOf")(names.join(t("of"))), { t: "int", min: "0", max: null }]; w = words(words(D.words.structs, type.name).fields, n); names.push(label(w, n)); type = Object.fromEntries(type.fields)[n]; }
   return [w, names.join(t("of")), type];
 }
 /** The name of the part of the outcome that a question is about. */

@@ -639,3 +639,14 @@ zeta build … --target rust --plugin proved-rust
 呼叫的人違反 `requires` 就是未定義行為，所以它是 `unsafe`。安全的入口是 `checked_<函式名>`，它會先檢查 `requires` 再呼叫快速版。這個插件一定會帶上 `cross-check`、`boundary-guard` 與 `translation-check`，少一個都不會建置。只支援 Rust（`PROVED_RUST_ONLY`），名稱已被使用時是 `PROVED_NAME_COLLISION`。
 
 老實說：大部分的加速來自不再複製陣列。拿掉檢查本身，依函式不同，可能快將近一倍，也可能完全沒差。數字見 `PROGRESS_V03.md`。
+
+## 18. v0.4 新增能力
+
+- **`enum` 與窮舉 `match`**：可宣告純變體列舉 `enum Role { Guest, User, Admin }`，並在規格與實作中使用 `match`（編譯期強制檢查窮舉與重複分支，同時支援 Z3、Backward WP + cvc5 Alethe、Python `Enum` 與 Rust `Copy` 列舉）。
+- **`Map<K, V>` 雜湊對應型別**：支援 `Map {}`、`Map { k: v }`、`has_key(m, k)`、`get_or(m, k, default)`、`m[k]`（驗證 `map_key_present`）與 `m[k] = v`，編譯為 Python `dict` 與 Rust `BTreeMap`。
+- **可證明終止的遞迴函式**：一般 `fn` 可加上 `decreases { 運算式 }`，支援直接與互相遞迴（遞迴循環中的每個函式都必須宣告 `decreases`，驗證入口非負 `fn_decreases_nonneg` 與每次遞迴嚴格遞減 `fn_decreases_strict`；未宣告終止量度的遞迴仍以 `UNSUPPORTED_RECURSION` 拒絕）。
+- **獨立反向 WP 驗證與 cvc5 Alethe 證明核對**：`--plugin wp-cross-check` 使用獨立的 Dijkstra 反向最弱前置條件（Backward WP）重新產生驗證條件，並啟用 cvc5 Alethe 證明核對。
+- **加密私鑰與金鑰撤銷**：`zeta key new`、`zeta key show`、`zeta review sign` 支援 `--passphrase-env ENV`（PKCS#8 密碼加密私鑰），`zeta build` 支援 `--sign-key-passphrase-env ENV`；`signers.json` 支援可選 `"revoked"` 公鑰清單，被撤銷的金鑰會以 `REVIEW_KEY_REVOKED` / `RECEIPT_KEY_REVOKED` 拒絕。
+- **進階建置目標與零複製切片**：`zeta build` 支援 `--target rust-crate`（產生完整 Cargo crate）、`--target wasm`（附加 `extern "C"` C-ABI 匯出包裝）與 `--nostd`（純 `#![no_std]` 或 `#![no_std]` + `alloc`）；`proved-rust` 2.0 將唯讀陣列參數借用為零複製切片 `&[T]`。
+- **代理自動不變量建議**：`zeta run-agent --auto-suggest` 在迴圈驗證失敗時自動呼叫 `zeta suggest`，將候選不變量、終止量度或具體反例寫入回饋檔。
+

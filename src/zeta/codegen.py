@@ -989,7 +989,7 @@ def build_verified(
         return BuildReport(
             passed=False,
             target=target,
-            errors=[{"rule": "UNSUPPORTED_OPTION", "message": "--no-std is only supported for Rust targets (rust, rust-crate, wasm)"}],
+            errors=[{"rule": "UNSUPPORTED_OPTION", "message": "--nostd is only supported for Rust targets (rust, rust-crate, wasm)"}],
         )
 
     is_rust_family = target in ("rust", "rust-crate", "wasm")

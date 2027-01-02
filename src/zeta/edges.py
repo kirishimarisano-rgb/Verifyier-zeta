@@ -503,11 +503,34 @@ class Edges:
                 result.append(path)
             else:
                 len_path = (*path, "#")
-                # Include len(a) Span questions when ensures places a numeric range limit on len(a)
-                lims = self.limits(function, aims[0])[: self._kinds[function, aims[0]].start]
-                if any(self._depends(function, lim, len_path) for lim in lims):
+                # Include len(a) Span questions when ensures constrains len(a) beyond mere non-emptiness (len > 0 / >= 1)
+                self.limits(function, aims[0])
+                info = ex.reg.array_sort_info(t)
+                len_term = info.len_acc(model.get(model.inputs, Leaf(path[0], path[1:], t)))
+                if self._has_nontrivial_len_comparison(function, len_path, len_term):
                     result.append(len_path)
         return result
+
+    def _has_nontrivial_len_comparison(self, function: str, len_path: Path, len_term: z3.ExprRef) -> bool:
+        """True if ensures compares len(a) against a bound beyond mere emptiness (len > 0, len >= 1, len <= 0, len < 1)."""
+        for c in self._conditions.get(function, ()):
+            if not z3.is_app(c) or c.decl().kind() not in _COMPARISONS or not self._depends(function, c, len_path):
+                continue
+            kind = c.decl().kind()
+            left, right = c.children()
+            is_empty_guard = (
+                (left.eq(len_term) and z3.is_int_value(right) and (
+                    (kind in (z3.Z3_OP_GT, z3.Z3_OP_LE) and right.as_long() == 0)
+                    or (kind in (z3.Z3_OP_GE, z3.Z3_OP_LT) and right.as_long() == 1)
+                ))
+                or (right.eq(len_term) and z3.is_int_value(left) and (
+                    (kind in (z3.Z3_OP_LT, z3.Z3_OP_GE) and left.as_long() == 0)
+                    or (kind in (z3.Z3_OP_LE, z3.Z3_OP_GT) and left.as_long() == 1)
+                ))
+            )
+            if not is_empty_guard:
+                return True
+        return False
 
     def _confirmed(self, function: str, known: Iterable[Fact], aim: Aim) -> Iterator[Env]:
         """Situations for which somebody has given this answer."""
