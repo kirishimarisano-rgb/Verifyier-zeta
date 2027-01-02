@@ -12,17 +12,19 @@ This is testing, not proof. What it reports is exact for the inputs it tried.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import shutil
 import subprocess
 import sys
 import tempfile
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
-from zeta.ast_nodes import ArrayType, EnumDecl, FnDecl, PrimitiveType, Program, StructDecl, StructType, TypeNode, types_equal
+from zeta.ast_nodes import INT_BOUNDS, ArrayType, EnumDecl, FnDecl, MapType, PrimitiveType, Program, StructDecl, StructType, TypeNode, types_equal
+from zeta.artifacts import RUN_WASM
 from zeta.cases import GoldenCases
 from zeta.codegen import PythonCodegen, RustCodegen, _accept_owned_argument, _is_void
 from zeta.interp import Env, same
@@ -50,6 +52,7 @@ class Call:
     kind: str
     cases: list[Env] = field(default_factory=list)
     samples: list[Sample] = field(default_factory=list)  # one per case, except for refusals
+    handed_over: frozenset[str] = frozenset()  # parameters that come back as the result and not in the caller's own object
 
 
 @dataclass
@@ -68,6 +71,10 @@ def run_python(code: str, gen: PythonCodegen, structs: dict[str, StructDecl], ca
     def describe(t: TypeNode) -> Any:
         if isinstance(t, ArrayType):
             return ["array", describe(t.elem)]
+        if isinstance(t, MapType):
+            return ["map", describe(t.key), describe(t.val)]
+        if isinstance(t, StructType) and t.name in gen.enums:
+            return ["enum", gen._py_struct(t.name), [gen._py_member(v) for v in gen.enums[t.name].variants]]
         if isinstance(t, StructType):
             return ["struct", gen._py_struct(t.name), [[gen._py_ident(f.name), describe(f.type_ann)] for f in structs[t.name].fields]]
         assert isinstance(t, PrimitiveType)
@@ -76,7 +83,7 @@ def run_python(code: str, gen: PythonCodegen, structs: dict[str, StructDecl], ca
     job = {"code": code, "calls": [
         {"name": c.name, "style": c.style, "returns": describe(c.fn.return_type),
          "params": [{"type": describe(p.type_ann), "mut": p.mutable} for p in c.fn.params],
-         "cases": [[_positional(inputs[p.name], p.type_ann, structs) for p in c.fn.params] for inputs in c.cases]} for c in calls]}
+         "cases": [[_positional(inputs[p.name], p.type_ann, gen) for p in c.fn.params] for inputs in c.cases]} for c in calls]}
     argv = [sys.executable, "-I", str(Path(__file__).with_name("generated_runner.py"))]
     status, output, stderr, problem = _execute(argv, json.dumps(job).encode("ascii"), limit_ms)
     if problem is not None or status != 0:
@@ -87,24 +94,37 @@ def run_python(code: str, gen: PythonCodegen, structs: dict[str, StructDecl], ca
         if "error" in document:
             replies.append(Reply(error=str(document["error"])))
             continue
-        result = None if _is_void(c.fn.return_type) else _named(document["result"], c.fn.return_type, structs)
-        replies.append(Reply(result, {p.name: _named(v, p.type_ann, structs) for p, v in zip(c.fn.params, document["after"])}))
+        result = None if _is_void(c.fn.return_type) else _named(document["result"], c.fn.return_type, gen)
+        replies.append(Reply(result, {p.name: _named(v, p.type_ann, gen) for p, v in zip(c.fn.params, document["after"])}))
     return replies
 
 
-def _positional(value: Any, t: TypeNode, structs: dict[str, StructDecl]) -> Any:
+def _positional(value: Any, t: TypeNode, gen: PythonCodegen | RustCodegen) -> Any:
+    """Lists of values in the order of the declaration: nothing that depends on the spelling of a name in the target language."""
     if isinstance(t, ArrayType):
-        return [_positional(v, t.elem, structs) for v in value]
+        return [_positional(v, t.elem, gen) for v in value]
+    if isinstance(t, MapType):
+        return [[_positional(k, t.key, gen), _positional(v, t.val, gen)] for k, v in value.items()]
+    if isinstance(t, StructType) and t.name in gen.enums:
+        return gen.enums[t.name].variants.index(value.split("::", 1)[1])
     if isinstance(t, StructType):
-        return [_positional(value[f.name], f.type_ann, structs) for f in structs[t.name].fields]
+        return [_positional(value[f.name], f.type_ann, gen) for f in gen.structs[t.name].fields]
     return value
 
 
-def _named(value: Any, t: TypeNode, structs: dict[str, StructDecl]) -> Any:
+def _named(value: Any, t: TypeNode, gen: PythonCodegen | RustCodegen) -> Any:
+    """The way back."""
     if isinstance(t, ArrayType):
-        return [_named(v, t.elem, structs) for v in value]
+        return [_named(v, t.elem, gen) for v in value]
+    if isinstance(t, MapType):
+        found = {_named(k, t.key, gen): _named(v, t.val, gen) for k, v in value}
+        if len(found) != len(value):
+            raise CannotRun("TRANSLATION_NOT_RUN", "the generated code returned a map with the same key twice")
+        return found
+    if isinstance(t, StructType) and t.name in gen.enums:
+        return f"{t.name}::{gen.enums[t.name].variants[value]}"
     if isinstance(t, StructType):
-        return {f.name: _named(v, f.type_ann, structs) for f, v in zip(structs[t.name].fields, value)}
+        return {f.name: _named(v, f.type_ann, gen) for f, v in zip(gen.structs[t.name].fields, value)}
     return value
 
 
@@ -118,7 +138,7 @@ def _per_case(calls: list[Call]) -> Iterator[Call]:
 # ---------------------------------------------------------------------------
 
 _RUST_HARNESS = """
-use generated as g;
+extern crate generated as g;
 type Words<'a> = std::str::SplitAsciiWhitespace<'a>;
 trait Plain: Sized { fn get(from: &mut Words) -> Self; fn put(&self, to: &mut String); }
 macro_rules! numbers { ($($t:ty)*) => { $(impl Plain for $t {
@@ -134,6 +154,10 @@ impl Plain for () { fn get(_: &mut Words) -> Self {} fn put(&self, _: &mut Strin
 impl<T: Plain> Plain for Vec<T> {
     fn get(from: &mut Words) -> Self { let n = usize::get_len(from); (0..n).map(|_| T::get(from)).collect() }
     fn put(&self, to: &mut String) { to.push_str(&self.len().to_string()); to.push(' '); for v in self { v.put(to); } }
+}
+impl<K: Plain + Ord, V: Plain> Plain for std::collections::BTreeMap<K, V> {
+    fn get(from: &mut Words) -> Self { let n = usize::get_len(from); (0..n).map(|_| (K::get(from), V::get(from))).collect() }
+    fn put(&self, to: &mut String) { to.push_str(&self.len().to_string()); to.push(' '); for (k, v) in self { k.put(to); v.put(to); } }
 }
 trait Len { fn get_len(from: &mut Words) -> usize; }
 impl Len for usize { fn get_len(from: &mut Words) -> usize { from.next().unwrap().parse().unwrap() } }
@@ -168,6 +192,8 @@ def rust_program(gen: RustCodegen, structs: dict[str, StructDecl], calls: list[C
     def spell(t: TypeNode) -> str:
         if isinstance(t, ArrayType):
             return f"Vec<{spell(t.elem)}>"
+        if isinstance(t, MapType):
+            return f"std::collections::BTreeMap<{spell(t.key)}, {spell(t.val)}>"
         if isinstance(t, StructType):
             return f"g::{gen._rs_ident(t.name)}"
         assert isinstance(t, PrimitiveType)
@@ -202,7 +228,7 @@ def rust_program(gen: RustCodegen, structs: dict[str, StructDecl], calls: list[C
             call = f"match {call} {{ Ok(v) => v, Err(why) => {{ to.push_str(\"refused \"); to.push_str(why); return; }} }}"
         after = " ".join(f"a{k}.put(to);" for k in range(len(c.fn.params)))
         arms.append(f"            \"{i}\" => {{ {read} guarded(|to| {{ let r: {spell(c.fn.return_type)} = {call}; r.put(to); {after} }}) }}")
-    head = "#![allow(unused, clippy::all, non_camel_case_types, non_snake_case, noop_method_call)]\n#[path = \"generated.rs\"] mod generated;\n"
+    head = "#![allow(unused, clippy::all, non_camel_case_types, non_snake_case, noop_method_call)]\n"
     return head + _RUST_HARNESS.replace("@CALLS@", "\n".join(arms)) + "\n".join(impls) + "\n"
 
 
@@ -216,41 +242,46 @@ def run_rust(code: str, gen: RustCodegen, structs: dict[str, StructDecl], calls:
             yield str(len(value))
             for v in value:
                 yield from words(v, t.elem)
-        elif isinstance(t, StructType):
-            if t.name in gen.enums:
-                vname = value.split("::", 1)[1]
-                yield str(gen.enums[t.name].variants.index(vname))
-            else:
-                for f in structs[t.name].fields:
-                    yield from words(value[f.name], f.type_ann)
+        elif isinstance(t, MapType):
+            yield str(len(value))
+            for k, v in value:
+                yield from words(k, t.key)
+                yield from words(v, t.val)
+        elif isinstance(t, StructType) and t.name not in gen.enums:
+            for f, v in zip(structs[t.name].fields, value):
+                yield from words(v, f.type_ann)
         else:
             yield str(int(value))
 
     def read(t: TypeNode, source: Iterator[str]) -> Any:
         if isinstance(t, ArrayType):
             return [read(t.elem, source) for _ in range(int(next(source)))]
-        if isinstance(t, StructType):
-            if t.name in gen.enums:
-                return f"{t.name}::{gen.enums[t.name].variants[int(next(source))]}"
-            return {f.name: read(f.type_ann, source) for f in structs[t.name].fields}
-        assert isinstance(t, PrimitiveType)
-        return None if t.name == "void" else {"0": False, "1": True}[next(source)] if t.name == "bool" else int(next(source))
+        if isinstance(t, MapType):
+            return [[read(t.key, source), read(t.val, source)] for _ in range(int(next(source)))]
+        if isinstance(t, StructType) and t.name not in gen.enums:
+            return [read(f.type_ann, source) for f in structs[t.name].fields]
+        name = t.name if isinstance(t, PrimitiveType) else ""
+        return None if name == "void" else {"0": False, "1": True}[next(source)] if name == "bool" else int(next(source))
 
-    data = "".join(f"{i} {' '.join(w for p in c.fn.params for w in words(inputs[p.name], p.type_ann))}\n"
+    data = "".join(f"{i} {' '.join(w for p in c.fn.params for w in words(_positional(inputs[p.name], p.type_ann, gen), p.type_ann))}\n"
                    for i, c in enumerate(calls) for inputs in c.cases)
     # Next to the build output: some systems do not let programs start from the temporary directory.
     with tempfile.TemporaryDirectory(prefix=".zeta-check-", dir=folder, ignore_cleanup_errors=True) as td:
         source, program = Path(td) / "main.rs", Path(td) / ("check.exe" if sys.platform == "win32" else "check")
         source.write_text(rust_program(gen, structs, calls), encoding="utf-8", newline="\n")
         (Path(td) / "generated.rs").write_text(code, encoding="utf-8", newline="\n")
-        try:
-            # Optimized like a release build, but with every run-time check rustc offers.
-            done = subprocess.run([rustc, "--edition=2021", "-O", "-C", "debug-assertions=on", "-C", "overflow-checks=on",
-                                   str(source), "-o", str(program)], capture_output=True, encoding="utf-8", errors="replace", timeout=max(1.0, limit_ms / 1000))
-        except (subprocess.TimeoutExpired, OSError) as exc:
-            raise CannotRun("TRANSLATION_NOT_RUN", f"rustc did not finish: {exc}") from exc
-        if done.returncode != 0:
-            raise CannotRun("RUSTC_COMPILE_FAILED", done.stderr.strip()[:2000])
+        # Optimized like a release build, but with every run-time check rustc offers. The generated code is a crate of its own,
+        # as it is for whoever uses it: `#![no_std]` and `extern crate alloc` mean nothing inside another crate.
+        options = ["--edition=2021", "-O", "-C", "debug-assertions=on", "-C", "overflow-checks=on"]
+        library = Path(td) / "libgenerated.rlib"
+        for argv in (["--crate-type=rlib", "--crate-name=generated", str(Path(td) / "generated.rs"), "-o", str(library)],
+                     ["--extern", f"generated={library}", str(source), "-o", str(program)]):
+            try:
+                done = subprocess.run([rustc, *options, *argv], capture_output=True, encoding="utf-8", errors="replace", timeout=max(1.0, limit_ms / 1000))
+            except (subprocess.TimeoutExpired, OSError) as exc:
+                raise CannotRun("TRANSLATION_NOT_RUN", f"rustc did not finish: {exc}") from exc
+            if done.returncode != 0:
+                raise CannotRun("RUSTC_COMPILE_FAILED", done.stderr.strip()[:2000])
         status, output, stderr, problem = _execute([str(program)], data.encode("ascii"), limit_ms)
     if problem is not None or status != 0:
         raise CannotRun("TRANSLATION_NOT_RUN", f"The generated Rust did not finish: {problem.message if problem else stderr or status}")
@@ -260,10 +291,46 @@ def run_rust(code: str, gen: RustCodegen, structs: dict[str, StructDecl], calls:
             replies.append(Reply(error=line))
             continue
         source_words = iter(line.split())
-        result = read(c.fn.return_type, source_words)
-        replies.append(Reply(result, {p.name: read(p.type_ann, source_words) for p in c.fn.params}))
+        result = _named(read(c.fn.return_type, source_words), c.fn.return_type, gen)
+        replies.append(Reply(result, {p.name: _named(read(p.type_ann, source_words), p.type_ann, gen) for p in c.fn.params}))
         if next(source_words, None) is not None:
             raise CannotRun("TRANSLATION_NOT_RUN", "The generated Rust printed something unexpected")
+    return replies
+
+
+# ---------------------------------------------------------------------------
+# WebAssembly
+# ---------------------------------------------------------------------------
+
+
+def run_wasm(module: bytes, gen: RustCodegen, calls: list[Call], limit_ms: int) -> list[Reply]:
+    """Every call goes through the entry points of the finished module, in Node.js. A trap is the only way it can refuse."""
+    node = shutil.which("node")
+    if node is None:
+        raise CannotRun("WASM_NOT_RUN", "node not found on PATH")
+
+    def spell(t: TypeNode) -> str:
+        name = t.name if isinstance(t, PrimitiveType) else "enum"
+        return "i64" if name == "int" else name if name in INT_BOUNDS or name == "void" else "i32"
+
+    def read(text: Any, t: TypeNode) -> Any:
+        if _is_void(t):
+            return None
+        if isinstance(t, PrimitiveType) and t.name == "bool":
+            return {"0": False, "1": True}[text]
+        return _named(int(text), t, gen)
+
+    job = {"wasm": base64.b64encode(module).decode("ascii"), "calls": [
+        {"name": c.name, "params": [spell(p.type_ann) for p in c.fn.params], "returns": spell(c.fn.return_type),
+         "cases": [[str(int(_positional(inputs[p.name], p.type_ann, gen))) for p in c.fn.params] for inputs in c.cases]} for c in calls]}
+    status, output, stderr, problem = _execute([node, "-e", RUN_WASM], json.dumps(job).encode("ascii"), limit_ms)
+    if problem is not None or status != 0:
+        raise CannotRun("TRANSLATION_NOT_RUN", f"The WebAssembly module did not finish: {problem.message if problem else stderr}")
+    replies = []
+    for (c, inputs), line in zip(((c, inputs) for c in calls for inputs in c.cases), output.decode("utf-8").splitlines()):
+        document = json.loads(line)
+        # Only numbers go in, so the caller's own values cannot change.
+        replies.append(Reply(error=f"trap: {document['trap']}") if "trap" in document else Reply(read(document["result"], c.fn.return_type), dict(inputs)))
     return replies
 
 
@@ -276,8 +343,7 @@ def expected(c: Call, sample: Sample) -> Reply:
     after = dict(sample.inputs)
     for p in c.fn.params:
         # Handing over an aggregate that also comes back as the result leaves the caller's own object alone.
-        hidden = c.style in ("plain", "owned") and _accept_owned_argument(c.fn, p.type_ann)
-        if p.mutable and not hidden:
+        if p.mutable and not (c.style in ("plain", "owned") and p.name in c.handed_over):
             after[p.name] = sample.outcome.mut[p.name]
     return Reply(sample.outcome.result, after)
 
@@ -285,7 +351,7 @@ def expected(c: Call, sample: Sample) -> Reply:
 def difference(c: Call, i: int, reply: Reply, target: str) -> Optional[tuple[str, str]]:
     """(rule, message) if this reply is wrong."""
     if c.kind == "refusal":
-        refused = reply.error is not None and reply.error.startswith("ValueError: " if target == "python" else "refused ")
+        refused = reply.error is not None and reply.error.startswith({"python": "ValueError: ", "wasm": "trap: "}.get(target, "refused "))
         return None if refused else ("GUARD_ACCEPTS_VIOLATION", f"{c.name} did not refuse an input that breaks a requires clause ({_say(reply)})")
     sample = c.samples[i]
     if target == "rust" and sample.wide and reply.error is not None and any(t in reply.error for t in _INT_TRAPS):
@@ -304,23 +370,27 @@ def _say(reply: Reply) -> str:
     return reply.error if reply.error is not None else json.dumps({"result": reply.result, "after": reply.after})[:600]
 
 
-def plan(fn: FnDecl, name: str, guard: Optional[str], proved: Optional[str], target: str, accepted: list[Sample], refused: list[Env]) -> Iterator[Call]:
+def plan(fn: FnDecl, name: str, guard: Optional[str], proved: Optional[str], target: str, accepted: list[Sample], refused: list[Env],
+         enums: dict[str, EnumDecl]) -> Iterator[Call]:
+    def scalar(t: TypeNode) -> bool:
+        return isinstance(t, PrimitiveType) or (isinstance(t, StructType) and t.name in enums)
+
     inputs = [s.inputs for s in accepted]
-    owned = any(p.mutable and _accept_owned_argument(fn, p.type_ann) for p in fn.params)
+    owned = frozenset(p.name for p in fn.params if p.mutable and _accept_owned_argument(fn, p.type_ann, enums))
     styles = ["ref", "plain"] if target == "python" else ["ref", "owned"] if owned and sum(p.mutable for p in fn.params) == 1 else ["ref"]
     for style in styles:
-        yield Call(fn, name, style, "verified", inputs, accepted)
+        yield Call(fn, name, style, "verified", inputs, accepted, owned)
     if target == "python" and sum(p.mutable for p in fn.params) == 1:
         # The mut argument is the same object as an equal argument that is passed by value.
         mutable = next(p for p in fn.params if p.mutable)
-        others = [p.name for p in fn.params if not p.mutable and types_equal(p.type_ann, mutable.type_ann) and not isinstance(p.type_ann, PrimitiveType)]
+        others = [p.name for p in fn.params if not p.mutable and types_equal(p.type_ann, mutable.type_ann) and not scalar(p.type_ann)]
         twins = [s for s in accepted if any(same(s.inputs[name], s.inputs[mutable.name]) for name in others)]
         if twins:
             yield Call(fn, name, "shared", "verified", [s.inputs for s in twins], twins)
     if proved is not None:
         yield Call(fn, proved, "borrowed", "verified", inputs, accepted)
     if guard is not None:
-        yield Call(fn, guard, styles[0], "guard", inputs, accepted)
+        yield Call(fn, guard, styles[0], "guard", inputs, accepted, owned)
         if refused:
             yield Call(fn, guard, styles[0], "refusal", refused)
 
@@ -333,6 +403,8 @@ def _fits_rust(value: Any, t: TypeNode, structs: dict[str, StructDecl], enums: O
         return all(_fits_rust(value[f.name], f.type_ann, structs, enums) for f in structs[t.name].fields)
     if isinstance(t, ArrayType):
         return all(_fits_rust(v, t.elem, structs, enums) for v in value)
+    if isinstance(t, MapType):
+        return all(_fits_rust(k, t.key, structs, enums) and _fits_rust(v, t.val, structs, enums) for k, v in value.items())
     return not isinstance(t, PrimitiveType) or t.name != "int" or -(2**63) <= value < 2**63
 
 
@@ -381,15 +453,17 @@ def prepare(program: Program, target: str, guards: dict[str, str], cases: Option
             trial.findings.append(Finding("WARNING", "BRANCH_NOT_TESTED", f"No input was found for which the condition is {str(way).lower()}", fn.name, line, col))
         total.update(json.dumps([s.inputs for s in accepted], sort_keys=True).encode())
         name = gen._py_ident(fn.name) if target == "python" else gen._rs_ident(fn.name)
-        trial.calls += plan(fn, name, guards.get(fn.name), (proved or {}).get(fn.name), target, accepted, refused)
+        trial.calls += plan(fn, name, guards.get(fn.name), (proved or {}).get(fn.name), target, accepted, refused, sampler.enums)
     trial.details = {"target": target, "functions": report, "inputs_sha256": total.hexdigest(), "runs": sum(len(c.cases) for c in trial.calls)}
     return trial
 
 
-def compare(trial: Trial, code: str, limit_ms: int, folder: Path) -> list[Finding]:
+def compare(trial: Trial, code: str, limit_ms: int, folder: Path, wasm: Optional[bytes] = None) -> list[Finding]:
     """Run the generated code on the chosen inputs and report every kind of disagreement."""
     try:
-        if trial.target == "python":
+        if wasm is not None:
+            replies = run_wasm(wasm, trial.gen, trial.calls, limit_ms)
+        elif trial.target == "python":
             replies = run_python(code, trial.gen, trial.structs, trial.calls, limit_ms)
         else:
             replies = run_rust(code, trial.gen, trial.structs, trial.calls, limit_ms, folder)
@@ -406,8 +480,18 @@ def compare(trial: Trial, code: str, limit_ms: int, folder: Path) -> list[Findin
 
 
 def translation_check(ctx: PluginContext) -> PluginOutput:
-    """`ctx.program` is the verified implementation, `ctx.data` the finished code and where it will be written."""
+    """`ctx.program` is the verified implementation, `ctx.data` the finished code and where it will be written.
+
+    The Rust behind a WebAssembly module runs like any other. Then the module itself has to give the same answers."""
     trial = prepare(ctx.program, ctx.data["target"], ctx.data.get("guards", {}), ctx.cases, ctx.budget.share(2), ctx.data.get("proved"))
     if trial.calls:
         trial.findings += compare(trial, ctx.data["code"], max(1, ctx.budget.left_ms()), ctx.data["folder"])
+    exports, guards, wasm = ctx.data.get("exports") or {}, ctx.data.get("guards", {}), ctx.data.get("wasm")
+    if exports and wasm is not None and not any(f.severity == "ERROR" for f in trial.findings):
+        kinds = ("guard", "refusal") if guards else ("verified",)
+        calls = [replace(c, name=exports[c.fn.name]) for c in trial.calls
+                 if c.kind in kinds and c.style == "ref" and c.fn.name in exports and c.name in (guards.get(c.fn.name), c.fn.name, trial.gen._rs_ident(c.fn.name))]
+        module = replace(trial, target="wasm", calls=calls, details={"runs": sum(len(c.cases) for c in calls)})
+        trial.details["wasm_runs"] = module.details["runs"]
+        trial.findings += compare(module, "", max(1, ctx.budget.left_ms()), ctx.data["folder"], wasm)
     return PluginOutput(trial.findings, trial.details)
