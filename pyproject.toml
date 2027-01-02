@@ -33,7 +33,7 @@ zeta = "zeta.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-zeta = ["review_page.html", "review_page.js"]
+zeta = ["review_page.html", "review_page.js", "alethe.rare"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

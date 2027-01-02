@@ -9,13 +9,12 @@ Not independent of Z3's side: the obligations come from the same symbolic execut
 
 from __future__ import annotations
 
-import hashlib
-from dataclasses import dataclass
 from typing import Any
 
 import z3
 
 from zeta.ast_nodes import Program
+from zeta.logic import Query, digest as digest
 from zeta.verifier import ProofObligation, Verifier, _abstract_mod_expr, _contains_mod, _contains_quantifier
 
 MAX_SCRIPT = 20_000_000
@@ -29,16 +28,6 @@ _OPERATORS = {
 
 class NotPrintable(Exception):
     """The formula uses something outside the fixed list of operators."""
-
-
-@dataclass(frozen=True)
-class Query:
-    fn_name: str
-    rule: str  # the verifier's rule, or "requires" for the question whether any input satisfies the requires clauses
-    message: str
-    line: int
-    col: int
-    scripts: tuple[str, ...]
 
 
 class _Printer:
@@ -66,29 +55,21 @@ class _Printer:
             return f"(Array {self.sort(s.domain())} {self.sort(s.range())})"
         if s.kind() != z3.Z3_DATATYPE_SORT:
             raise NotPrintable(f"sort {s}")
-        if s.num_constructors() > 1 and any(s.constructor(i).arity() != 0 for i in range(s.num_constructors())):
-            raise NotPrintable(f"sort {s}")
         key = s.get_id()
         if key not in self.sorts:
             name = self.sorts[key] = self._name("S")
             self.alive.append(s)
-            if s.num_constructors() == 1:
-                constructor = s.constructor(0)
-                fields = [(s.accessor(0, i), self.sort(constructor.domain(i))) for i in range(constructor.arity())]
+            cases = []
+            for i in range(s.num_constructors()):
+                constructor = s.constructor(i)
+                fields = [(s.accessor(i, j), self.sort(constructor.domain(j))) for j in range(constructor.arity())]
                 for decl, prefix in [(constructor, "mk"), *((f, "get") for f, _ in fields)]:
                     self.names[decl.get_id()] = self._name(prefix)
                     self.alive.append(decl)
-                parts = " ".join(f"({self.names[f.get_id()]} {of})" for f, of in fields)
-                self.head.append(f"(declare-datatypes (({name} 0)) ((({self.names[constructor.get_id()]} {parts}))))")
-            else:
-                ctors_smt = []
-                for idx in range(s.num_constructors()):
-                    cdecl = s.constructor(idx)
-                    cname = self._name("E")
-                    self.names[cdecl.get_id()] = cname
-                    self.alive.append(cdecl)
-                    ctors_smt.append(f"({cname})")
-                self.head.append(f"(declare-datatypes (({name} 0)) (({' '.join(ctors_smt)})))")
+                self.names[s.recognizer(i).get_id()] = f"(_ is {self.names[constructor.get_id()]})"
+                self.alive.append(s.recognizer(i))
+                cases.append(f"({' '.join([self.names[constructor.get_id()], *(f'({self.names[f.get_id()]} {of})' for f, of in fields)])})")
+            self.head.append(f"(declare-datatypes (({name} 0)) (({' '.join(cases)})))")
         return self.sorts[key]
 
     def _function(self, decl: z3.FuncDeclRef) -> str:
@@ -163,12 +144,14 @@ class _Printer:
             return f"((as const {self.sort(e.sort())}) {self.term(args[0])})"
         if kind in _OPERATORS:
             return f"({_OPERATORS[kind]} {' '.join(map(self.term, args))})"
-        if kind in (z3.Z3_OP_DT_CONSTRUCTOR, z3.Z3_OP_DT_ACCESSOR):
+        if kind in (z3.Z3_OP_DT_CONSTRUCTOR, z3.Z3_OP_DT_ACCESSOR, z3.Z3_OP_DT_RECOGNISER, z3.Z3_OP_DT_IS):
             self.sort(e.sort() if kind == z3.Z3_OP_DT_CONSTRUCTOR else args[0].sort())
-            name = self.names[e.decl().get_id()]
+            name = self.names.get(e.decl().get_id())
         elif kind == z3.Z3_OP_UNINTERPRETED:
             name = self._function(e.decl())
         else:
+            name = None
+        if name is None:
             raise NotPrintable(f"operator {e.decl().name()}")
         return f"({name} {' '.join(map(self.term, args))})" if args else name
 
@@ -187,10 +170,11 @@ class _Collector(Verifier):
         super().__init__(program)
         self.queries: list[Query] = []
 
-    def _is_unsatisfiable(self, conds: list[z3.BoolRef]) -> bool:
+    def _is_unsatisfiable(self, conds: list[z3.BoolRef], about_types: list[z3.BoolRef]) -> bool:
         fn = self._current_fn
         assert fn is not None
-        self.queries.append(Query(fn.name, "requires", "No input satisfies the requires clauses", fn.span.line, fn.span.col, (script(conds),)))
+        self.queries.append(Query(fn.name, "requires", "No input satisfies the requires clauses", fn.span.line, fn.span.col,
+                                  tuple(script(part) for part in ([conds, [*about_types, *conds]] if about_types else [conds]))))
         return False
 
     def _solve_obligation(self, ob: ProofObligation) -> None:
@@ -214,13 +198,3 @@ def queries(program: Program) -> list[Query]:
     if not report.passed:
         raise NotPrintable("the program did not reach the proof stage")
     return collector.queries
-
-
-def digest(found: list[Query]) -> str:
-    """Identifies the set of questions, so that two reports can be compared."""
-    total = hashlib.sha256()
-    for q in found:
-        total.update(f"{q.fn_name}\0{q.rule}\0{q.line}\0{q.col}\0{len(q.scripts)}\0".encode())
-        for text in q.scripts:
-            total.update(hashlib.sha256(text.encode()).digest())
-    return total.hexdigest()

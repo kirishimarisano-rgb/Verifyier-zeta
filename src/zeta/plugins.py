@@ -114,6 +114,7 @@ class PluginContext:
     cases: Optional[GoldenCases] = None
     data: dict[str, Any] = field(default_factory=dict)
     review: Optional[ReviewRequest] = None
+    proof_checker: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -132,6 +133,7 @@ class PluginConfig:
     sign_key_path: Optional[Path] = None  # signs the receipt
     sign_key_passphrase_env: Optional[str] = None
     slow_timeout_ms: int = 600_000  # for plugins that are marked as slow
+    proof_checker: Optional[str] = None  # the program that has to accept every proof of wp-cross-check
 
     def limit_ms(self, name: str) -> int:
         return self.slow_timeout_ms if PLUGINS[name].slow else self.timeout_ms
@@ -155,7 +157,7 @@ class PluginConfig:
         if self.profile == "deep":
             wanted |= {name for name in available if PLUGINS[name].deep}
         for implied, path in (("golden-cases", self.cases_path), ("receipt", self.receipt_path), ("receipt", self.receipt_md_path),
-                              ("human-review", next(iter(self.review_paths), None))):
+                              ("human-review", next(iter(self.review_paths), None)), ("wp-cross-check", self.proof_checker)):
             if path is not None:
                 if implied not in available:
                     raise PluginConfigError(f"{path}: plugin {implied!r} is not available for 'zeta {command}'")
@@ -420,7 +422,7 @@ class PluginSession:
             typecheck_program(private)
             module, function = PLUGINS[name].target.split(":")
             return getattr(importlib.import_module(module), function)(
-                PluginContext(self.command, private, budget, self.cases, data, self.review))
+                PluginContext(self.command, private, budget, self.cases, data, self.review, self.config.proof_checker))
 
         result = _run_guarded(name, self.config.limit_ms(name), body)
         self.results.append(result)

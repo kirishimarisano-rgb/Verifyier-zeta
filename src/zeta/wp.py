@@ -1,22 +1,29 @@
-"""Independent Backward Weakest Precondition (WP) Verification Condition Generator
-and Dual-Frontend Cross-Check Plugin (`wp-cross-check`).
+"""The second frontend: proof obligations of a program from weakest preconditions, written independently of verifier.py.
 
-Unlike `verifier.py` (which uses forward symbolic execution with path splitting),
-this module computes Dijkstra-style backward weakest preconditions `wp(stmt, Q)`
-directly from the AST. Sending these independently constructed SMT-LIB2 queries to
-`cvc5` (with optional Alethe proof checking) eliminates the single-frontend trust gap
-where both Z3 and cvc5 previously judged formulas from the same symbolic executor.
+verifier.py runs a program forwards, splits its paths, and hands Z3 terms to Z3. A mistake in it can make a wrong program
+pass, and asking a second solver the same questions cannot find that mistake. This file works the questions out again:
+
+  - It goes by what every statement S does to the truth of a claim Q about the state after it:
+
+        wp(S, Q)  =  A  and  (H  implies  Q[E])
+
+    A is what has to be proved inside S (an index is in range, a callee's requires holds), H is what may be relied on
+    afterwards (the callee's ensures, "S did not return"), and E is the state after S in terms of the state before it.
+    Both branches of an `if` end in one E with a choice in it, so 20 branches in a row are 20 choices, not 2^20 paths.
+  - It has its own meaning of every expression, in plain logic (logic.py): no Z3, no datatypes, no SMT arrays.
+  - cvc5 answers, writes its proof down in the Alethe format, and with `--proof-checker` another program checks it.
+
+What both frontends share is the parser, the type checker and the syntax tree.
 """
 
 from __future__ import annotations
 
 import hashlib
-import json
-import sys
+import tempfile
+from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional
-
-import z3
+from typing import TYPE_CHECKING, Any, Iterator, Optional
 
 from zeta.anticheat import check_forbidden
 from zeta.ast_nodes import (
@@ -30,7 +37,6 @@ from zeta.ast_nodes import (
     BoolLit,
     CallExpr,
     CastExpr,
-    EnumDecl,
     EnumLit,
     Expr,
     ExprStmt,
@@ -43,13 +49,16 @@ from zeta.ast_nodes import (
     LetStmt,
     MapLit,
     MapType,
+    MatchArm,
     MatchExpr,
+    OldExpr,
     PrimitiveType,
     Program,
+    QuantifierExpr,
     ReturnStmt,
+    Span,
     SpecFnDecl,
     Stmt,
-    StructDecl,
     StructLit,
     StructType,
     TypeNode,
@@ -57,928 +66,830 @@ from zeta.ast_nodes import (
     VarExpr,
     WhileStmt,
     is_fixed_int_type,
+    type_to_str,
 )
-from zeta.plugins import Budget, Finding, PluginContext, PluginOutput, _execute
-from zeta.smt2 import NotPrintable, Query, digest, script
+from zeta.logic import BOOL, INT, NotExpressible, Query, Question, Range, Sort, Term, Terms, digest, goals
+from zeta.proof_checker import CheckerProblem, ProofChecker
 from zeta.typecheck import TypeCheckError, typecheck_program
-from zeta.verifier import (
-    Z3TypeRegistry,
-    _abstract_mod_expr,
-    _contains_mod,
-    _contains_quantifier,
-    _expr_type,
-    eval_spec_expr,
-    z3_trunc_div,
-    z3_trunc_rem,
-)
 
-WP_TRIES_MS = [500, 4_000, 20_000]
-_BOOT = "import sys; sys.path.insert(0, sys.argv[1]); from zeta.smt_worker import main; main()"
+if TYPE_CHECKING:
+    from zeta.plugins import PluginContext, PluginOutput
+
+Value = tuple[Term, ...]  # one term for each part of the type, see Layout
+Env = dict[str, Value]
+MAX_SPELLED_OUT = 16  # two arrays of a known, small length are compared place by place
 
 
 class WPUnsupported(Exception):
-    """Raised when a construct cannot be translated by the WP generator."""
+    """No set of obligations exists for this program."""
 
 
-def _flatten_and(expr: z3.BoolRef) -> list[z3.BoolRef]:
-    """Decompose conjunctions (including under positive `Implies`) into atomic proof obligations.
+# ---------------------------------------------------------------------------
+# What a type consists of
+# ---------------------------------------------------------------------------
 
-    Uses the exact logical equivalence `Implies(H, And(A, B)) <=> And(Implies(H, A), Implies(H, B))`
-    so cvc5 proves each obligation cleanly without mixing unrelated quantifiers and nonlinear terms.
-    """
-    if z3.is_and(expr):
-        out: list[z3.BoolRef] = []
-        for ch in expr.children():
-            out.extend(_flatten_and(ch))
-        return out
-    if z3.is_implies(expr):
-        ant, cons = expr.arg(0), expr.arg(1)
-        parts = _flatten_and(cons)
-        if not parts:
-            return []
-        if len(parts) > 1:
-            return [z3.Implies(ant, p) for p in parts]
-        return [z3.Implies(ant, parts[0])]
-    if z3.is_true(expr):
-        return []
-    return [expr]
+
+@dataclass(frozen=True)
+class Part:
+    sort: Sort
+    limits: Range = Range()
+
+    def under(self, index: str) -> Part:
+        """The same part, once for every position or key."""
+        return Part((index, *self.sort), self.limits)
+
+
+class Layout:
+    """Scalars have one part. Struct: the parts of its fields. Array: length, then the parts of an element, each as a
+    function of the position. Map: "is this key there?", then the parts of a value, each as a function of the key."""
+
+    def __init__(self, structs: dict[str, Any], enums: dict[str, Any]) -> None:
+        self.structs, self.enums = structs, enums
+        self._parts: dict[str, tuple[Part, ...]] = {}
+
+    def scalar_limits(self, t: TypeNode) -> Range:
+        if isinstance(t, PrimitiveType) and t.name in INT_BOUNDS:
+            return Range(*INT_BOUNDS[t.name])
+        if isinstance(t, StructType) and t.name in self.enums:
+            return Range(0, len(self.enums[t.name].variants) - 1)
+        return Range()
+
+    def index(self, key: TypeNode) -> str:
+        if isinstance(key, PrimitiveType):
+            return BOOL if key.name == "bool" else INT
+        if isinstance(key, StructType) and key.name in self.enums:
+            return INT
+        raise WPUnsupported(f"{type_to_str(key)} cannot be the key of a map")
+
+    def parts(self, t: TypeNode) -> tuple[Part, ...]:
+        name = type_to_str(t)
+        if name not in self._parts:
+            self._parts[name] = self._work_out(t)
+        return self._parts[name]
+
+    def _work_out(self, t: TypeNode) -> tuple[Part, ...]:
+        if isinstance(t, ArrayType):
+            return Part((INT,), Range(0)), *(p.under(INT) for p in self.parts(t.elem))
+        if isinstance(t, MapType):
+            index, limits = self.index(t.key), self.scalar_limits(t.key)
+            there = Part((index, BOOL), Range() if limits == Range() else Range(key=limits))
+            return there, *(p.under(index) for p in self.parts(t.val))
+        if isinstance(t, StructType) and t.name not in self.enums:
+            return tuple(p for f in self.structs[t.name].fields for p in self.parts(f.type_ann))
+        if isinstance(t, PrimitiveType) and t.name == "void":
+            return ()
+        boolean = isinstance(t, PrimitiveType) and t.name == "bool"
+        return (Part((BOOL,) if boolean else (INT,), self.scalar_limits(t)),)
+
+    def field(self, struct: str, name: str) -> tuple[slice, TypeNode]:
+        start = 0
+        for f in self.structs[struct].fields:
+            size = len(self.parts(f.type_ann))
+            if f.name == name:
+                return slice(start, start + size), f.type_ann
+            start += size
+        raise WPUnsupported(f"struct {struct} has no field {name}")
+
+
+# ---------------------------------------------------------------------------
+# Obligations
+# ---------------------------------------------------------------------------
+
+Facts = Optional[tuple[Any, Term]]  # a linked list, newest first: a branch or a loop body can go on from any point of it
+
+
+def _listed(facts: Facts) -> list[Term]:
+    found = []
+    while facts is not None:
+        facts, fact = facts
+        found.append(fact)
+    return found[::-1]
+
+
+@dataclass
+class Obligation:
+    rule: str
+    message: str
+    span: Span
+    facts: Facts
+    given: tuple[Term, ...]
+    claim: Term
 
 
 class WPGenerator:
-    """Backward Weakest Precondition (WP) verification condition generator."""
-
     def __init__(self, program: Program) -> None:
         self.program = program
-        self.structs: dict[str, StructDecl] = {}
-        self.spec_fns: dict[str, SpecFnDecl] = {}
-        self.fns: dict[str, FnDecl] = {}
-        self.reg: Optional[Z3TypeRegistry] = None
+        self.terms = Terms()
+        self.obligations: list[Obligation] = []
+        self._facts: Facts = None
+        self._given: tuple[Term, ...] = ()
+        self._effect: Optional[Expr] = None
+        self._inlined: dict[tuple[Any, ...], tuple[Value, Term]] = {}
 
     def generate(self) -> list[Query]:
         if check_forbidden(self.program):
-            raise WPUnsupported("Program contains forbidden constructs")
+            raise WPUnsupported("the program contains forbidden constructs")
         try:
             checker = typecheck_program(self.program)
         except TypeCheckError as exc:
-            raise WPUnsupported(f"Typecheck failed: {exc}") from exc
-
-        self.structs = checker.structs
-        self.enums = checker.enums
-        self.spec_fns = checker.spec_fns
-        self.fns = checker.fns
-        self.reg = Z3TypeRegistry(self.structs, self.enums)
-        self._recursive_scc: dict[str, int] = {}
-        self._caller_dec: Optional[z3.ExprRef] = None
-
-        # Reject body-less functions or unmeasured recursion cycles
+            raise WPUnsupported(f"type check failed: {exc}") from exc
+        self.layout = Layout(checker.structs, checker.enums)
+        self.spec_fns, self.fns = checker.spec_fns, checker.fns
+        self._cycle = self._cycles()
         for fn in self.fns.values():
             if fn.body is None:
-                raise WPUnsupported(f"Function '{fn.name}' has no implementation body")
-        from zeta.verifier import Verifier as _V
-        _v = _V(self.program)
-        _v.load(checker, self.reg)
-        rec = _v._find_fn_recursion_cycles()
-        for name in rec:
-            if self.fns[name].decreases is None:
-                raise WPUnsupported(f"Unmeasured recursive function '{name}'")
-        self._recursive_scc = dict(_v._recursive_scc)
+                raise WPUnsupported(f"'{fn.name}' has no body")
+            if fn.name in self._cycle and fn.decreases is None:
+                raise WPUnsupported(f"'{fn.name}' calls itself and has no `decreases`")
+        found: list[Query] = []
+        for item in (*self.fns.values(), *self.spec_fns.values()):
+            found += self._questions(item)
+        return found
 
-        all_queries: list[Query] = []
-        for fn in self.fns.values():
-            all_queries.extend(self._fn_queries(fn))
-        return all_queries
+    def _cycles(self) -> dict[str, frozenset[str]]:
+        """For every fn that can reach itself: all fns that it reaches and that reach it."""
+        def called(fn: FnDecl) -> set[str]:
+            return {e.callee for e in _expressions(fn.body or []) if isinstance(e, CallExpr) and e.callee in self.fns}
 
-    def _fn_queries(self, fn: FnDecl) -> list[Query]:
-        assert self.reg is not None and fn.body is not None
+        direct = {name: called(fn) for name, fn in self.fns.items()}
+        reach: dict[str, set[str]] = {}
+        for name in direct:
+            seen: set[str] = set()
+            todo = list(direct[name])
+            while todo:
+                if (other := todo.pop()) not in seen:
+                    seen.add(other)
+                    todo += direct[other]
+            reach[name] = seen
+        return {name: frozenset(o for o in seen if name in reach[o]) for name, seen in reach.items() if name in seen}
 
-        # Allocate one symbolic variable per parameter + every local `let` in the function
-        sym: dict[str, z3.ExprRef] = {}
-        types: dict[str, TypeNode] = {}
-        old_sym: dict[str, z3.ExprRef] = {}
-        param_qf_bounds: list[z3.BoolRef] = []
-        old_eqs: list[z3.BoolRef] = []
-        array_axioms: list[z3.BoolRef] = []
+    # -- what is known and what has to be proved ---------------------------
 
-        for p in fn.params:
-            zv = self.reg.fresh_const(self.reg.fresh_name(f"wp_{p.name}"), p.type_ann)
-            old_zv = self.reg.fresh_const(self.reg.fresh_name(f"wp_old_{p.name}"), p.type_ann)
-            sym[p.name] = zv
-            old_sym[p.name] = old_zv
-            types[p.name] = p.type_ann
-            old_eqs.append(old_zv == zv)
-            qf_b = self.reg.type_bounds(zv, p.type_ann, include_array_quantifier=False)
-            param_qf_bounds.extend(qf_b)
-            full_b = self.reg.type_bounds(zv, p.type_ann, include_array_quantifier=True)
-            if len(full_b) > len(qf_b):
-                array_axioms.extend(full_b)
+    def _assume(self, fact: Term) -> None:
+        fact = self.terms.implies(self.terms.and_(*self._given), fact)
+        if fact is not self.terms.true:
+            self._facts = (self._facts, fact)
 
-        # Collect local variable types (scoped uniquely per LetStmt AST node via fresh symbols during WP)
-        self._local_syms: dict[int, z3.ExprRef] = {}
-        self._array_axioms = array_axioms
-        self._old_sym = old_sym
-        self._current_fn = fn
+    def _prove(self, rule: str, message: str, span: Span, claim: Term, *given: Term) -> None:
+        if claim is not self.terms.true:
+            self.obligations.append(Obligation(rule, message, span, self._facts, (*self._given, *given), claim))
 
-        is_void = isinstance(fn.return_type, PrimitiveType) and fn.return_type.name == "void"
-        ret_sym: Optional[z3.ExprRef] = None
-        if not is_void:
-            ret_sym = self.reg.fresh_const(self.reg.fresh_name("wp_result"), fn.return_type)
+    @contextmanager
+    def _when(self, condition: Term) -> Iterator[None]:
+        before, self._given = self._given, (*self._given, condition)
+        yield
+        self._given = before
 
-        # Build `requires` conjunction (with domain checks)
-        req_domain_checks: list[z3.BoolRef] = []
-        req_clauses: list[z3.BoolRef] = []
-        for req in fn.requires:
-            checks: list[z3.BoolRef] = []
-            c = eval_spec_expr(req, sym, old_sym, types, self.reg, self.spec_fns, checks)
-            if checks:
-                req_domain_checks.append(z3.Implies(z3.And(*req_clauses) if req_clauses else z3.BoolVal(True), z3.And(*checks)))
-            req_clauses.append(c)
+    def _questions(self, item: FnDecl | SpecFnDecl) -> list[Query]:
+        self.obligations, self._facts, self._given = [], None, ()
+        self._types: dict[str, TypeNode] = {p.name: p.type_ann for p in item.params}  # of what is in scope
+        inputs = {p.name: self._any(p.name, p.type_ann) for p in item.params}
+        self._claims("requires", item.requires, inputs, inputs, prove=False)
+        requires = self._facts
+        if isinstance(item, SpecFnDecl):
+            value, defined = self._spec(item.body, inputs, inputs)
+            self._prove("spec_domain", f"the body of spec fn '{item.name}' has a value", item.body.span, defined)
+            self._claims("postcondition", item.ensures, {**inputs, "result": value}, inputs)
+        else:
+            self._function(item, inputs)
+        found = []
+        if item.requires:
+            found.append(Query(item.name, "requires", "some input satisfies the requires clauses", item.span.line, item.span.col,
+                               tuple(Question(self.terms, _listed(requires)).scripts())))
+        for ob in self.obligations:
+            facts = [*_listed(ob.facts), *ob.given]
+            for more, goal in goals(self.terms, ob.claim):
+                scripts = Question(self.terms, [*facts, *more, self.terms.not_(goal)]).scripts()
+                found.append(Query(item.name, ob.rule, ob.message, ob.span.line, ob.span.col, tuple(scripts)))
+        return found
 
-        # Build `ensures` postcondition in terms of `sym` (post-state for mut params, old_sym for non-mut) and `ret_sym`
-        ens_env: dict[str, z3.ExprRef] = {}
-        ens_types: dict[str, TypeNode] = {}
-        for p in fn.params:
-            ens_env[p.name] = sym[p.name] if p.mutable else old_sym[p.name]
-            ens_types[p.name] = p.type_ann
-        if ret_sym is not None:
-            ens_env["result"] = ret_sym
-            ens_types["result"] = fn.return_type
+    def _claims(self, rule: str, clauses: list[Expr], env: Env, old: Env, prove: bool = True) -> None:
+        """Clauses are read from left to right, so each may rely on the ones before it. Only what was given stays known."""
+        before, t = self._facts, self.terms
+        for i, clause in enumerate(clauses, start=1):
+            (truth,), defined = self._spec(clause, env, old)
+            self._prove("spec_domain", f"{rule} #{i} has a meaning", clause.span, defined)
+            if prove:
+                self._prove(rule, f"{rule} #{i} holds", clause.span, truth)
+            self._assume(t.and_(defined, truth))
+        if prove:
+            self._facts = before
 
-        ens_parts: list[z3.BoolRef] = []
-        prior_ens: list[z3.BoolRef] = []
-        for ens in fn.ensures:
-            checks = []
-            e_z3 = eval_spec_expr(ens, ens_env, old_sym, ens_types, self.reg, self.spec_fns, checks)
-            if checks:
-                ens_parts.append(z3.Implies(z3.And(*prior_ens) if prior_ens else z3.BoolVal(True), z3.And(*checks)))
-            ens_parts.append(e_z3)
-            prior_ens.append(e_z3)
-
-        ret_post = z3.And(*ens_parts) if ens_parts else z3.BoolVal(True)
-        fallthrough_post = ret_post if is_void else z3.BoolVal(False)
-
-        # Compute backward WP of the entire function body
-        self._caller_dec = None
-        dec_entry_checks: list[z3.BoolRef] = []
+    def _function(self, fn: FnDecl, inputs: Env) -> None:
+        t = self.terms
+        self._fn, self._old = fn, inputs
+        self._measure: Optional[Term] = None
         if fn.decreases is not None:
-            d_dom: list[z3.BoolRef] = []
-            self._caller_dec = eval_spec_expr(fn.decreases, old_sym, old_sym, types, self.reg, self.spec_fns, d_dom)
-            dec_entry_checks.extend(d_dom)
-            dec_entry_checks.append(self._caller_dec >= 0)
-        wp_body = self._wp_block(fn.body, fallthrough_post, ret_post, ret_sym, sym, types)
-        full_goal = z3.And(*req_domain_checks, *dec_entry_checks, wp_body) if (req_domain_checks or dec_entry_checks) else wp_body
+            (self._measure,), defined = self._spec(fn.decreases, inputs, inputs)
+            self._prove("spec_domain", "decreases has a meaning", fn.decreases.span, defined)
+            self._prove("fn_decreases_nonneg", "decreases is not negative", fn.decreases.span, t.le(t.int(0), self._measure))
+        env = dict(inputs)
+        if not self._block(fn.body or [], env) and _is_void(fn.return_type):
+            self._return(None, env)
 
-        assumptions = [*param_qf_bounds, *old_eqs, *req_clauses]
-        out: list[Query] = []
-        for idx, conjunct in enumerate(_flatten_and(full_goal), start=1):
-            base = [*assumptions, z3.Not(conjunct)]
-            scripts: list[str] = []
-            if any(_contains_mod(e) for e in base) and any(_contains_quantifier(e) for e in base):
-                u_mod = z3.Function(self.reg.fresh_name("wp_umod"), z3.IntSort(), z3.IntSort(), z3.IntSort())
-                cache: dict[int, z3.ExprRef] = {}
-                scripts.append(script([_abstract_mod_expr(e, u_mod, cache) for e in base]))
-            scripts.append(script(base))
-            if self._array_axioms:
-                scripts.append(script([*self._array_axioms, *base]))
-            out.append(
-                Query(
-                    fn_name=fn.name,
-                    rule="wp_obligation",
-                    message=f"Backward WP obligation #{idx} of '{fn.name}'",
-                    line=fn.span.line,
-                    col=fn.span.col,
-                    scripts=tuple(scripts),
-                )
-            )
-        return out
+    def _return(self, result: Optional[Value], env: Env) -> None:
+        # A parameter that is not `mut` keeps the caller's value in ensures, even where the body hides its name.
+        after = {p.name: env[p.name] if p.mutable else self._old[p.name] for p in self._fn.params}
+        if result is not None:
+            after["result"] = result
+        self._claims("postcondition", self._fn.ensures, after, self._old)
 
-    # ------------------------------------------------------------------
-    # Backward Weakest Precondition Rules
-    # ------------------------------------------------------------------
+    # -- values ------------------------------------------------------------
 
-    def _wp_block(
-        self,
-        stmts: list[Stmt],
-        post: z3.BoolRef,
-        ret_post: z3.BoolRef,
-        ret_sym: Optional[z3.ExprRef],
-        sym: dict[str, z3.ExprRef],
-        types: dict[str, TypeNode],
-    ) -> z3.BoolRef:
-        assert self.reg is not None
-        # Pre-register lexical `LetStmt` symbols in forward scope order so inner statements see them,
-        # while strictly isolating block-local bindings from outer scopes.
-        scoped_sym = dict(sym)
-        scoped_types = dict(types)
-        stmt_envs: list[tuple[Stmt, dict[str, z3.ExprRef], dict[str, TypeNode], Optional[z3.ExprRef]]] = []
+    def _any(self, label: str, t: TypeNode) -> Value:
+        return tuple(self.terms.fresh(label, p.sort, p.limits) for p in self.layout.parts(t))
+
+    def _default(self, t: TypeNode) -> Value:
+        """Fills the places of an array or map that hold nothing. No rule ever looks at them."""
+        found = []
+        for p in self.layout.parts(t):
+            value = self.terms.false if p.sort[-1] == BOOL else self.terms.int(0)
+            for index in reversed(p.sort[:-1]):
+                value = self.terms.constant(index, value)
+            found.append(value)
+        return tuple(found)
+
+    def _at(self, parts: Value, place: Term) -> Value:
+        return tuple(self.terms.apply(f, place) for f in parts)
+
+    def _with(self, parts: Value, place: Term, new: Value) -> Value:
+        return tuple(self.terms.store(f, place, v) for f, v in zip(parts, new))
+
+    def _choice(self, condition: Term, a: Value, b: Value) -> Value:
+        return tuple(self.terms.ite(condition, x, y) for x, y in zip(a, b))
+
+    def _inside(self, array: Value, place: Term) -> Term:
+        return self.terms.and_(self.terms.le(self.terms.int(0), place), self.terms.lt(place, array[0]))
+
+    def _equal(self, a: Value, b: Value, t: TypeNode) -> Term:
+        """The same value, whatever is in the places that hold nothing."""
+        terms = self.terms
+        if all(x is y for x, y in zip(a, b)):
+            return terms.true
+        if isinstance(t, ArrayType):
+            same_length = terms.eq(a[0], b[0])
+            for known in (a[0], b[0]):
+                if known.op == "int" and known.data <= MAX_SPELLED_OUT:
+                    return terms.and_(same_length, *(
+                        self._equal(self._at(a[1:], terms.int(i)), self._at(b[1:], terms.int(i)), t.elem) for i in range(known.data)))
+            place = terms.binder(INT)
+            same = self._equal(self._at(a[1:], place), self._at(b[1:], place), t.elem)
+            return terms.and_(same_length, terms.forall([place], terms.implies(self._inside(a, place), same)))
+        if isinstance(t, MapType):
+            key = terms.binder(self.layout.index(t.key))
+            there, also = terms.apply(a[0], key), terms.apply(b[0], key)
+            same = self._equal(self._at(a[1:], key), self._at(b[1:], key), t.val)
+            limits = self.layout.scalar_limits(t.key)
+            possible = terms.within(key, limits) if limits != Range() else terms.true
+            return terms.forall([key], terms.implies(possible, terms.and_(terms.eq(there, also), terms.implies(there, same))))
+        if isinstance(t, StructType) and t.name not in self.layout.enums:
+            fields = [(self.layout.field(t.name, f.name)) for f in self.layout.structs[t.name].fields]
+            return terms.and_(*(self._equal(a[where], b[where], of) for where, of in fields))
+        return terms.eq(a[0], b[0])
+
+    def _variant(self, e: tuple[str, str] | EnumLit) -> Term:
+        enum, variant = (e.enum_name, e.variant) if isinstance(e, EnumLit) else e
+        return self.terms.int(self.layout.enums[enum].variants.index(variant))
+
+    # -- contract expressions ----------------------------------------------
+
+    def _spec(self, e: Expr, env: Env, old: Env) -> tuple[Value, Term]:
+        """The value, and the condition under which the expression has one at all.
+
+        `a && b`, `a || b`, `a ==> b`, `if` and `match` only need the parts that they look at. Numbers have no size limit."""
+        t = self.terms
+
+        def each(*parts: Expr) -> tuple[list[Value], Term]:
+            found = [self._spec(p, env, old) for p in parts]
+            return [v for v, _ in found], t.and_(*(d for _, d in found))
+
+        if isinstance(e, IntLit):
+            return (t.int(e.value),), t.true
+        if isinstance(e, BoolLit):
+            return (t.bool(e.value),), t.true
+        if isinstance(e, EnumLit):
+            return (self._variant(e),), t.true
+        if isinstance(e, VarExpr):
+            return env[e.name], t.true
+        if isinstance(e, OldExpr):
+            return self._spec(e.expr, old, old)
+        if isinstance(e, CastExpr):
+            [value], ok = each(e.expr)
+            return value, t.and_(ok, t.within(value[0], self.layout.scalar_limits(e.target_type)))
+        if isinstance(e, UnaryOp):
+            [(value,)], ok = each(e.operand)
+            return (t.not_(value) if e.op == "!" else t.sub(t.int(0), value),), ok
+        if isinstance(e, BinOp) and e.op in ("&&", "||", "==>"):
+            (a,), ok = self._spec(e.left, env, old)
+            (b,), also = self._spec(e.right, env, old)
+            looked_at = t.not_(a) if e.op == "||" else a
+            value = t.and_(a, b) if e.op == "&&" else t.or_(a, b) if e.op == "||" else t.implies(a, b)
+            return (value,), t.and_(ok, t.implies(looked_at, also))
+        if isinstance(e, BinOp):
+            [a, b], ok = each(e.left, e.right)
+            if e.op in ("/", "%"):
+                ok = t.and_(ok, t.not_(t.eq(b[0], t.int(0))))
+            return (self._operation(e, a, b),), ok
+        if isinstance(e, IndexExpr):
+            [container, (place,)], ok = each(e.target, e.index)
+            held = t.apply(container[0], place) if isinstance(_type(e.target), MapType) else self._inside(container, place)
+            return self._at(container[1:], place), t.and_(ok, held)
+        if isinstance(e, FieldExpr):
+            [value], ok = each(e.target)
+            return value[self._field(e)], ok
+        if isinstance(e, StructLit):
+            values, ok = each(*(v for _, v in e.fields))
+            return self._struct(e, values), ok
+        if isinstance(e, ArrayLit):
+            values, ok = each(*e.elements)
+            return self._array(e, values), ok
+        if isinstance(e, MapLit):
+            keys, ok = each(*(k for k, _ in e.entries))
+            values, also = each(*(v for _, v in e.entries))
+            limits = self.layout.scalar_limits(_map(e).key)
+            return self._mapping(e, [k[0] for k in keys], values), t.and_(ok, also, *(t.within(k[0], limits) for k in keys if limits != Range()))
+        if isinstance(e, IfExpr):
+            (c,), ok = self._spec(e.cond, env, old)
+            (a, first), (b, second) = self._spec(e.then_expr, env, old), self._spec(e.else_expr, env, old)
+            return self._choice(c, a, b), t.and_(ok, t.implies(c, first), t.implies(t.not_(c), second))
+        if isinstance(e, MatchExpr):
+            (subject,), ok = self._spec(e.scrutinee, env, old)
+            arms = [(self._hits(subject, arm.pattern), *self._spec(arm.body, env, old)) for arm in e.arms]
+            value, defined = arms[-1][1:]
+            for hit, this, its in reversed(arms[:-1]):
+                value, defined = self._choice(hit, this, value), t.ite(hit, its, defined)
+            return value, t.and_(ok, defined)
+        if isinstance(e, CallExpr):
+            args, ok = each(*e.args)
+            if e.callee in self.spec_fns:
+                value, defined = self._inline(self.spec_fns[e.callee], args)
+                return value, t.and_(ok, defined)
+            return self._builtin(e, args), ok
+        if isinstance(e, QuantifierExpr):
+            return self._quantified(e, env, old)
+        raise WPUnsupported(f"{type(e).__name__} in a contract")
+
+    def _quantified(self, e: QuantifierExpr, env: Env, old: Env) -> tuple[Value, Term]:
+        t, binders, possible, scope = self.terms, [], [], {}
+        for name, of in e.binders:
+            parts = self.layout.parts(of)
+            if any(len(p.sort) > 1 for p in parts):
+                raise NotExpressible(f"`{e.kind}` over {type_to_str(of)}: plain logic only ranges over numbers, flags, enums and structs of them")
+            scope[name] = tuple(t.binder(p.sort[0]) for p in parts)
+            binders += scope[name]
+            possible += [t.within(v, p.limits) for v, p in zip(scope[name], parts) if p.limits != Range()]
+        (body,), defined = self._spec(e.body, {**env, **scope}, {**old, **scope})
+        inside = t.and_(*possible)
+        value = t.forall(binders, t.implies(inside, body)) if e.kind == "forall" else t.exists(binders, t.and_(inside, body))
+        return (value,), t.forall(binders, t.implies(inside, defined))
+
+    def _inline(self, fn: SpecFnDecl, args: list[Value]) -> tuple[Value, Term]:
+        key = (fn.name, *(x.number for v in args for x in v))
+        if key not in self._inlined:
+            scope, t = dict(zip((p.name for p in fn.params), args)), self.terms
+            defined = t.true
+            for clause in fn.requires:
+                (truth,), ok = self._spec(clause, scope, scope)
+                defined = t.and_(defined, t.implies(defined, t.and_(ok, truth)))
+            value, ok = self._spec(fn.body, scope, scope)
+            self._inlined[key] = value, t.and_(defined, t.implies(defined, ok))
+        return self._inlined[key]
+
+    # -- what contracts and programs have in common --------------------------
+
+    def _operation(self, e: BinOp, left: Value, right: Value) -> Term:
+        t = self.terms
+        if e.op in ("==", "!="):
+            same = self._equal(left, right, _type(e.left))
+            return same if e.op == "==" else t.not_(same)
+        (a,), (b,) = left, right
+        make = {"+": t.add, "-": t.sub, "*": t.mul, "/": t.quotient, "%": t.remainder, "<": t.lt, "<=": t.le}
+        if e.op in (">", ">="):
+            return t.lt(b, a) if e.op == ">" else t.le(b, a)
+        if e.op not in make:
+            raise WPUnsupported(f"operator {e.op}")
+        return make[e.op](a, b)
+
+    def _field(self, e: FieldExpr) -> slice:
+        of = _type(e.target)
+        assert isinstance(of, StructType)
+        return self.layout.field(of.name, e.field)[0]
+
+    def _struct(self, e: StructLit, values: list[Value]) -> Value:
+        given = dict(zip((name for name, _ in e.fields), values))
+        return tuple(x for f in self.layout.structs[e.struct_name].fields for x in given[f.name])
+
+    def _array(self, e: ArrayLit, values: list[Value]) -> Value:
+        of, t = _type(e), self.terms
+        assert isinstance(of, ArrayType)
+        parts = tuple(t.constant(INT, v) for v in self._default(of.elem))
+        for i, value in enumerate(values):
+            parts = self._with(parts, t.int(i), value)
+        return (t.int(len(values)), *parts)
+
+    def _mapping(self, e: MapLit, keys: list[Term], values: list[Value]) -> Value:
+        found = self._default(_map(e))
+        for key, value in zip(keys, values):
+            found = self._with(found, key, (self.terms.true, *value))
+        return found
+
+    def _hits(self, subject: Term, pattern: Optional[tuple[str, str]]) -> Term:
+        return self.terms.true if pattern is None else self.terms.eq(subject, self._variant(pattern))
+
+    def _builtin(self, e: CallExpr, args: list[Value]) -> Value:
+        t = self.terms
+        if e.callee == "len":
+            return args[0][:1]
+        if e.callee == "has_key":
+            return (t.apply(args[0][0], args[1][0]),)
+        if e.callee == "get_or":
+            return self._choice(t.apply(args[0][0], args[1][0]), self._at(args[0][1:], args[1][0]), args[2])
+        raise WPUnsupported(f"call of '{e.callee}'")
+
+    # -- program expressions -------------------------------------------------
+
+    def _run(self, e: Expr, env: Env) -> Value:
+        """The value of an expression in a program. Everything that could go wrong becomes an obligation."""
+        t = self.terms
+        if isinstance(e, IntLit):
+            return (t.int(e.value),)
+        if isinstance(e, BoolLit):
+            return (t.bool(e.value),)
+        if isinstance(e, EnumLit):
+            return (self._variant(e),)
+        if isinstance(e, VarExpr):
+            return env[e.name]
+        if isinstance(e, CastExpr):
+            value = self._run(e.expr, env)
+            self._fits(value[0], e.target_type, e)
+            return value
+        if isinstance(e, UnaryOp):
+            (value,) = self._run(e.operand, env)
+            if e.op == "!":
+                return (t.not_(value),)
+            result = t.sub(t.int(0), value)
+            self._fits(result, _type(e), e)
+            return (result,)
+        if isinstance(e, BinOp) and e.op in ("&&", "||"):
+            (a,) = self._run(e.left, env)
+            with self._when(a if e.op == "&&" else t.not_(a)):
+                (b,) = self._run(e.right, env)
+            return (t.and_(a, b) if e.op == "&&" else t.or_(a, b),)
+        if isinstance(e, BinOp):
+            left, right = self._run(e.left, env), self._run(e.right, env)
+            if e.op in ("/", "%"):
+                self._prove("div_by_zero", f"the right side of `{e.op}` is not zero", e.span, t.not_(t.eq(right[0], t.int(0))))
+                of = _type(e)
+                if isinstance(of, PrimitiveType) and of.name in SIGNED_FIXED_INT_TYPES:
+                    lowest = t.eq(left[0], t.int(INT_BOUNDS[of.name][0]))
+                    self._prove("int_overflow", f"`{e.op}` fits into {of.name}", e.span, t.not_(t.and_(lowest, t.eq(right[0], t.int(-1)))))
+            result = self._operation(e, left, right)
+            if e.op in ("+", "-", "*"):
+                self._fits(result, _type(e), e)
+            return (result,)
+        if isinstance(e, IndexExpr):
+            container, (place,) = self._run(e.target, env), self._run(e.index, env)
+            self._reach(e, container, place)
+            return self._at(container[1:], place)
+        if isinstance(e, FieldExpr):
+            return self._run(e.target, env)[self._field(e)]
+        if isinstance(e, StructLit):
+            return self._struct(e, [self._run(v, env) for _, v in e.fields])
+        if isinstance(e, ArrayLit):
+            return self._array(e, [self._run(v, env) for v in e.elements])
+        if isinstance(e, MapLit):
+            entries = [(self._run(k, env)[0], self._run(v, env)) for k, v in e.entries]
+            return self._mapping(e, [k for k, _ in entries], [v for _, v in entries])
+        if isinstance(e, IfExpr):
+            (c,) = self._run(e.cond, env)
+            with self._when(c):
+                a = self._run(e.then_expr, env)
+            with self._when(t.not_(c)):
+                b = self._run(e.else_expr, env)
+            return self._choice(c, a, b)
+        if isinstance(e, MatchExpr):
+            (subject,) = self._run(e.scrutinee, env)
+            arms, missed = [], t.true
+            for arm in e.arms:
+                hit = self._hits(subject, arm.pattern)
+                with self._when(t.and_(missed, hit)):
+                    arms.append((hit, self._run(arm.body, env)))
+                missed = t.and_(missed, t.not_(hit))
+            value = arms[-1][1]
+            for hit, this in reversed(arms[:-1]):
+                value = self._choice(hit, this, value)
+            return value
+        if isinstance(e, CallExpr):
+            args = [self._run(a, env) for a in e.args]
+            return self._call(self.fns[e.callee], e, args, env) if e.callee in self.fns else self._builtin(e, args)
+        raise WPUnsupported(f"{type(e).__name__} in a program")
+
+    def _fits(self, value: Term, of: TypeNode, e: Expr) -> None:
+        if is_fixed_int_type(of):
+            self._prove("int_overflow", f"the value fits into {type_to_str(of)}", e.span, self.terms.within(value, self.layout.scalar_limits(of)))
+
+    def _reach(self, e: IndexExpr, container: Value, place: Term) -> None:
+        if isinstance(_type(e.target), MapType):
+            self._prove("map_key_present", "the key is in the map", e.span, self.terms.apply(container[0], place))
+        else:
+            self._prove("array_bounds", "the index is inside the array", e.span, self._inside(container, place))
+
+    def _call(self, callee: FnDecl, e: CallExpr, args: list[Value], env: Env) -> Value:
+        t, before = self.terms, dict(zip((p.name for p in callee.params), args))
+        known = []  # that a clause has a meaning follows from the ones before it; the callee's own obligations say so
+        for i, clause in enumerate(callee.requires, start=1):
+            (truth,), defined = self._spec(clause, before, before)
+            self._prove("call_precondition", f"requires #{i} of '{callee.name}' holds here", e.span, truth, *known)
+            known += [defined, truth]
+        if callee.name in self._cycle.get(self._fn.name, ()):
+            assert callee.decreases is not None and self._measure is not None
+            (measure,), defined = self._spec(callee.decreases, before, before)
+            self._prove("spec_domain", f"decreases of '{callee.name}' has a meaning here", e.span, defined, *known)
+            self._prove("fn_decreases_nonneg", f"decreases of '{callee.name}' is not negative here", e.span, t.le(t.int(0), measure), *known)
+            self._prove("fn_decreases_strict", f"decreases of '{callee.name}' is smaller than that of '{self._fn.name}'", e.span,
+                        t.lt(measure, self._measure), *known)
+        after = dict(before)
+        for p, a in zip(callee.params, e.args):
+            if p.mutable:
+                if e is not self._effect or not isinstance(a, VarExpr):
+                    raise WPUnsupported(f"the call of '{callee.name}' changes a variable in the middle of an expression")
+                after[p.name] = env[a.name] = self._any(a.name, p.type_ann)
+        result = self._any(callee.name, callee.return_type)
+        if not _is_void(callee.return_type):
+            after["result"] = result
+        for clause in callee.ensures:
+            (truth,), defined = self._spec(clause, after, before)
+            self._assume(t.and_(defined, truth))
+        return result
+
+    # -- statements ----------------------------------------------------------
+
+    def _whole(self, e: Expr, env: Env) -> Value:
+        """An expression in a place where a call may change variables: the whole right side of a statement."""
+        self._effect = e
+        value = self._run(e, env)
+        self._effect = None
+        return value
+
+    def _block(self, stmts: list[Stmt], env: Env) -> bool:
+        """Updates `env`. True if no run gets past the block, because every one has returned."""
+        hidden: dict[str, Optional[Value]] = {}  # what a name meant outside, if the block declares it again
+        types, self._types = self._types, dict(self._types)
+        gone = False
         for s in stmts:
             if isinstance(s, LetStmt):
-                vt = s.inferred_type or s.type_ann or PrimitiveType("int", s.span)
-                local_sym = self.reg.fresh_const(self.reg.fresh_name(f"wp_{s.name}"), vt)
-                # RHS of `let` sees the env BEFORE `s.name` is bound
-                stmt_envs.append((s, dict(scoped_sym), dict(scoped_types), local_sym))
-                scoped_sym[s.name] = local_sym
-                scoped_types[s.name] = vt
+                value = self._whole(s.value, env)
+                hidden.setdefault(s.name, env.get(s.name))
+                env[s.name] = value
+                self._types[s.name] = s.inferred_type or _type(s.value)
+            elif gone := self._statement(s, env):
+                break
+        self._types = types
+        for name, value in hidden.items():
+            if value is None:
+                del env[name]
             else:
-                stmt_envs.append((s, dict(scoped_sym), dict(scoped_types), None))
+                env[name] = value
+        return gone
 
-        q = post
-        for s, env_before, types_before, local_sym in reversed(stmt_envs):
-            q = self._wp_stmt(s, q, ret_post, ret_sym, env_before, types_before, local_sym)
-        return q
+    def _statement(self, s: Stmt, env: Env) -> bool:
+        t = self.terms
+        if isinstance(s, AssignStmt):
+            value = self._whole(s.value, env)  # first: it may change what the left side means
+            self._assign(s.target, value, env)
+        elif isinstance(s, ExprStmt):
+            self._whole(s.expr, env)
+        elif isinstance(s, AssertStmt):
+            (truth,), defined = self._spec(s.expr, env, self._old)
+            self._prove("spec_domain", "the assertion has a meaning", s.span, defined)
+            self._prove("assert", "the assertion holds", s.span, truth, defined)
+            self._assume(t.and_(defined, truth))
+        elif isinstance(s, ReturnStmt):
+            self._return(None if s.value is None else self._whole(s.value, env), env)
+            self._assume(t.false)
+            return True
+        elif isinstance(s, IfStmt):
+            return self._if(s, env)
+        elif isinstance(s, WhileStmt):
+            self._while(s, env)
+        else:
+            raise WPUnsupported(type(s).__name__)
+        return False
 
-    def _wp_stmt(
-        self,
-        stmt: Stmt,
-        post: z3.BoolRef,
-        ret_post: z3.BoolRef,
-        ret_sym: Optional[z3.ExprRef],
-        sym: dict[str, z3.ExprRef],
-        types: dict[str, TypeNode],
-        local_sym: Optional[z3.ExprRef],
-    ) -> z3.BoolRef:
-        assert self.reg is not None
+    def _if(self, s: IfStmt, env: Env) -> bool:
+        (condition,) = self._whole(s.cond, env)
+        first, second = dict(env), dict(env)
+        with self._when(condition):
+            gone = self._block(s.then_block, first)
+        with self._when(self.terms.not_(condition)):
+            also_gone = self._block(s.else_block or [], second)
+        for name in env:
+            env[name] = second[name] if gone else first[name] if also_gone else self._choice(condition, first[name], second[name])
+        return gone and also_gone
 
-        if isinstance(stmt, LetStmt):
-            assert local_sym is not None
-            val_z3, safety, call_hyps, mut_subs = self._eval_expr(stmt.value, sym, types)
-            q_sub = z3.substitute(post, (local_sym, val_z3))
-            if mut_subs:
-                q_sub = z3.substitute(q_sub, *mut_subs)
-            body = z3.Implies(z3.And(*call_hyps), q_sub) if call_hyps else q_sub
-            return z3.And(*safety, body) if safety else body
-
-        if isinstance(stmt, AssignStmt):
-            val_z3, val_safety, call_hyps, mut_subs = self._eval_expr(stmt.value, sym, types)
-            root_name, updated_root, lhs_safety = self._build_lvalue_update(stmt.target, val_z3, sym, types)
-            q_sub = z3.substitute(post, (sym[root_name], updated_root))
-            if mut_subs:
-                q_sub = z3.substitute(q_sub, *mut_subs)
-            body = z3.Implies(z3.And(*call_hyps), q_sub) if call_hyps else q_sub
-            all_safety = [*val_safety, *lhs_safety]
-            return z3.And(*all_safety, body) if all_safety else body
-
-        if isinstance(stmt, ReturnStmt):
-            if stmt.value is None:
-                return ret_post
-            assert ret_sym is not None
-            val_z3, safety, call_hyps, mut_subs = self._eval_expr(stmt.value, sym, types)
-            q_sub = z3.substitute(ret_post, (ret_sym, val_z3))
-            if mut_subs:
-                q_sub = z3.substitute(q_sub, *mut_subs)
-            body = z3.Implies(z3.And(*call_hyps), q_sub) if call_hyps else q_sub
-            return z3.And(*safety, body) if safety else body
-
-        if isinstance(stmt, AssertStmt):
-            checks: list[z3.BoolRef] = []
-            cond_z3 = eval_spec_expr(stmt.expr, sym, self._old_sym, types, self.reg, self.spec_fns, checks)
-            parts: list[z3.BoolRef] = [*checks, cond_z3, z3.Implies(cond_z3, post)]
-            return z3.And(*parts)
-
-        if isinstance(stmt, ExprStmt):
-            _, safety, call_hyps, mut_subs = self._eval_expr(stmt.expr, sym, types)
-            q_sub = z3.substitute(post, *mut_subs) if mut_subs else post
-            body = z3.Implies(z3.And(*call_hyps), q_sub) if call_hyps else q_sub
-            return z3.And(*safety, body) if safety else body
-
-        if isinstance(stmt, IfStmt):
-            cond_z3, cond_safety, call_hyps, mut_subs = self._eval_expr(stmt.cond, sym, types)
-            # Linear-size WP (Flanagan-Saxe style): when neither branch returns/loops/calls, summarize both
-            # branches symbolically into single `If(cond, then_v, else_v)` updates so `post` is substituted ONCE.
-            then_sl = self._straight_line_effect(stmt.then_block, sym, types)
-            else_sl = self._straight_line_effect(stmt.else_block, sym, types) if stmt.else_block else ({}, [])
-            if then_sl is not None and else_sl is not None:
-                t_eff, t_safe = then_sl
-                e_eff, e_safe = else_sl
-                all_mod = sorted(set(t_eff) | set(e_eff))
-                merged_subs = [
-                    (sym[v], z3.If(cond_z3, t_eff.get(v, sym[v]), e_eff.get(v, sym[v])))
-                    for v in all_mod
-                ]
-                q_after = z3.substitute(post, *merged_subs) if merged_subs else post
-                branch_safe: list[z3.BoolRef] = []
-                if t_safe:
-                    branch_safe.append(z3.Implies(cond_z3, z3.And(*t_safe)))
-                if e_safe:
-                    branch_safe.append(z3.Implies(z3.Not(cond_z3), z3.And(*e_safe)))
-                branch = z3.And(*branch_safe, q_after) if branch_safe else q_after
+    def _assign(self, target: Expr, value: Value, env: Env) -> None:
+        steps: list[tuple[Value, Any]] = []  # from the variable inwards: the whole, and where in it the next part is
+        path: list[Expr] = []
+        while isinstance(target, (IndexExpr, FieldExpr)):
+            path.append(target)
+            target = target.target
+        if not isinstance(target, VarExpr):
+            raise WPUnsupported("assignment to something that is not a variable or a part of one")
+        inner = env[target.name]
+        for i, step in enumerate(reversed(path)):
+            if isinstance(step, FieldExpr):
+                where: Any = self._field(step)
+                steps.append((inner, where))
+                inner = inner[where]
+                continue
+            assert isinstance(step, IndexExpr)
+            (where,) = self._run(step.index, env)
+            last = i == len(path) - 1
+            if not (last and isinstance(_type(step.target), MapType)):  # writing a new key is what maps are for
+                self._reach(step, inner, where)
+            steps.append((inner, where))
+            inner = self._at(inner[1:], where)
+        for whole, where in reversed(steps):
+            if isinstance(where, slice):
+                value = (*whole[:where.start], *value, *whole[where.stop:])
+            elif len(whole[0].sort) == 1:
+                value = (whole[0], *self._with(whole[1:], where, value))  # an array keeps its length
             else:
-                wp_then = self._wp_block(stmt.then_block, post, ret_post, ret_sym, sym, types)
-                wp_else = self._wp_block(stmt.else_block, post, ret_post, ret_sym, sym, types) if stmt.else_block else post
-                branch = z3.And(z3.Implies(cond_z3, wp_then), z3.Implies(z3.Not(cond_z3), wp_else))
-            if mut_subs:
-                branch = z3.substitute(branch, *mut_subs)
-            body = z3.Implies(z3.And(*call_hyps), branch) if call_hyps else branch
-            return z3.And(*cond_safety, body) if cond_safety else body
+                value = self._with(whole, where, (self.terms.true, *value))  # a map has the key from now on
+        env[target.name] = value
 
-        if isinstance(stmt, WhileStmt):
-            return self._wp_while(stmt, post, ret_post, ret_sym, sym, types)
+    def _while(self, s: WhileStmt, env: Env) -> None:
+        t = self.terms
+        if s.decreases is None:
+            self._prove("loop_decreases_missing", "the loop says why it ends", s.span, t.false)
+            s_decreases: Expr = IntLit(0, s.span)
+        else:
+            s_decreases = s.decreases
+        self._claims("loop_invariant_entry", s.invariants, env, self._old)
+        named = self._changed([s], frozenset())
+        changed = [name for name in env if name in named]
+        start = self._facts
 
-        raise WPUnsupported(f"Unsupported statement in WP: {type(stmt).__name__}")
+        def any_state() -> Env:
+            """Some state in which the loop condition is looked at."""
+            state = {**env, **{name: self._any(name, self._types[name]) for name in changed}}
+            for clause in s.invariants:
+                (truth,), defined = self._spec(clause, state, self._old)
+                self._assume(t.and_(defined, truth))
+            return state
 
-    def _straight_line_effect(
-        self,
-        stmts: list[Stmt],
-        sym: dict[str, z3.ExprRef],
-        types: dict[str, TypeNode],
-    ) -> Optional[tuple[dict[str, z3.ExprRef], list[z3.BoolRef]]]:
-        """Summarize a straight-line block (no return/while/assert/call-hyps) as `{outer_var: new_z3_val}` + safety checks."""
-        cur_env = dict(sym)
-        cur_types = dict(types)
-        modified: set[str] = set()
-        safety: list[z3.BoolRef] = []
-        outer_keys = set(sym)
+        state = any_state()
+        (condition,) = self._whole(s.cond, state)
+        with self._when(condition):
+            (before,), defined = self._spec(s_decreases, state, self._old)
+            self._prove("spec_domain", "decreases has a meaning", s_decreases.span, defined)
+            self._prove("loop_decreases_nonneg", "decreases is not negative", s_decreases.span, t.le(t.int(0), before))
+            if not self._block(s.body, state):
+                self._claims("loop_invariant_preserve", s.invariants, state, self._old)
+                invariants = []
+                for clause in s.invariants:
+                    (truth,), defined = self._spec(clause, state, self._old)
+                    invariants += [defined, truth]
+                (after,), defined = self._spec(s_decreases, state, self._old)
+                self._prove("spec_domain", "decreases has a meaning after the body", s_decreases.span, defined, *invariants)
+                self._prove("loop_decreases_strict", "decreases gets smaller", s_decreases.span, t.lt(after, before), *invariants)
+        self._facts = start
+        env.update(any_state())
+        proved, self.obligations = self.obligations, []  # the condition was checked above, for every state
+        (condition,) = self._whole(s.cond, env)
+        self.obligations = proved
+        self._assume(t.not_(condition))
 
+    def _changed(self, stmts: list[Stmt], local: frozenset[str]) -> set[str]:
+        """The variables from outside that these statements may write to. `local` hides the ones with the same name."""
+        found: set[str] = set()
         for s in stmts:
+            for e in _expressions([v for v in vars(s).values() if isinstance(v, Expr)]):
+                if isinstance(e, CallExpr) and e.callee in self.fns:
+                    found |= {a.name for a, p in zip(e.args, self.fns[e.callee].params) if p.mutable and isinstance(a, VarExpr)} - local
             if isinstance(s, LetStmt):
-                val, sf, hyps, msubs = self._eval_expr(s.value, cur_env, cur_types)
-                if hyps or msubs:
-                    return None
-                safety.extend(sf)
-                vt = s.inferred_type or s.type_ann or PrimitiveType("int", s.span)
-                cur_env[s.name] = val
-                cur_types[s.name] = vt
+                local |= {s.name}
             elif isinstance(s, AssignStmt):
-                val, sf, hyps, msubs = self._eval_expr(s.value, cur_env, cur_types)
-                if hyps or msubs:
-                    return None
-                root, updated, lhs_sf = self._build_lvalue_update(s.target, val, cur_env, cur_types)
-                safety.extend(sf)
-                safety.extend(lhs_sf)
-                cur_env[root] = updated
-                if root in outer_keys:
-                    modified.add(root)
+                target = s.target
+                while isinstance(target, (IndexExpr, FieldExpr)):
+                    target = target.target
+                if isinstance(target, VarExpr) and target.name not in local:
+                    found.add(target.name)
             elif isinstance(s, IfStmt):
-                c, csf, chyps, csubs = self._eval_expr(s.cond, cur_env, cur_types)
-                if chyps or csubs:
-                    return None
-                te = self._straight_line_effect(s.then_block, cur_env, cur_types)
-                ee = self._straight_line_effect(s.else_block, cur_env, cur_types) if s.else_block else ({}, [])
-                if te is None or ee is None:
-                    return None
-                safety.extend(csf)
-                if te[1]:
-                    safety.append(z3.Implies(c, z3.And(*te[1])))
-                if ee[1]:
-                    safety.append(z3.Implies(z3.Not(c), z3.And(*ee[1])))
-                for v in set(te[0]) | set(ee[0]):
-                    cur_env[v] = z3.If(c, te[0].get(v, cur_env[v]), ee[0].get(v, cur_env[v]))
-                    if v in outer_keys:
-                        modified.add(v)
-            else:
-                return None
-
-        return {v: cur_env[v] for v in modified}, safety
-
-    def _collect_mod_vars(self, stmts: list[Stmt], out: set[str]) -> None:
-        for s in stmts:
-            if isinstance(s, AssignStmt):
-                root = self._root_var(s.target)
-                if root is not None:
-                    out.add(root)
-                self._collect_mut_calls(s.value, out)
-            elif isinstance(s, IfStmt):
-                self._collect_mut_calls(s.cond, out)
-                self._collect_mod_vars(s.then_block, out)
-                if s.else_block:
-                    self._collect_mod_vars(s.else_block, out)
+                found |= self._changed(s.then_block, local) | self._changed(s.else_block or [], local)
             elif isinstance(s, WhileStmt):
-                self._collect_mut_calls(s.cond, out)
-                self._collect_mod_vars(s.body, out)
-            elif isinstance(s, LetStmt):
-                self._collect_mut_calls(s.value, out)
-            elif isinstance(s, ExprStmt):
-                self._collect_mut_calls(s.expr, out)
-            elif isinstance(s, ReturnStmt) and s.value is not None:
-                self._collect_mut_calls(s.value, out)
+                found |= self._changed(s.body, local)
+        return found
 
-    def _collect_mut_calls(self, expr: Expr, out: set[str]) -> None:
-        if isinstance(expr, CallExpr) and expr.callee in self.fns:
-            callee = self.fns[expr.callee]
-            for arg, param in zip(expr.args, callee.params):
-                if param.mutable and isinstance(arg, VarExpr):
-                    out.add(arg.name)
-            for a in expr.args:
-                self._collect_mut_calls(a, out)
-        elif isinstance(expr, BinOp):
-            self._collect_mut_calls(expr.left, out)
-            self._collect_mut_calls(expr.right, out)
-        elif isinstance(expr, UnaryOp):
-            self._collect_mut_calls(expr.operand, out)
 
-    def _root_var(self, target: Expr) -> Optional[str]:
-        if isinstance(target, VarExpr):
-            return target.name
-        if isinstance(target, (IndexExpr, FieldExpr)):
-            return self._root_var(target.target)
-        return None
+def _is_void(t: TypeNode) -> bool:
+    return isinstance(t, PrimitiveType) and t.name == "void"
 
-    def _wp_while(
-        self,
-        stmt: WhileStmt,
-        post: z3.BoolRef,
-        ret_post: z3.BoolRef,
-        ret_sym: Optional[z3.ExprRef],
-        sym: dict[str, z3.ExprRef],
-        types: dict[str, TypeNode],
-    ) -> z3.BoolRef:
-        assert self.reg is not None
-        if stmt.decreases is None:
-            return z3.BoolVal(False)
 
-        mod_vars: set[str] = set()
-        self._collect_mod_vars(stmt.body, mod_vars)
-        mod_vars = {v for v in mod_vars if v in sym}
+def _type(e: Expr) -> TypeNode:
+    if isinstance(e, (BoolLit, QuantifierExpr)):
+        return PrimitiveType("bool", e.span)
+    found = getattr(e, "inferred_type", None)
+    if found is None:
+        raise WPUnsupported(f"{type(e).__name__} without a type")
+    return found
 
-        def eval_invs(env: dict[str, z3.ExprRef]) -> tuple[list[z3.BoolRef], list[z3.BoolRef]]:
-            invs: list[z3.BoolRef] = []
-            dom_checks: list[z3.BoolRef] = []
-            for inv in stmt.invariants:
-                checks: list[z3.BoolRef] = []
-                iz = eval_spec_expr(inv, env, self._old_sym, types, self.reg, self.spec_fns, checks)
-                if checks:
-                    dom_checks.append(z3.Implies(z3.And(*invs) if invs else z3.BoolVal(True), z3.And(*checks)))
-                invs.append(iz)
-            return invs, dom_checks
 
-        # 1. Entry: invariant + invariant domain checks must hold in current `sym`
-        entry_invs, entry_dom = eval_invs(sym)
+def _map(e: MapLit) -> MapType:
+    found = _type(e)
+    assert isinstance(found, MapType)
+    return found
 
-        # 2. Arbitrary iteration state: havoc modified variables to fresh Skolem symbols
-        iter_sym = dict(sym)
-        iter_bounds: list[z3.BoolRef] = []
-        iter_subs: list[tuple[z3.ExprRef, z3.ExprRef]] = []
-        for v in sorted(mod_vars):
-            fv = self.reg.fresh_const(self.reg.fresh_name(f"wp_loop_{v}"), types[v])
-            iter_sym[v] = fv
-            iter_subs.append((sym[v], fv))
-            qf_b = self.reg.type_bounds(fv, types[v], include_array_quantifier=False)
-            iter_bounds.extend(qf_b)
-            full_b = self.reg.type_bounds(fv, types[v], include_array_quantifier=True)
-            if len(full_b) > len(qf_b):
-                self._array_axioms.extend(full_b)
 
-        iter_invs, iter_dom = eval_invs(iter_sym)
-        cond_iter, cond_safety, cond_hyps, _ = self._eval_expr(stmt.cond, iter_sym, types)
-        dec_checks: list[z3.BoolRef] = []
-        dec_before = eval_spec_expr(stmt.decreases, iter_sym, self._old_sym, types, self.reg, self.spec_fns, dec_checks)
-        d_start = z3.Int(self.reg.fresh_name("wp_dstart"))
+def _nodes(roots: list[Any]) -> Iterator[Any]:
+    stack: list[Any] = list(roots)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (list, tuple)):
+            stack.extend(node)
+        elif isinstance(node, (Expr, Stmt, MatchArm)):
+            yield node
+            stack.extend(v for k, v in vars(node).items() if k not in ("inferred_type", "target_type", "type_ann"))
 
-        # Desired postcondition at end of loop body: invariants hold AND decreases < d_start
-        dec_after_checks: list[z3.BoolRef] = []
-        dec_after = eval_spec_expr(stmt.decreases, iter_sym, self._old_sym, types, self.reg, self.spec_fns, dec_after_checks)
-        body_post = z3.And(*iter_dom, *iter_invs, *dec_after_checks, dec_after < d_start)
-        ret_post_iter = z3.substitute(ret_post, *iter_subs) if iter_subs else ret_post
-        wp_body = self._wp_block(stmt.body, body_post, ret_post_iter, ret_sym, iter_sym, types)
 
-        # Condition safety must hold under invariant alone; body + decreases >= 0 hold under invariant && cond
-        iter_cond_safe_vc = z3.Implies(
-            z3.And(*iter_bounds, *iter_invs),
-            z3.And(*cond_safety) if cond_safety else z3.BoolVal(True),
-        )
-        iter_step_vc = z3.Implies(
-            z3.And(*iter_bounds, *iter_invs, *cond_hyps, cond_iter, d_start == dec_before),
-            z3.And(*dec_checks, dec_before >= 0, wp_body),
-        )
-
-        # 3. Post-loop exit state: havoc modified variables to distinct fresh Skolem symbols
-        exit_sym = dict(sym)
-        exit_bounds: list[z3.BoolRef] = []
-        exit_subs: list[tuple[z3.ExprRef, z3.ExprRef]] = []
-        for v in sorted(mod_vars):
-            ev = self.reg.fresh_const(self.reg.fresh_name(f"wp_exit_{v}"), types[v])
-            exit_sym[v] = ev
-            exit_subs.append((sym[v], ev))
-            qf_b = self.reg.type_bounds(ev, types[v], include_array_quantifier=False)
-            exit_bounds.extend(qf_b)
-            full_b = self.reg.type_bounds(ev, types[v], include_array_quantifier=True)
-            if len(full_b) > len(qf_b):
-                self._array_axioms.extend(full_b)
-
-        exit_invs, _ = eval_invs(exit_sym)
-        cond_exit, _, _, _ = self._eval_expr(stmt.cond, exit_sym, types)
-        post_exit = z3.substitute(post, *exit_subs) if exit_subs else post
-        exit_vc = z3.Implies(z3.And(*exit_bounds, *exit_invs, z3.Not(cond_exit)), post_exit)
-
-        return z3.And(*entry_dom, *entry_invs, iter_cond_safe_vc, iter_step_vc, exit_vc)
-
-    def _build_lvalue_update(
-        self,
-        target: Expr,
-        new_val: z3.ExprRef,
-        sym: dict[str, z3.ExprRef],
-        types: dict[str, TypeNode],
-    ) -> tuple[str, z3.ExprRef, list[z3.BoolRef]]:
-        assert self.reg is not None
-        if isinstance(target, VarExpr):
-            return target.name, new_val, []
-        if isinstance(target, IndexExpr):
-            arr_val, arr_safe, _, _ = self._eval_expr(target.target, sym, types)
-            idx_val, idx_safe, _, _ = self._eval_expr(target.index, sym, types)
-            target_t = _expr_type(target.target, types, self.structs, self.spec_fns)
-            if isinstance(target_t, MapType):
-                minfo = self.reg.map_sort_info(target_t)
-                updated_map = minfo.ctor(
-                    z3.Store(minfo.data_acc(arr_val), idx_val, new_val),
-                    z3.Store(minfo.present_acc(arr_val), idx_val, z3.BoolVal(True)),
-                )
-                root, root_val, up_safe = self._build_lvalue_update(target.target, updated_map, sym, types)
-                return root, root_val, [*arr_safe, *idx_safe, *up_safe]
-            assert isinstance(target_t, ArrayType)
-            info = self.reg.array_sort_info(target_t)
-            arr_len = info.len_acc(arr_val)
-            bounds_ok = z3.And(idx_val >= 0, idx_val < arr_len)
-            updated_arr = info.ctor(z3.Store(info.data_acc(arr_val), idx_val, new_val), arr_len)
-            root, root_val, up_safe = self._build_lvalue_update(target.target, updated_arr, sym, types)
-            return root, root_val, [*arr_safe, *idx_safe, bounds_ok, *up_safe]
-        if isinstance(target, FieldExpr):
-            obj_val, obj_safe, _, _ = self._eval_expr(target.target, sym, types)
-            obj_t = _expr_type(target.target, types, self.structs, self.spec_fns)
-            assert isinstance(obj_t, StructType)
-            sinfo = self.reg.struct_sort_info(obj_t.name)
-            updated_obj = sinfo.ctor(
-                *[new_val if f.name == target.field else sinfo.accessors[f.name](obj_val) for f in sinfo.decl.fields]
-            )
-            root, root_val, up_safe = self._build_lvalue_update(target.target, updated_obj, sym, types)
-            return root, root_val, [*obj_safe, *up_safe]
-        raise WPUnsupported(f"Unsupported lvalue: {target!r}")
-
-    def _eval_expr(
-        self,
-        expr: Expr,
-        sym: dict[str, z3.ExprRef],
-        types: dict[str, TypeNode],
-    ) -> tuple[z3.ExprRef, list[z3.BoolRef], list[z3.BoolRef], list[tuple[z3.ExprRef, z3.ExprRef]]]:
-        """Return (z3_val, safety_obligations, callee_hypotheses, mut_var_substitutions)."""
-        assert self.reg is not None
-
-        if isinstance(expr, IntLit):
-            return z3.IntVal(expr.value), [], [], []
-        if isinstance(expr, BoolLit):
-            return z3.BoolVal(expr.value), [], [], []
-        if isinstance(expr, VarExpr):
-            return sym[expr.name], [], [], []
-
-        if isinstance(expr, CastExpr):
-            v, safe, hyps, subs = self._eval_expr(expr.expr, sym, types)
-            if is_fixed_int_type(expr.target_type):
-                assert isinstance(expr.target_type, PrimitiveType)
-                lo, hi = INT_BOUNDS[expr.target_type.name]
-                safe = [*safe, z3.And(v >= lo, v <= hi)]
-            return v, safe, hyps, subs
-
-        if isinstance(expr, UnaryOp):
-            v, safe, hyps, subs = self._eval_expr(expr.operand, sym, types)
-            if expr.op == "!":
-                return z3.Not(v), safe, hyps, subs
-            if expr.op == "-":
-                res = -v
-                t = expr.inferred_type
-                if t is not None and is_fixed_int_type(t):
-                    assert isinstance(t, PrimitiveType)
-                    lo, hi = INT_BOUNDS[t.name]
-                    safe = [*safe, z3.And(res >= lo, res <= hi)]
-                return res, safe, hyps, subs
-            raise WPUnsupported(f"Unknown unary op: {expr.op}")
-
-        if isinstance(expr, BinOp):
-            op = expr.op
-            if op == "&&":
-                l, ls, lh, lsub = self._eval_expr(expr.left, sym, types)
-                r, rs, rh, rsub = self._eval_expr(expr.right, sym, types)
-                safe = [*ls, *([z3.Implies(l, z3.And(*rs))] if rs else [])]
-                hyps = [*lh, *([z3.Implies(l, z3.And(*rh))] if rh else [])]
-                return z3.And(l, r), safe, hyps, [*lsub, *rsub]
-            if op == "||":
-                l, ls, lh, lsub = self._eval_expr(expr.left, sym, types)
-                r, rs, rh, rsub = self._eval_expr(expr.right, sym, types)
-                safe = [*ls, *([z3.Implies(z3.Not(l), z3.And(*rs))] if rs else [])]
-                hyps = [*lh, *([z3.Implies(z3.Not(l), z3.And(*rh))] if rh else [])]
-                return z3.Or(l, r), safe, hyps, [*lsub, *rsub]
-
-            l, ls, lh, lsub = self._eval_expr(expr.left, sym, types)
-            r, rs, rh, rsub = self._eval_expr(expr.right, sym, types)
-            safe = [*ls, *rs]
-            hyps = [*lh, *rh]
-            subs = [*lsub, *rsub]
-
-            if op in ("+", "-", "*"):
-                res = l + r if op == "+" else (l - r if op == "-" else l * r)
-                t = expr.inferred_type
-                if t is not None and is_fixed_int_type(t):
-                    assert isinstance(t, PrimitiveType)
-                    lo, hi = INT_BOUNDS[t.name]
-                    safe.append(z3.And(res >= lo, res <= hi))
-                return res, safe, hyps, subs
-
-            if op in ("/", "%"):
-                safe.append(r != 0)
-                t = expr.inferred_type
-                signed = isinstance(t, PrimitiveType) and t.name in SIGNED_FIXED_INT_TYPES
-                if signed:
-                    assert isinstance(t, PrimitiveType)
-                    lo, _ = INT_BOUNDS[t.name]
-                    safe.append(z3.Implies(r != 0, z3.Not(z3.And(l == lo, r == -1))))
-                val = z3_trunc_div(l, r, True) if op == "/" else z3_trunc_rem(l, r, True)
-                return val, safe, hyps, subs
-
-            cmp_map = {
-                "==": lambda a, b: a == b,
-                "!=": lambda a, b: a != b,
-                "<": lambda a, b: a < b,
-                "<=": lambda a, b: a <= b,
-                ">": lambda a, b: a > b,
-                ">=": lambda a, b: a >= b,
-            }
-            if op in cmp_map:
-                return cmp_map[op](l, r), safe, hyps, subs
-            raise WPUnsupported(f"Unknown binary op: {op}")
-
-        if isinstance(expr, IndexExpr):
-            arr_val, asafe, ahyps, asub = self._eval_expr(expr.target, sym, types)
-            idx_val, isafe, ihyps, isub = self._eval_expr(expr.index, sym, types)
-            target_t = _expr_type(expr.target, types, self.structs, self.spec_fns)
-            if isinstance(target_t, MapType):
-                minfo = self.reg.map_sort_info(target_t)
-                pres = z3.Select(minfo.present_acc(arr_val), idx_val)
-                val_e = z3.Select(minfo.data_acc(arr_val), idx_val)
-                hyps = [*ahyps, *ihyps]
-                vb = self.reg.type_bounds(val_e, target_t.val, include_array_quantifier=False)
-                if vb:
-                    hyps.append(z3.Implies(pres, z3.And(*vb)))
-                return val_e, [*asafe, *isafe, pres], hyps, [*asub, *isub]
-            assert isinstance(target_t, ArrayType)
-            info = self.reg.array_sort_info(target_t)
-            arr_len = info.len_acc(arr_val)
-            bounds_ok = z3.And(idx_val >= 0, idx_val < arr_len)
-            elem = z3.Select(info.data_acc(arr_val), idx_val)
-            hyps = [*ahyps, *ihyps]
-            eb = self.reg.type_bounds(elem, target_t.elem, include_array_quantifier=False)
-            if eb:
-                hyps.append(z3.Implies(bounds_ok, z3.And(*eb)))
-            return elem, [*asafe, *isafe, bounds_ok], hyps, [*asub, *isub]
-
-        if isinstance(expr, EnumLit):
-            return self.reg.enum_sort_info(expr.enum_name).ctors[expr.variant], [], [], []
-
-        if isinstance(expr, MapLit):
-            mt = expr.inferred_type
-            assert isinstance(mt, MapType)
-            minfo = self.reg.map_sort_info(mt)
-            data = z3.K(minfo.key_sort, self.reg.default_value(mt.val))
-            pres = z3.K(minfo.key_sort, z3.BoolVal(False))
-            safe, hyps, subs = [], [], []
-            for k_e, v_e in expr.entries:
-                kv, ks, kh, ku = self._eval_expr(k_e, sym, types)
-                vv, vs, vh, vu = self._eval_expr(v_e, sym, types)
-                data = z3.Store(data, kv, vv)
-                pres = z3.Store(pres, kv, z3.BoolVal(True))
-                safe.extend([*ks, *vs])
-                hyps.extend([*kh, *vh])
-                subs.extend([*ku, *vu])
-            return minfo.ctor(data, pres), safe, hyps, subs
-
-        if isinstance(expr, MatchExpr):
-            scrut, ssafe, shyps, ssub = self._eval_expr(expr.scrutinee, sym, types)
-            arm_conds: list[z3.BoolRef] = []
-            prior_miss: list[z3.BoolRef] = []
-            arm_vals: list[z3.ExprRef] = []
-            safe = list(ssafe)
-            hyps = list(shyps)
-            subs = list(ssub)
-            for arm in expr.arms:
-                bv, bs, bh, bu = self._eval_expr(arm.body, sym, types)
-                if arm.pattern is None:
-                    guard = z3.And(*prior_miss) if prior_miss else z3.BoolVal(True)
-                    arm_conds.append(z3.BoolVal(True))
-                else:
-                    ctor = self.reg.enum_sort_info(arm.pattern[0]).ctors[arm.pattern[1]]
-                    hit = scrut == ctor
-                    guard = z3.And(*prior_miss, hit) if prior_miss else hit
-                    arm_conds.append(hit)
-                    prior_miss.append(z3.Not(hit))
-                if bs:
-                    safe.append(z3.Implies(guard, z3.And(*bs)))
-                if bh:
-                    hyps.append(z3.Implies(guard, z3.And(*bh)))
-                subs.extend(bu)
-                arm_vals.append(bv)
-            res_expr = arm_vals[-1]
-            for cond_a, val_a in zip(reversed(arm_conds[:-1]), reversed(arm_vals[:-1])):
-                res_expr = z3.If(cond_a, val_a, res_expr)
-            return res_expr, safe, hyps, subs
-
-        if isinstance(expr, FieldExpr):
-            obj_val, osafe, ohyps, osub = self._eval_expr(expr.target, sym, types)
-            obj_t = _expr_type(expr.target, types, self.structs, self.spec_fns)
-            assert isinstance(obj_t, StructType)
-            sinfo = self.reg.struct_sort_info(obj_t.name)
-            return sinfo.accessors[expr.field](obj_val), osafe, ohyps, osub
-
-        if isinstance(expr, StructLit):
-            sinfo = self.reg.struct_sort_info(expr.struct_name)
-            fmap: dict[str, z3.ExprRef] = {}
-            safe: list[z3.BoolRef] = []
-            hyps: list[z3.BoolRef] = []
-            subs: list[tuple[z3.ExprRef, z3.ExprRef]] = []
-            for fname, fval in expr.fields:
-                v, s, h, u = self._eval_expr(fval, sym, types)
-                fmap[fname] = v
-                safe.extend(s)
-                hyps.extend(h)
-                subs.extend(u)
-            return sinfo.ctor(*[fmap[f.name] for f in sinfo.decl.fields]), safe, hyps, subs
-
-        if isinstance(expr, ArrayLit):
-            at = expr.inferred_type
-            assert isinstance(at, ArrayType)
-            info = self.reg.array_sort_info(at)
-            data = z3.K(z3.IntSort(), self.reg.default_value(at.elem))
-            safe, hyps, subs = [], [], []
-            for i, el in enumerate(expr.elements):
-                v, s, h, u = self._eval_expr(el, sym, types)
-                data = z3.Store(data, z3.IntVal(i), v)
-                safe.extend(s)
-                hyps.extend(h)
-                subs.extend(u)
-            return info.ctor(data, z3.IntVal(len(expr.elements))), safe, hyps, subs
-
-        if isinstance(expr, IfExpr):
-            c, cs, ch, csub = self._eval_expr(expr.cond, sym, types)
-            t, ts, th, tsub = self._eval_expr(expr.then_expr, sym, types)
-            e, es, eh, esub = self._eval_expr(expr.else_expr, sym, types)
-            safe = [*cs, *([z3.Implies(c, z3.And(*ts))] if ts else []), *([z3.Implies(z3.Not(c), z3.And(*es))] if es else [])]
-            hyps = [*ch, *([z3.Implies(c, z3.And(*th))] if th else []), *([z3.Implies(z3.Not(c), z3.And(*eh))] if eh else [])]
-            return z3.If(c, t, e), safe, hyps, [*csub, *tsub, *esub]
-
-        if isinstance(expr, CallExpr):
-            if expr.callee == "len":
-                arr_val, asafe, ahyps, asub = self._eval_expr(expr.args[0], sym, types)
-                arr_t = _expr_type(expr.args[0], types, self.structs, self.spec_fns)
-                assert isinstance(arr_t, ArrayType)
-                return self.reg.array_sort_info(arr_t).len_acc(arr_val), asafe, ahyps, asub
-
-            if expr.callee == "has_key":
-                mv, ms, mh, mu = self._eval_expr(expr.args[0], sym, types)
-                kv, ks, kh, ku = self._eval_expr(expr.args[1], sym, types)
-                mt = _expr_type(expr.args[0], types, self.structs, self.spec_fns)
-                assert isinstance(mt, MapType)
-                return z3.Select(self.reg.map_sort_info(mt).present_acc(mv), kv), [*ms, *ks], [*mh, *kh], [*mu, *ku]
-
-            if expr.callee == "get_or":
-                mv, ms, mh, mu = self._eval_expr(expr.args[0], sym, types)
-                kv, ks, kh, ku = self._eval_expr(expr.args[1], sym, types)
-                dv, ds, dh, du = self._eval_expr(expr.args[2], sym, types)
-                mt = _expr_type(expr.args[0], types, self.structs, self.spec_fns)
-                assert isinstance(mt, MapType)
-                minfo = self.reg.map_sort_info(mt)
-                pres = z3.Select(minfo.present_acc(mv), kv)
-                val_e = z3.Select(minfo.data_acc(mv), kv)
-                hyps = [*mh, *kh, *dh]
-                vb = self.reg.type_bounds(val_e, mt.val, include_array_quantifier=False)
-                if vb:
-                    hyps.append(z3.Implies(pres, z3.And(*vb)))
-                return z3.If(pres, val_e, dv), [*ms, *ks, *ds], hyps, [*mu, *ku, *du]
-
-            if expr.callee in self.fns:
-                callee = self.fns[expr.callee]
-                arg_vals: list[z3.ExprRef] = []
-                safe, hyps, subs = [], [], []
-                for a in expr.args:
-                    v, s, h, u = self._eval_expr(a, sym, types)
-                    arg_vals.append(v)
-                    safe.extend(s)
-                    hyps.extend(h)
-                    subs.extend(u)
-
-                pre_env = {p.name: v for p, v in zip(callee.params, arg_vals)}
-                callee_types = {p.name: p.type_ann for p in callee.params}
-                for req in callee.requires:
-                    safe.append(eval_spec_expr(req, pre_env, pre_env, callee_types, self.reg, self.spec_fns))
-
-                if (
-                    self._current_fn.name in self._recursive_scc
-                    and self._recursive_scc.get(callee.name) == self._recursive_scc[self._current_fn.name]
-                    and callee.decreases is not None
-                    and self._caller_dec is not None
-                ):
-                    c_dec = eval_spec_expr(callee.decreases, pre_env, pre_env, callee_types, self.reg, self.spec_fns)
-                    safe.append(c_dec >= 0)
-                    safe.append(c_dec < self._caller_dec)
-
-                post_env = dict(pre_env)
-                for arg_expr, param in zip(expr.args, callee.params):
-                    if param.mutable and isinstance(arg_expr, VarExpr):
-                        nv = self.reg.fresh_const(self.reg.fresh_name(f"wp_mut_{arg_expr.name}"), param.type_ann)
-                        post_env[param.name] = nv
-                        subs.append((sym[arg_expr.name], nv))
-                        hyps.extend(self.reg.type_bounds(nv, param.type_ann, include_array_quantifier=False))
-
-                is_void = isinstance(callee.return_type, PrimitiveType) and callee.return_type.name == "void"
-                if is_void:
-                    ret_v: z3.ExprRef = z3.IntVal(0)
-                else:
-                    ret_v = self.reg.fresh_const(self.reg.fresh_name(f"wp_ret_{callee.name}"), callee.return_type)
-                    post_env["result"] = ret_v
-                    callee_types["result"] = callee.return_type
-                    hyps.extend(self.reg.type_bounds(ret_v, callee.return_type, include_array_quantifier=False))
-
-                for ens in callee.ensures:
-                    hyps.append(eval_spec_expr(ens, post_env, pre_env, callee_types, self.reg, self.spec_fns))
-                return ret_v, safe, hyps, subs
-
-        raise WPUnsupported(f"Unsupported expression in WP: {expr!r}")
+def _expressions(roots: list[Any]) -> Iterator[Expr]:
+    return (n for n in _nodes(roots) if isinstance(n, Expr))
 
 
 def wp_queries(program: Program) -> list[Query]:
-    """Generate independent backward-WP SMT-LIB2 queries for every function in `program`."""
     return WPGenerator(program).generate()
 
 
-def ask_cvc5_with_proofs(found: list[Query], budget: Budget, *, check_proofs: bool = True) -> tuple[str, list[dict[str, Any]]]:
-    """Dispatch WP SMT-LIB2 queries to cvc5 in an isolated worker with Alethe proof checking enabled."""
-    payload = json.dumps(
-        {
-            "check_proofs": check_proofs,
-            "queries": [{"scripts": q.scripts, "tries": WP_TRIES_MS, "required": True} for q in found],
-        }
-    )
-    argv = [sys.executable, "-P", "-c", _BOOT, str(Path(__file__).resolve().parent.parent)]
-    code, output, stderr, problem = _execute(argv, payload.encode("utf-8"), max(1, budget.left_ms()))
-    if problem is not None:
-        raise RuntimeError(problem.message)
-    head, *replies = [json.loads(line) for line in output.decode("utf-8").splitlines()]
-    if head.get("solver") is None:
-        raise RuntimeError(f'cvc5 is not installed ({head.get("error")})')
-    if code != 0 or len(replies) != len(found):
-        raise RuntimeError(f"cvc5 worker failed (exit={code}, replies={len(replies)}/{len(found)}): {stderr}")
-    for i, (query, reply) in enumerate(zip(found, replies)):
-        expected_sha = hashlib.sha256("\0".join(query.scripts).encode("utf-8")).hexdigest()
-        if reply.get("query") != i or reply.get("sha256") != expected_sha:
-            raise RuntimeError(f"cvc5 reply {i + 1} does not match submitted WP query")
-        if reply.get("answer") not in ("unsat", "sat", "unknown"):
-            raise RuntimeError(f"cvc5 reply {i + 1} returned unexpected answer {reply.get('answer')!r}")
-    return str(head["solver"]), replies
+PROOF_TRIES_MS = (300, 3_000)
 
 
 def wp_cross_check(ctx: PluginContext) -> PluginOutput:
-    """Built-in plugin `wp-cross-check`: independent Backward WP frontend checked by cvc5 + Alethe proof check."""
+    """Built-in plugin `wp-cross-check`: everything is proved a second time, from obligations that were worked out a second time."""
+    from zeta.cross_check import NoSolver, ask
+    from zeta.plugins import Finding, PluginOutput
+
     try:
         found = wp_queries(ctx.program)
-    except (WPUnsupported, NotPrintable) as exc:
-        return PluginOutput([Finding("ERROR", "WP_CROSS_CHECK_UNDECIDED", f"Backward WP translation failed: {exc}")])
-
-    details: dict[str, Any] = {
-        "frontend": "backward-wp",
-        "wp_smt2_sha256": digest(found),
-        "proofs": len(found),
-    }
-    if not found:
-        return PluginOutput([], {**details, "confirmed": 0, "proof_checked": 0})
-
+    except (WPUnsupported, NotExpressible) as exc:
+        return PluginOutput([Finding("ERROR", "WP_CROSS_CHECK_UNDECIDED", f"the second frontend cannot express this program: {exc}")])
+    obligations = [i for i, q in enumerate(found) if q.rule != "requires"]
+    details: dict[str, Any] = {"frontend": "backward-wp", "wp_smt2_sha256": digest(found), "proofs": len(obligations)}
+    program = getattr(ctx, "proof_checker", None)
     try:
-        solver, replies = ask_cvc5_with_proofs(found, ctx.budget, check_proofs=True)
-    except Exception as exc:
+        checker = ProofChecker(program, ctx.budget) if program is not None else None
+        with tempfile.TemporaryDirectory() as name:
+            solver, replies = ask(found, ctx.budget, proof_tries=PROOF_TRIES_MS, proof_folder=Path(name) if checker else None)
+            complete = [i for i in obligations if "sha256" in replies[i].get("proof", {})]
+            opinions = checker.check_all([(found[i].scripts[replies[i]["script"]], Path(name) / f"{i}.alethe") for i in complete]) if checker else []
+    except NoSolver as exc:
         return PluginOutput([Finding("ERROR", "WP_CROSS_CHECK_UNAVAILABLE", str(exc))], details)
+    except CheckerProblem as exc:
+        return PluginOutput([Finding("ERROR", "PROOF_CHECKER_UNAVAILABLE", f"--proof-checker: {exc}")],
+                            {**details, "third_party_check": {"status": "failed"}})
 
-    findings: list[Finding] = []
-    confirmed = 0
-    proof_checked = 0
-    proof_digests: list[str] = []
+    findings = [f for f in map(_verdict, found, replies) if f is not None]
+    confirmed = [i for i in obligations if replies[i]["answer"] == "unsat"]
+    unproved = [i for i in confirmed if i not in complete]
+    accepted = [i for i, opinion in zip(complete, opinions) if opinion == "valid"]
+    third_party: dict[str, Any] = {"status": "not requested"}
 
-    for q, r in zip(found, replies):
-        where = {"function": q.fn_name, "line": q.line, "col": q.col}
-        if r["answer"] == "unsat":
-            confirmed += 1
-            if r.get("proof_checked"):
-                proof_checked += 1
-            if r.get("proof_sha256"):
-                proof_digests.append(str(r["proof_sha256"]))
-        elif r["answer"] == "sat":
-            findings.append(
-                Finding(
-                    "ERROR",
-                    "WP_FRONTENDS_DISAGREE",
-                    f"Forward verifier passed, but independent Backward WP + cvc5 found a counterexample: {q.message}",
-                    **where,
-                )
-            )
-        else:
-            findings.append(
-                Finding(
-                    "ERROR",
-                    "WP_CROSS_CHECK_UNDECIDED",
-                    f"Backward WP + cvc5 could not confirm proof: {q.message} ({r.get('detail', '')})",
-                    **where,
-                )
-            )
+    def report(severity: str, rule: str, i: int, message: str) -> None:
+        q = found[i]
+        findings.append(Finding(severity, rule, message, function=q.fn_name, line=q.line, col=q.col))
 
-    return PluginOutput(
-        findings,
-        {
-            **details,
-            "solver": solver,
-            "confirmed": confirmed,
-            "alethe_proof_checked": proof_checked,
-            "alethe_proof_sha256": hashlib.sha256("\n".join(proof_digests).encode("utf-8")).hexdigest() if proof_digests else None,
-        },
-    )
+    if checker is not None:
+        third_party = {"status": "done", **checker.about, "accepted": len(accepted), "rejected": len(complete) - len(accepted), "no_proof": len(unproved)}
+        for i, opinion in zip(complete, opinions):
+            if opinion != "valid":
+                report("ERROR", "PROOF_REJECTED", i, f"{checker.about['checker']} does not accept the proof that {found[i].message}: {opinion}")
+        for i in unproved:
+            report("ERROR", "PROOF_MISSING", i, f"cvc5 agrees that {found[i].message}, but has no proof that could be checked: {replies[i]['proof']['problem']}")
+    elif unproved:
+        report("WARNING", "PROOF_MISSING", unproved[0],
+               f"cvc5 agrees with all of them, but for {len(unproved)} of {len(obligations)} obligations it has no complete proof: "
+               f"{replies[unproved[0]]['proof']['problem']}")
+    return PluginOutput(findings, {
+        **details,
+        "solver": solver,
+        "confirmed": len(confirmed),
+        # A complete Alethe proof exists. cvc5 checked it itself, before the translation to Alethe; nobody else did, unless third_party_check says so.
+        "alethe_proof_checked": len(complete),
+        "alethe_proof_sha256": hashlib.sha256("\n".join(replies[i]["proof"]["sha256"] for i in complete).encode()).hexdigest() if complete else None,
+        "third_party_check": third_party,
+        "requires_satisfiable": {q.fn_name: r["answer"] == "sat" for q, r in zip(found, replies) if q.rule == "requires"},
+    })
+
+
+def _verdict(query: Query, reply: dict[str, Any]) -> Optional[Finding]:
+    from zeta.plugins import Finding
+
+    where: dict[str, Any] = {"function": query.fn_name, "line": query.line, "col": query.col}
+    if query.rule == "requires":  # asked the other way round: `unsat` means that every proof about this function is empty
+        if reply["answer"] == "unsat":
+            return Finding("ERROR", "WP_VACUOUS", f"no input satisfies the requires clauses of '{query.fn_name}'", **where)
+        return None
+    if reply["answer"] == "unsat":
+        return None
+    if reply["answer"] == "sat":
+        return Finding("ERROR", "WP_FRONTENDS_DISAGREE", f"The second frontend has a counterexample to this: {query.message}", **where)
+    return Finding("ERROR", "WP_CROSS_CHECK_UNDECIDED", f"The second frontend could not prove this: {query.message} ({reply.get('detail', '')})", **where)

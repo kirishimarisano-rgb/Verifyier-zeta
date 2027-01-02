@@ -15,8 +15,9 @@ import sys
 from pathlib import Path
 from typing import Any, Optional
 
+from zeta.logic import Query, digest
 from zeta.plugins import Budget, Finding, PluginContext, PluginOutput, _execute
-from zeta.smt2 import NotPrintable, Query, digest, queries
+from zeta.smt2 import NotPrintable, queries
 
 TRIES_MS = [300, 3_000, 20_000]
 _BOOT = "import sys; sys.path.insert(0, sys.argv[1]); from zeta.smt_worker import main; main()"
@@ -26,16 +27,19 @@ class NoSolver(Exception):
     """There is no usable set of answers."""
 
 
-def ask(found: list[Query], budget: Budget, required: bool = True) -> tuple[str, list[dict[str, Any]]]:
+def ask(found: list[Query], budget: Budget, required: bool = True, proof_tries: tuple[int, ...] = (),
+        proof_folder: Optional[Path] = None) -> tuple[str, list[dict[str, Any]]]:
     """The solver's name and one reply per query. Replies are matched to the exact text that was asked.
 
     With `required`, one lost proof ends the run and leaves the rest unanswered. Otherwise every query gets a short try.
+    With `proof_tries`, each `unsat` also says what became of its proof (see smt_worker.py).
     """
     def optional(q: Query) -> bool:
         return not required or q.rule == "requires"
 
     payload = json.dumps({"queries": [
-        {"scripts": q.scripts, "tries": TRIES_MS[:1] if optional(q) else TRIES_MS, "required": not optional(q)} for q in found]})
+        {"scripts": q.scripts, "tries": TRIES_MS[:1] if optional(q) else TRIES_MS, "required": not optional(q)} for q in found],
+        "proof_tries": proof_tries, "proof_folder": None if proof_folder is None else str(proof_folder)})
     argv = [sys.executable, "-P", "-c", _BOOT, str(Path(__file__).resolve().parent.parent)]
     code, output, stderr, problem = _execute(argv, payload.encode("utf-8"), max(1, budget.left_ms()))
     if problem is not None:
@@ -51,6 +55,8 @@ def ask(found: list[Query], budget: Budget, required: bool = True) -> tuple[str,
                 raise ValueError(f"answer {i + 1} belongs to another question")
             if reply["answer"] not in ("unsat", "sat", "unknown"):
                 raise ValueError(f"answer {i + 1} is {reply['answer']!r}")
+            if proof_tries and reply["answer"] == "unsat" and not optional(query) and reply["proof"].keys() not in ({"sha256", "steps"}, {"problem"}):
+                raise ValueError(f"answer {i + 1} does not say whether there is a proof")
         return str(head["solver"]), replies
     except (ValueError, KeyError, TypeError) as exc:
         raise NoSolver(f"cvc5 did not answer properly: {exc}. {stderr}".strip()) from exc

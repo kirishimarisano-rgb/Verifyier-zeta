@@ -14,7 +14,7 @@ from typing import Any
 import z3
 
 from zeta import __version__
-from zeta.ast_nodes import INT_BOUNDS, ArrayType, FnDecl, PrimitiveType, StructDecl, StructType, TypeNode
+from zeta.ast_nodes import INT_BOUNDS, ArrayType, FnDecl, MapType, PrimitiveType, StructDecl, StructType, TypeNode
 from zeta.plugins import PluginContext, PluginOutput
 from zeta.pretty import format_expr
 
@@ -29,7 +29,13 @@ _BACKEND_LIMITS = {
     "rust": [
         "int is compiled to checked i64: a value outside that range stops the program with a panic",
         "Array indices are converted with `as usize`; on targets with less than 64-bit pointers they were not analysed",
-        "Memory and running time are not bounded by the proof",
+        "Stack depth, memory and running time are not bounded by the proof",
+    ],
+}
+_MORE_LIMITS = {
+    "wasm": [
+        "Pointers have 32 bits on this target: an array never gets long enough for an index that does not fit, because memory ends first",
+        "Entry points without a guard (see caller_must_guarantee) trust the host with every requires clause",
     ],
 }
 _NOT_PROVED = [
@@ -47,7 +53,9 @@ _TRUSTED = [
 def _uses_int(t: TypeNode, structs: dict[str, StructDecl]) -> bool:
     if isinstance(t, ArrayType):
         return _uses_int(t.elem, structs)
-    if isinstance(t, StructType):
+    if isinstance(t, MapType):
+        return _uses_int(t.key, structs) or _uses_int(t.val, structs)
+    if isinstance(t, StructType) and t.name in structs:  # an enum is not
         return any(_uses_int(f.type_ann, structs) for f in structs[t.name].fields)
     return isinstance(t, PrimitiveType) and t.name == "int"
 
@@ -63,6 +71,7 @@ def _plugin_entry(result: dict[str, Any]) -> dict[str, Any]:
 def receipt(ctx: PluginContext) -> PluginOutput:
     """`ctx.program` is the verified implementation; `ctx.data` carries the results of this build."""
     data = ctx.data
+    backend = "python" if data["target"] == "python" else "rust"  # rust, rust-crate and wasm are the same code
     structs = {it.name: it for it in ctx.program.items if isinstance(it, StructDecl)}
     proved = {fn["name"]: fn["obligations_checked"] for fn in data["verify_report"]["functions"]}
     guards: dict[str, str] = data["guards"]
@@ -83,8 +92,8 @@ def receipt(ctx: PluginContext) -> PluginOutput:
                   for p in fn.params if isinstance(p.type_ann, PrimitiveType) and p.type_ann.name in INT_BOUNDS]
         caller_duties.append({
             "function": fn.name, "requires": requires, "checked_entry": guards.get(fn.name),
-            "argument_ranges": ranges if data["target"] == "python" else [],
-            "int_may_exceed_i64": data["target"] == "rust" and any(
+            "argument_ranges": ranges if backend == "python" else [],
+            "int_may_exceed_i64": backend == "rust" and any(
                 _uses_int(t, structs) for t in [fn.return_type, *[p.type_ann for p in fn.params]] if not (isinstance(t, PrimitiveType) and t.name == "void")),
         })
 
@@ -99,7 +108,7 @@ def receipt(ctx: PluginContext) -> PluginOutput:
         "target": data["target"],
         "compile_checked": data["compile_checked"],
         "files": data["files"],
-        **{f"{label}_sha256": data["sha256"][label] for label in ("spec", "lock", "impl", "artifact")},
+        **{f"{label}_sha256": digest for label, digest in data["sha256"].items()},
         "contract_sha256": data["contract_sha256"],
         "golden_cases": data["golden_cases"],
         "obligations_proved": sum(proved.values()),
@@ -107,7 +116,7 @@ def receipt(ctx: PluginContext) -> PluginOutput:
         "plugins": [_plugin_entry(result) for result in data["plugins"]],
         "assumptions": {
             "caller_must_guarantee": caller_duties,
-            "backend_limits": _BACKEND_LIMITS[data["target"]],
+            "backend_limits": _BACKEND_LIMITS[backend] + _MORE_LIMITS.get(data["target"], []),
             "not_proved": _NOT_PROVED,
             "trusted": trusted,
         },
@@ -137,7 +146,7 @@ def to_markdown(document: dict[str, Any]) -> str:
         f"- Status: **{document['status']}** (target {document['target']}, compile check {'passed' if document['compile_checked'] else 'not requested'})",
         f"- Proof obligations: {document['obligations_proved']}",
         f"- Contract SHA-256: {_code(document['contract_sha256'])}",
-        *[f"- {label.capitalize()} {_code(files[label])}: {_code(document[label + '_sha256'])}" for label in ("spec", "lock", "impl", "artifact")],
+        *[f"- {label.capitalize()} {_code(name)}: {_code(document[label + '_sha256'])}" for label, name in files.items()],
     ]
     if document["golden_cases"]:
         golden = document["golden_cases"]

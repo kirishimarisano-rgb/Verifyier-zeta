@@ -47,13 +47,15 @@ def _plugin_config(args: argparse.Namespace) -> PluginConfig | None:
     reviews = tuple(map(Path, getattr(args, "review", [])))
     review = {"review_paths": reviews, "reviewers": getattr(args, "reviewers", None), "signers_sha256": getattr(args, "signers_sha256", None),
               "signers_path": Path(args.signers) if getattr(args, "signers", None) else None}
-    if not args.plugin and not args.external_plugin and args.profile == "fast" and not any(paths.values()) and not any(review.values()):
+    proof_checker = getattr(args, "proof_checker", None)
+    if (not args.plugin and not args.external_plugin and args.profile == "fast" and not any(paths.values()) and not any(review.values())
+            and proof_checker is None):
         return None
     from zeta.plugins import PluginConfig
 
     config = PluginConfig(plugins=tuple(args.plugin), profile=args.profile, external=tuple(args.external_plugin),
                           timeout_ms=args.plugin_timeout_ms or args.timeout_ms, **paths, **review,
-                          sign_key_passphrase_env=getattr(args, "sign_key_passphrase_env", None),
+                          sign_key_passphrase_env=getattr(args, "sign_key_passphrase_env", None), proof_checker=proof_checker,
                           **({"slow_timeout_ms": args.plugin_timeout_ms} if args.plugin_timeout_ms else {}))
     config.names(args.subcommand)
     return config
@@ -425,6 +427,9 @@ def _add_plugin_options(parser: argparse.ArgumentParser, command: str) -> None:
     group.add_argument("--external-plugin", action="append", default=[], metavar="CMD",
                        help="Run CMD without a shell: JSON snapshot on stdin, JSON verdict on stdout (repeatable)")
     group.add_argument("--plugin-timeout-ms", type=_positive_int, default=None, help="Time limit for each plugin in ms (default: --timeout-ms)")
+    if "wp-cross-check" in plugins_for(command):
+        group.add_argument("--proof-checker", default=None, metavar="PROGRAM",
+                           help="Every proof of wp-cross-check must also be accepted by this independent checker, e.g. carcara (adds that plugin)")
     if command != "verify":
         group.add_argument("--cases", default=None, metavar="FILE", help="Golden cases (.zeta.cases.json) the contract must agree with")
         _add_review_options(group)
