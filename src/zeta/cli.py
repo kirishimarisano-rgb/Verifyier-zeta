@@ -351,6 +351,7 @@ def _cmd_build(args: argparse.Namespace) -> int:
         timeout_ms=args.timeout_ms,
         compile_check=args.compile_check,
         plugins=_plugin_config(args),
+        no_std=args.no_std,
     )
     payload = {
         "command": "build",
@@ -382,6 +383,7 @@ def _cmd_run_agent(args: argparse.Namespace) -> int:
         max_same_error=args.max_same_error,
         max_cheat_strikes=args.max_cheat_strikes,
         agent_timeout_s=args.agent_timeout_s,
+        auto_suggest=args.auto_suggest,
     )
     report = run_agent_loop(
         spec_path=Path(args.spec),
@@ -564,13 +566,14 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_review_options(p_mon)
     p_mon.set_defaults(func=_cmd_monitor)
 
-    # build (verified-only Python/Rust codegen)
-    p_build = sub.add_parser("build", help="Emit Python or Rust code ONLY after monitor + Z3 verify both pass")
+    # build (verified-only Python/Rust/Cargo-crate/Wasm codegen)
+    p_build = sub.add_parser("build", help="Emit Python, Rust, Cargo crate, or Wasm code ONLY after monitor + Z3 verify both pass")
     p_build.add_argument("--spec", required=True, help="Path to .zeta.spec file")
     p_build.add_argument("--lock", required=True, help="Path to .zeta.lock.json file")
     p_build.add_argument("--impl", required=True, help="Path to .zeta implementation file")
-    p_build.add_argument("--target", required=True, choices=["python", "rust"], help="Target language")
-    p_build.add_argument("-o", "--out", default=None, help="Output file path")
+    p_build.add_argument("--target", required=True, choices=["python", "rust", "rust-crate", "wasm"], help="Target output format")
+    p_build.add_argument("-o", "--out", default=None, help="Output file path (or crate directory for rust-crate)")
+    p_build.add_argument("--no-std", action="store_true", default=False, help="Emit `#![no_std]` Rust code (rust/rust-crate/wasm)")
     p_build.add_argument("--compile-check", action="store_true", default=False, help="Compile-check emitted code with rustc/python")
     p_build.add_argument("--timeout-ms", type=_positive_int, default=5000, help="Per-obligation Z3 timeout in ms")
     p_build.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit structured JSON output")
@@ -597,6 +600,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_agent.add_argument("--agent-timeout-s", type=_positive_int, default=60, help="Subprocess timeout per agent invocation")
     p_agent.add_argument("--work-dir", default=None, help="Directory for iteration feedback artifacts")
     p_agent.add_argument("--timeout-ms", type=_positive_int, default=5000, help="Per-obligation Z3 timeout in ms")
+    p_agent.add_argument("--auto-suggest", action="store_true", default=False, help="Run Houdini loop invariant discovery (`zeta suggest`) and embed hints in feedback")
     p_agent.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit structured JSON output")
     p_agent.set_defaults(func=_cmd_run_agent)
 

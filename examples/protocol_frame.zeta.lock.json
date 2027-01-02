@@ -1,0 +1,855 @@
+{
+  "contract_sha256": "713cadb8517f628d0c961bde5f6a62de3cd265b958673c16934aeaa09b5a69f0",
+  "items": {
+    "enums": {
+      "FrameKind": {
+        "canonical": {
+          "name": "FrameKind",
+          "node": "EnumDecl",
+          "variants": [
+            "Ping",
+            "Data",
+            "Ack",
+            "Close"
+          ]
+        },
+        "sha256": "2de0602282dbae27dc6bcb863138864b15ecbd7d3c3a47312fe18d5ecd8ddc80"
+      }
+    },
+    "fns": {
+      "frame_priority": {
+        "canonical": {
+          "ensures": [
+            {
+              "left": {
+                "name": "result",
+                "node": "VarExpr"
+              },
+              "node": "BinOp",
+              "op": "==",
+              "right": {
+                "args": [
+                  {
+                    "name": "k",
+                    "node": "VarExpr"
+                  }
+                ],
+                "callee": "kind_weight",
+                "node": "CallExpr"
+              }
+            },
+            {
+              "left": {
+                "left": {
+                  "node": "IntLit",
+                  "value": 1
+                },
+                "node": "BinOp",
+                "op": "<=",
+                "right": {
+                  "name": "result",
+                  "node": "VarExpr"
+                }
+              },
+              "node": "BinOp",
+              "op": "&&",
+              "right": {
+                "left": {
+                  "name": "result",
+                  "node": "VarExpr"
+                },
+                "node": "BinOp",
+                "op": "<=",
+                "right": {
+                  "node": "IntLit",
+                  "value": 4
+                }
+              }
+            }
+          ],
+          "name": "frame_priority",
+          "node": "FnContract",
+          "params": [
+            {
+              "mutable": false,
+              "name": "k",
+              "type": {
+                "name": "FrameKind",
+                "node": "StructType"
+              }
+            }
+          ],
+          "requires": [
+            {
+              "node": "BoolLit",
+              "value": true
+            }
+          ],
+          "return_type": {
+            "name": "i64",
+            "node": "PrimitiveType"
+          }
+        },
+        "sha256": "1f199c4bc8a51a520ea7af96f17059b204ef32d9644e8aade9f672fd56412056"
+      },
+      "parse_header": {
+        "canonical": {
+          "ensures": [
+            {
+              "left": {
+                "field": "kind",
+                "node": "FieldExpr",
+                "target": {
+                  "name": "result",
+                  "node": "VarExpr"
+                }
+              },
+              "node": "BinOp",
+              "op": "==",
+              "right": {
+                "args": [
+                  {
+                    "index": {
+                      "node": "IntLit",
+                      "value": 0
+                    },
+                    "node": "IndexExpr",
+                    "target": {
+                      "name": "buf",
+                      "node": "VarExpr"
+                    }
+                  }
+                ],
+                "callee": "decode_kind",
+                "node": "CallExpr"
+              }
+            },
+            {
+              "left": {
+                "field": "flags",
+                "node": "FieldExpr",
+                "target": {
+                  "name": "result",
+                  "node": "VarExpr"
+                }
+              },
+              "node": "BinOp",
+              "op": "==",
+              "right": {
+                "index": {
+                  "node": "IntLit",
+                  "value": 1
+                },
+                "node": "IndexExpr",
+                "target": {
+                  "name": "buf",
+                  "node": "VarExpr"
+                }
+              }
+            },
+            {
+              "left": {
+                "field": "payload_len",
+                "node": "FieldExpr",
+                "target": {
+                  "name": "result",
+                  "node": "VarExpr"
+                }
+              },
+              "node": "BinOp",
+              "op": "==",
+              "right": {
+                "expr": {
+                  "index": {
+                    "node": "IntLit",
+                    "value": 2
+                  },
+                  "node": "IndexExpr",
+                  "target": {
+                    "name": "buf",
+                    "node": "VarExpr"
+                  }
+                },
+                "node": "CastExpr",
+                "target_type": {
+                  "name": "int",
+                  "node": "PrimitiveType"
+                }
+              }
+            },
+            {
+              "left": {
+                "left": {
+                  "node": "IntLit",
+                  "value": 0
+                },
+                "node": "BinOp",
+                "op": "<=",
+                "right": {
+                  "field": "payload_len",
+                  "node": "FieldExpr",
+                  "target": {
+                    "name": "result",
+                    "node": "VarExpr"
+                  }
+                }
+              },
+              "node": "BinOp",
+              "op": "&&",
+              "right": {
+                "left": {
+                  "field": "payload_len",
+                  "node": "FieldExpr",
+                  "target": {
+                    "name": "result",
+                    "node": "VarExpr"
+                  }
+                },
+                "node": "BinOp",
+                "op": "<=",
+                "right": {
+                  "left": {
+                    "args": [
+                      {
+                        "name": "buf",
+                        "node": "VarExpr"
+                      }
+                    ],
+                    "callee": "len",
+                    "node": "CallExpr"
+                  },
+                  "node": "BinOp",
+                  "op": "-",
+                  "right": {
+                    "node": "IntLit",
+                    "value": 4
+                  }
+                }
+              }
+            }
+          ],
+          "name": "parse_header",
+          "node": "FnContract",
+          "params": [
+            {
+              "mutable": false,
+              "name": "buf",
+              "type": {
+                "elem": {
+                  "name": "u32",
+                  "node": "PrimitiveType"
+                },
+                "node": "ArrayType"
+              }
+            }
+          ],
+          "requires": [
+            {
+              "left": {
+                "args": [
+                  {
+                    "name": "buf",
+                    "node": "VarExpr"
+                  }
+                ],
+                "callee": "len",
+                "node": "CallExpr"
+              },
+              "node": "BinOp",
+              "op": ">=",
+              "right": {
+                "node": "IntLit",
+                "value": 4
+              }
+            },
+            {
+              "left": {
+                "args": [
+                  {
+                    "name": "buf",
+                    "node": "VarExpr"
+                  }
+                ],
+                "callee": "len",
+                "node": "CallExpr"
+              },
+              "node": "BinOp",
+              "op": "<=",
+              "right": {
+                "node": "IntLit",
+                "value": 65536
+              }
+            },
+            {
+              "left": {
+                "index": {
+                  "node": "IntLit",
+                  "value": 0
+                },
+                "node": "IndexExpr",
+                "target": {
+                  "name": "buf",
+                  "node": "VarExpr"
+                }
+              },
+              "node": "BinOp",
+              "op": "<=",
+              "right": {
+                "node": "IntLit",
+                "value": 3
+              }
+            },
+            {
+              "left": {
+                "index": {
+                  "node": "IntLit",
+                  "value": 1
+                },
+                "node": "IndexExpr",
+                "target": {
+                  "name": "buf",
+                  "node": "VarExpr"
+                }
+              },
+              "node": "BinOp",
+              "op": "<=",
+              "right": {
+                "node": "IntLit",
+                "value": 255
+              }
+            },
+            {
+              "left": {
+                "expr": {
+                  "index": {
+                    "node": "IntLit",
+                    "value": 2
+                  },
+                  "node": "IndexExpr",
+                  "target": {
+                    "name": "buf",
+                    "node": "VarExpr"
+                  }
+                },
+                "node": "CastExpr",
+                "target_type": {
+                  "name": "int",
+                  "node": "PrimitiveType"
+                }
+              },
+              "node": "BinOp",
+              "op": "<=",
+              "right": {
+                "left": {
+                  "args": [
+                    {
+                      "name": "buf",
+                      "node": "VarExpr"
+                    }
+                  ],
+                  "callee": "len",
+                  "node": "CallExpr"
+                },
+                "node": "BinOp",
+                "op": "-",
+                "right": {
+                  "node": "IntLit",
+                  "value": 4
+                }
+              }
+            }
+          ],
+          "return_type": {
+            "name": "FrameHeader",
+            "node": "StructType"
+          }
+        },
+        "sha256": "0a51f6873831053a77fdd601ef1946b51e81f1afad6a4cee576d7e7deb37edf3"
+      },
+      "payload_checksum": {
+        "canonical": {
+          "ensures": [
+            {
+              "left": {
+                "node": "IntLit",
+                "value": 0
+              },
+              "node": "BinOp",
+              "op": "<=",
+              "right": {
+                "name": "result",
+                "node": "VarExpr"
+              }
+            },
+            {
+              "left": {
+                "name": "result",
+                "node": "VarExpr"
+              },
+              "node": "BinOp",
+              "op": "<=",
+              "right": {
+                "left": {
+                  "name": "payload_len",
+                  "node": "VarExpr"
+                },
+                "node": "BinOp",
+                "op": "*",
+                "right": {
+                  "node": "IntLit",
+                  "value": 255
+                }
+              }
+            },
+            {
+              "left": {
+                "left": {
+                  "name": "payload_len",
+                  "node": "VarExpr"
+                },
+                "node": "BinOp",
+                "op": "==",
+                "right": {
+                  "node": "IntLit",
+                  "value": 0
+                }
+              },
+              "node": "BinOp",
+              "op": "==>",
+              "right": {
+                "left": {
+                  "name": "result",
+                  "node": "VarExpr"
+                },
+                "node": "BinOp",
+                "op": "==",
+                "right": {
+                  "node": "IntLit",
+                  "value": 0
+                }
+              }
+            },
+            {
+              "left": {
+                "left": {
+                  "name": "payload_len",
+                  "node": "VarExpr"
+                },
+                "node": "BinOp",
+                "op": ">",
+                "right": {
+                  "node": "IntLit",
+                  "value": 0
+                }
+              },
+              "node": "BinOp",
+              "op": "==>",
+              "right": {
+                "left": {
+                  "name": "result",
+                  "node": "VarExpr"
+                },
+                "node": "BinOp",
+                "op": ">=",
+                "right": {
+                  "expr": {
+                    "index": {
+                      "node": "IntLit",
+                      "value": 4
+                    },
+                    "node": "IndexExpr",
+                    "target": {
+                      "name": "buf",
+                      "node": "VarExpr"
+                    }
+                  },
+                  "node": "CastExpr",
+                  "target_type": {
+                    "name": "int",
+                    "node": "PrimitiveType"
+                  }
+                }
+              }
+            }
+          ],
+          "name": "payload_checksum",
+          "node": "FnContract",
+          "params": [
+            {
+              "mutable": false,
+              "name": "buf",
+              "type": {
+                "elem": {
+                  "name": "u32",
+                  "node": "PrimitiveType"
+                },
+                "node": "ArrayType"
+              }
+            },
+            {
+              "mutable": false,
+              "name": "payload_len",
+              "type": {
+                "name": "i64",
+                "node": "PrimitiveType"
+              }
+            }
+          ],
+          "requires": [
+            {
+              "left": {
+                "args": [
+                  {
+                    "name": "buf",
+                    "node": "VarExpr"
+                  }
+                ],
+                "callee": "len",
+                "node": "CallExpr"
+              },
+              "node": "BinOp",
+              "op": ">=",
+              "right": {
+                "node": "IntLit",
+                "value": 4
+              }
+            },
+            {
+              "left": {
+                "args": [
+                  {
+                    "name": "buf",
+                    "node": "VarExpr"
+                  }
+                ],
+                "callee": "len",
+                "node": "CallExpr"
+              },
+              "node": "BinOp",
+              "op": "<=",
+              "right": {
+                "node": "IntLit",
+                "value": 65536
+              }
+            },
+            {
+              "left": {
+                "left": {
+                  "node": "IntLit",
+                  "value": 0
+                },
+                "node": "BinOp",
+                "op": "<=",
+                "right": {
+                  "name": "payload_len",
+                  "node": "VarExpr"
+                }
+              },
+              "node": "BinOp",
+              "op": "&&",
+              "right": {
+                "left": {
+                  "name": "payload_len",
+                  "node": "VarExpr"
+                },
+                "node": "BinOp",
+                "op": "<=",
+                "right": {
+                  "left": {
+                    "args": [
+                      {
+                        "name": "buf",
+                        "node": "VarExpr"
+                      }
+                    ],
+                    "callee": "len",
+                    "node": "CallExpr"
+                  },
+                  "node": "BinOp",
+                  "op": "-",
+                  "right": {
+                    "node": "IntLit",
+                    "value": 4
+                  }
+                }
+              }
+            },
+            {
+              "binders": [
+                [
+                  "k",
+                  {
+                    "name": "int",
+                    "node": "PrimitiveType"
+                  }
+                ]
+              ],
+              "body": {
+                "left": {
+                  "left": {
+                    "left": {
+                      "node": "IntLit",
+                      "value": 4
+                    },
+                    "node": "BinOp",
+                    "op": "<=",
+                    "right": {
+                      "name": "k",
+                      "node": "VarExpr"
+                    }
+                  },
+                  "node": "BinOp",
+                  "op": "&&",
+                  "right": {
+                    "left": {
+                      "name": "k",
+                      "node": "VarExpr"
+                    },
+                    "node": "BinOp",
+                    "op": "<",
+                    "right": {
+                      "left": {
+                        "node": "IntLit",
+                        "value": 4
+                      },
+                      "node": "BinOp",
+                      "op": "+",
+                      "right": {
+                        "name": "payload_len",
+                        "node": "VarExpr"
+                      }
+                    }
+                  }
+                },
+                "node": "BinOp",
+                "op": "==>",
+                "right": {
+                  "left": {
+                    "index": {
+                      "name": "k",
+                      "node": "VarExpr"
+                    },
+                    "node": "IndexExpr",
+                    "target": {
+                      "name": "buf",
+                      "node": "VarExpr"
+                    }
+                  },
+                  "node": "BinOp",
+                  "op": "<=",
+                  "right": {
+                    "node": "IntLit",
+                    "value": 255
+                  }
+                }
+              },
+              "kind": "forall",
+              "node": "QuantifierExpr"
+            }
+          ],
+          "return_type": {
+            "name": "i64",
+            "node": "PrimitiveType"
+          }
+        },
+        "sha256": "c1cd0da35a43f68a37533c0594cf4775f5b2f2c2d180eb965f3fbb2d7c6f568d"
+      }
+    },
+    "spec_fns": {
+      "decode_kind": {
+        "canonical": {
+          "body": {
+            "cond": {
+              "left": {
+                "name": "tag",
+                "node": "VarExpr"
+              },
+              "node": "BinOp",
+              "op": "==",
+              "right": {
+                "node": "IntLit",
+                "value": 0
+              }
+            },
+            "else_expr": {
+              "cond": {
+                "left": {
+                  "name": "tag",
+                  "node": "VarExpr"
+                },
+                "node": "BinOp",
+                "op": "==",
+                "right": {
+                  "node": "IntLit",
+                  "value": 1
+                }
+              },
+              "else_expr": {
+                "cond": {
+                  "left": {
+                    "name": "tag",
+                    "node": "VarExpr"
+                  },
+                  "node": "BinOp",
+                  "op": "==",
+                  "right": {
+                    "node": "IntLit",
+                    "value": 2
+                  }
+                },
+                "else_expr": {
+                  "enum_name": "FrameKind",
+                  "node": "EnumLit",
+                  "variant": "Close"
+                },
+                "node": "IfExpr",
+                "then_expr": {
+                  "enum_name": "FrameKind",
+                  "node": "EnumLit",
+                  "variant": "Ack"
+                }
+              },
+              "node": "IfExpr",
+              "then_expr": {
+                "enum_name": "FrameKind",
+                "node": "EnumLit",
+                "variant": "Data"
+              }
+            },
+            "node": "IfExpr",
+            "then_expr": {
+              "enum_name": "FrameKind",
+              "node": "EnumLit",
+              "variant": "Ping"
+            }
+          },
+          "ensures": [],
+          "name": "decode_kind",
+          "node": "SpecFnDecl",
+          "params": [
+            {
+              "mutable": false,
+              "name": "tag",
+              "type": {
+                "name": "u32",
+                "node": "PrimitiveType"
+              }
+            }
+          ],
+          "requires": [],
+          "return_type": {
+            "name": "FrameKind",
+            "node": "StructType"
+          }
+        },
+        "sha256": "b4c37e9fbe1ab846944a78dccdeab7cae5786b8f4e621eab524b2de4d08f759b"
+      },
+      "kind_weight": {
+        "canonical": {
+          "body": {
+            "arms": [
+              {
+                "body": {
+                  "node": "IntLit",
+                  "value": 1
+                },
+                "pattern": [
+                  "FrameKind",
+                  "Ping"
+                ]
+              },
+              {
+                "body": {
+                  "node": "IntLit",
+                  "value": 2
+                },
+                "pattern": [
+                  "FrameKind",
+                  "Data"
+                ]
+              },
+              {
+                "body": {
+                  "node": "IntLit",
+                  "value": 3
+                },
+                "pattern": [
+                  "FrameKind",
+                  "Ack"
+                ]
+              },
+              {
+                "body": {
+                  "node": "IntLit",
+                  "value": 4
+                },
+                "pattern": [
+                  "FrameKind",
+                  "Close"
+                ]
+              }
+            ],
+            "node": "MatchExpr",
+            "scrutinee": {
+              "name": "k",
+              "node": "VarExpr"
+            }
+          },
+          "ensures": [],
+          "name": "kind_weight",
+          "node": "SpecFnDecl",
+          "params": [
+            {
+              "mutable": false,
+              "name": "k",
+              "type": {
+                "name": "FrameKind",
+                "node": "StructType"
+              }
+            }
+          ],
+          "requires": [],
+          "return_type": {
+            "name": "int",
+            "node": "PrimitiveType"
+          }
+        },
+        "sha256": "55a9345bd90a8dc05e1cfac16009dbb470c8e92f6127d0e0c341e173233b7abf"
+      }
+    },
+    "structs": {
+      "FrameHeader": {
+        "canonical": {
+          "fields": [
+            {
+              "name": "kind",
+              "type": {
+                "name": "FrameKind",
+                "node": "StructType"
+              }
+            },
+            {
+              "name": "flags",
+              "type": {
+                "name": "u32",
+                "node": "PrimitiveType"
+              }
+            },
+            {
+              "name": "payload_len",
+              "type": {
+                "name": "i64",
+                "node": "PrimitiveType"
+              }
+            }
+          ],
+          "name": "FrameHeader",
+          "node": "StructDecl"
+        },
+        "sha256": "c92c4feb7b1db577f3e4227724444e5a70398e896b05e391a2d4d4ec823a6233"
+      }
+    }
+  },
+  "schema_version": "zeta-lock-v0.1",
+  "spec_file": "protocol_frame.zeta.spec"
+}

@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
-from zeta.ast_nodes import ArrayType, FnDecl, PrimitiveType, Program, StructDecl, StructType, TypeNode, types_equal
+from zeta.ast_nodes import ArrayType, EnumDecl, FnDecl, PrimitiveType, Program, StructDecl, StructType, TypeNode, types_equal
 from zeta.cases import GoldenCases
 from zeta.codegen import PythonCodegen, RustCodegen, _accept_owned_argument, _is_void
 from zeta.interp import Env, same
@@ -174,6 +174,14 @@ def rust_program(gen: RustCodegen, structs: dict[str, StructDecl], calls: list[C
         return {"int": "i64", "void": "()"}.get(t.name, t.name)
 
     impls = []
+    for e in gen.enums.values():
+        ename = f"g::{gen._rs_ident(e.name)}"
+        get_arms = " ".join(f'"{idx}" => {ename}::{gen._rs_ident(v)},' for idx, v in enumerate(e.variants))
+        put_arms = " ".join(f'{ename}::{gen._rs_ident(v)} => {{ to.push_str("{idx} "); }}' for idx, v in enumerate(e.variants))
+        impls.append(
+            f'impl Plain for {ename} {{ #[allow(unused)] fn get(from: &mut Words) -> Self {{ match from.next().unwrap() {{ {get_arms} _ => panic!("bad enum") }} }} '
+            f'#[allow(unused)] fn put(&self, to: &mut String) {{ match self {{ {put_arms} }} }} }}'
+        )
     for s in structs.values():
         fields = [gen._rs_ident(f.name) for f in s.fields]
         get = ", ".join(f"{name}: Plain::get(from)" for name in fields)
@@ -184,8 +192,11 @@ def rust_program(gen: RustCodegen, structs: dict[str, StructDecl], calls: list[C
     for i, c in enumerate(calls):
         read = " ".join(f"let mut a{k}: {spell(p.type_ann)} = Plain::get(from);" for k, p in enumerate(c.fn.params))
         borrow = "&" if c.style == "borrowed" else ""
-        args = ", ".join(f"&mut a{k}" if p.mutable and c.style != "owned" else f"{'' if isinstance(p.type_ann, PrimitiveType) else borrow}a{k}.clone()"
-                         for k, p in enumerate(c.fn.params))
+        args = ", ".join(
+            f"&mut a{k}" if p.mutable and c.style != "owned"
+            else f"{'' if (isinstance(p.type_ann, PrimitiveType) or (isinstance(p.type_ann, StructType) and p.type_ann.name in gen.enums)) else borrow}a{k}.clone()"
+            for k, p in enumerate(c.fn.params)
+        )
         call = f"unsafe {{ g::{c.name}({args}) }}" if c.style == "borrowed" else f"g::{c.name}({args})"
         if c.kind != "verified":
             call = f"match {call} {{ Ok(v) => v, Err(why) => {{ to.push_str(\"refused \"); to.push_str(why); return; }} }}"
@@ -206,8 +217,12 @@ def run_rust(code: str, gen: RustCodegen, structs: dict[str, StructDecl], calls:
             for v in value:
                 yield from words(v, t.elem)
         elif isinstance(t, StructType):
-            for f in structs[t.name].fields:
-                yield from words(value[f.name], f.type_ann)
+            if t.name in gen.enums:
+                vname = value.split("::", 1)[1]
+                yield str(gen.enums[t.name].variants.index(vname))
+            else:
+                for f in structs[t.name].fields:
+                    yield from words(value[f.name], f.type_ann)
         else:
             yield str(int(value))
 
@@ -215,6 +230,8 @@ def run_rust(code: str, gen: RustCodegen, structs: dict[str, StructDecl], calls:
         if isinstance(t, ArrayType):
             return [read(t.elem, source) for _ in range(int(next(source)))]
         if isinstance(t, StructType):
+            if t.name in gen.enums:
+                return f"{t.name}::{gen.enums[t.name].variants[int(next(source))]}"
             return {f.name: read(f.type_ann, source) for f in structs[t.name].fields}
         assert isinstance(t, PrimitiveType)
         return None if t.name == "void" else {"0": False, "1": True}[next(source)] if t.name == "bool" else int(next(source))
@@ -308,12 +325,14 @@ def plan(fn: FnDecl, name: str, guard: Optional[str], proved: Optional[str], tar
             yield Call(fn, guard, styles[0], "refusal", refused)
 
 
-def _fits_rust(value: Any, t: TypeNode, structs: dict[str, StructDecl]) -> bool:
+def _fits_rust(value: Any, t: TypeNode, structs: dict[str, StructDecl], enums: Optional[dict[str, EnumDecl]] = None) -> bool:
     """The sampler already checks fixed-width types. Only mathematical int narrows in Rust."""
     if isinstance(t, StructType):
-        return all(_fits_rust(value[f.name], f.type_ann, structs) for f in structs[t.name].fields)
+        if enums and t.name in enums:
+            return True
+        return all(_fits_rust(value[f.name], f.type_ann, structs, enums) for f in structs[t.name].fields)
     if isinstance(t, ArrayType):
-        return all(_fits_rust(v, t.elem, structs) for v in value)
+        return all(_fits_rust(v, t.elem, structs, enums) for v in value)
     return not isinstance(t, PrimitiveType) or t.name != "int" or -(2**63) <= value < 2**63
 
 
@@ -343,7 +362,7 @@ def prepare(program: Program, target: str, guards: dict[str, str], cases: Option
     total = hashlib.sha256()
     for i, fn in enumerate(functions):
         def representable(inputs: Env) -> bool:
-            return all(_fits_rust(inputs[p.name], p.type_ann, sampler.structs) for p in fn.params)
+            return all(_fits_rust(inputs[p.name], p.type_ann, sampler.structs, sampler.enums) for p in fn.params)
 
         found = sampler.samples(fn, INPUTS_PER_FUNCTION, budget.share(len(functions) - i), known.get(fn.name),
                                 representable=representable if target == "rust" else None)

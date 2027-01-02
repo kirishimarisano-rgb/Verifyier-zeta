@@ -98,6 +98,7 @@ class Sampler:
     def __init__(self, program: Program) -> None:
         self.program, self.reference = program, Interpreter(program.items, fuel=300_000)
         self.structs = self.reference.structs
+        self.enums = self.reference.enums
         self.rng = random.Random(hashlib.sha256(repr(program.items).encode()).digest())
         literals = set(_literals(program.items))
         self.numbers = sorted({0, 1, -1, 2, 3, 10} | {v + d for v in literals for d in (-1, 0, 1)} | {-v for v in literals})
@@ -111,6 +112,8 @@ class Sampler:
     def value(self, t: TypeNode, near: tuple[int, ...] = ()) -> Any:
         rng = self.rng
         if isinstance(t, StructType):
+            if t.name in self.enums:
+                return f"{t.name}::{rng.choice(self.enums[t.name].variants)}"
             return {f.name: self.value(f.type_ann, near) for f in self.structs[t.name].fields}
         if isinstance(t, ArrayType):
             return [self.value(t.elem, near) for _ in range(rng.choice((0, 1, 2, 3, MAX_LENGTH)))]
@@ -132,9 +135,13 @@ class Sampler:
     def changed(self, value: Any, t: TypeNode, near: tuple[int, ...]) -> Any:
         """A copy with one thing different."""
         rng = self.rng
-        if isinstance(t, StructType) and value:
-            f = rng.choice(self.structs[t.name].fields)
-            return {**value, f.name: self.changed(value[f.name], f.type_ann, near)}
+        if isinstance(t, StructType):
+            if t.name in self.enums:
+                return f"{t.name}::{rng.choice(self.enums[t.name].variants)}"
+            if value:
+                f = rng.choice(self.structs[t.name].fields)
+                return {**value, f.name: self.changed(value[f.name], f.type_ann, near)}
+            return value
         if isinstance(t, ArrayType):
             items = list(value)
             what = rng.random()
@@ -226,8 +233,9 @@ class Sampler:
                 info = reg.array_sort_info(t)
                 arrays.append((info.len_acc(term), lambda i, data=info.data_acc(term), of=t.elem: self._parts([(z3.Select(data, i), of)])[1]))
             elif isinstance(t, StructType):
-                accessors = reg.struct_sort_info(t.name).accessors
-                pending += [(accessors[f.name](term), f.type_ann) for f in self.structs[t.name].fields]
+                if t.name not in self.enums:
+                    accessors = reg.struct_sort_info(t.name).accessors
+                    pending += [(accessors[f.name](term), f.type_ann) for f in self.structs[t.name].fields]
             elif z3.is_int(term):
                 numbers.append(term)
         return arrays, numbers
@@ -253,7 +261,7 @@ class Sampler:
 
         def attempt(inputs: Env) -> None:
             key = json.dumps(inputs, sort_keys=True)
-            if key in seen or not all(conforms(inputs[name], t, self.structs) for name, t in types.items()):
+            if key in seen or not all(conforms(inputs[name], t, self.structs, self.enums) for name, t in types.items()):
                 return
             seen.add(key)
             runnable = representable is None or representable(inputs)
@@ -315,7 +323,7 @@ def _literal_values(value: Any) -> Iterator[int]:
         yield len(value)
         for item in value:
             yield from _literal_values(item)
-    elif not isinstance(value, bool):
+    elif isinstance(value, int) and not isinstance(value, bool):
         yield value
 
 

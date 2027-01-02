@@ -1,0 +1,274 @@
+{
+  "contract_sha256": "36d724da5cb6d2ee3138a396273e79aa0aa7845a72e974a79b0d46facf1b2f41",
+  "items": {
+    "fns": {
+      "is_even_nat": {
+        "canonical": {
+          "decreases": {
+            "name": "n",
+            "node": "VarExpr"
+          },
+          "ensures": [
+            {
+              "left": {
+                "name": "result",
+                "node": "VarExpr"
+              },
+              "node": "BinOp",
+              "op": "==",
+              "right": {
+                "left": {
+                  "left": {
+                    "name": "n",
+                    "node": "VarExpr"
+                  },
+                  "node": "BinOp",
+                  "op": "%",
+                  "right": {
+                    "node": "IntLit",
+                    "value": 2
+                  }
+                },
+                "node": "BinOp",
+                "op": "==",
+                "right": {
+                  "node": "IntLit",
+                  "value": 0
+                }
+              }
+            }
+          ],
+          "name": "is_even_nat",
+          "node": "FnContract",
+          "params": [
+            {
+              "mutable": false,
+              "name": "n",
+              "type": {
+                "name": "i64",
+                "node": "PrimitiveType"
+              }
+            }
+          ],
+          "requires": [
+            {
+              "left": {
+                "left": {
+                  "node": "IntLit",
+                  "value": 0
+                },
+                "node": "BinOp",
+                "op": "<=",
+                "right": {
+                  "name": "n",
+                  "node": "VarExpr"
+                }
+              },
+              "node": "BinOp",
+              "op": "&&",
+              "right": {
+                "left": {
+                  "name": "n",
+                  "node": "VarExpr"
+                },
+                "node": "BinOp",
+                "op": "<=",
+                "right": {
+                  "node": "IntLit",
+                  "value": 100000
+                }
+              }
+            }
+          ],
+          "return_type": {
+            "name": "bool",
+            "node": "PrimitiveType"
+          }
+        },
+        "sha256": "1a0a8a2b1de212c955e2e59e76caa42284fb2b618726ca4fae9e1cf11548965b"
+      },
+      "is_odd_nat": {
+        "canonical": {
+          "decreases": {
+            "name": "n",
+            "node": "VarExpr"
+          },
+          "ensures": [
+            {
+              "left": {
+                "name": "result",
+                "node": "VarExpr"
+              },
+              "node": "BinOp",
+              "op": "==",
+              "right": {
+                "left": {
+                  "left": {
+                    "name": "n",
+                    "node": "VarExpr"
+                  },
+                  "node": "BinOp",
+                  "op": "%",
+                  "right": {
+                    "node": "IntLit",
+                    "value": 2
+                  }
+                },
+                "node": "BinOp",
+                "op": "==",
+                "right": {
+                  "node": "IntLit",
+                  "value": 1
+                }
+              }
+            }
+          ],
+          "name": "is_odd_nat",
+          "node": "FnContract",
+          "params": [
+            {
+              "mutable": false,
+              "name": "n",
+              "type": {
+                "name": "i64",
+                "node": "PrimitiveType"
+              }
+            }
+          ],
+          "requires": [
+            {
+              "left": {
+                "left": {
+                  "node": "IntLit",
+                  "value": 0
+                },
+                "node": "BinOp",
+                "op": "<=",
+                "right": {
+                  "name": "n",
+                  "node": "VarExpr"
+                }
+              },
+              "node": "BinOp",
+              "op": "&&",
+              "right": {
+                "left": {
+                  "name": "n",
+                  "node": "VarExpr"
+                },
+                "node": "BinOp",
+                "op": "<=",
+                "right": {
+                  "node": "IntLit",
+                  "value": 100000
+                }
+              }
+            }
+          ],
+          "return_type": {
+            "name": "bool",
+            "node": "PrimitiveType"
+          }
+        },
+        "sha256": "00a299e6b5583f7c0129cb24c885d52cb6057a16f1acf1d0f826703ee0ba3e89"
+      },
+      "triangular": {
+        "canonical": {
+          "decreases": {
+            "name": "n",
+            "node": "VarExpr"
+          },
+          "ensures": [
+            {
+              "left": {
+                "name": "result",
+                "node": "VarExpr"
+              },
+              "node": "BinOp",
+              "op": "==",
+              "right": {
+                "left": {
+                  "left": {
+                    "name": "n",
+                    "node": "VarExpr"
+                  },
+                  "node": "BinOp",
+                  "op": "*",
+                  "right": {
+                    "left": {
+                      "name": "n",
+                      "node": "VarExpr"
+                    },
+                    "node": "BinOp",
+                    "op": "+",
+                    "right": {
+                      "node": "IntLit",
+                      "value": 1
+                    }
+                  }
+                },
+                "node": "BinOp",
+                "op": "/",
+                "right": {
+                  "node": "IntLit",
+                  "value": 2
+                }
+              }
+            }
+          ],
+          "name": "triangular",
+          "node": "FnContract",
+          "params": [
+            {
+              "mutable": false,
+              "name": "n",
+              "type": {
+                "name": "i64",
+                "node": "PrimitiveType"
+              }
+            }
+          ],
+          "requires": [
+            {
+              "left": {
+                "left": {
+                  "node": "IntLit",
+                  "value": 0
+                },
+                "node": "BinOp",
+                "op": "<=",
+                "right": {
+                  "name": "n",
+                  "node": "VarExpr"
+                }
+              },
+              "node": "BinOp",
+              "op": "&&",
+              "right": {
+                "left": {
+                  "name": "n",
+                  "node": "VarExpr"
+                },
+                "node": "BinOp",
+                "op": "<=",
+                "right": {
+                  "node": "IntLit",
+                  "value": 100000
+                }
+              }
+            }
+          ],
+          "return_type": {
+            "name": "i64",
+            "node": "PrimitiveType"
+          }
+        },
+        "sha256": "04a95fa9128ed8d4ca07782a8a9805e69db070d2c0565d4feee1b544aa5cbc15"
+      }
+    },
+    "spec_fns": {},
+    "structs": {}
+  },
+  "schema_version": "zeta-lock-v0.1",
+  "spec_file": "recursive_math.zeta.spec"
+}

@@ -1,0 +1,119 @@
+// Binary protocol frame header parser and checksum verifier (Zeta v0.4)
+// Demonstrates: enum + exhaustive match, Array<u32>, struct, and verified bounds/overflow-free loop.
+
+enum FrameKind {
+    Ping,
+    Data,
+    Ack,
+    Close,
+}
+
+struct FrameHeader {
+    kind: FrameKind,
+    flags: u32,
+    payload_len: i64,
+}
+
+spec fn decode_kind(tag: u32) -> FrameKind {
+    if tag == 0 {
+        FrameKind::Ping
+    } else {
+        if tag == 1 {
+            FrameKind::Data
+        } else {
+            if tag == 2 {
+                FrameKind::Ack
+            } else {
+                FrameKind::Close
+            }
+        }
+    }
+}
+
+spec fn kind_weight(k: FrameKind) -> int {
+    match k {
+        FrameKind::Ping => 1,
+        FrameKind::Data => 2,
+        FrameKind::Ack => 3,
+        FrameKind::Close => 4,
+    }
+}
+
+fn parse_header(buf: Array<u32>) -> FrameHeader
+    requires {
+        len(buf) >= 4;
+        len(buf) <= 65536;
+        buf[0] <= 3;
+        buf[1] <= 255;
+        (buf[2] as int) <= len(buf) - 4;
+    }
+    ensures {
+        result.kind == decode_kind(buf[0]);
+        result.flags == buf[1];
+        result.payload_len == (buf[2] as int);
+        0 <= result.payload_len && result.payload_len <= len(buf) - 4;
+    }
+{
+    let tag: u32 = buf[0];
+    let kind: FrameKind = if tag == 0 {
+        FrameKind::Ping
+    } else {
+        if tag == 1 {
+            FrameKind::Data
+        } else {
+            if tag == 2 {
+                FrameKind::Ack
+            } else {
+                FrameKind::Close
+            }
+        }
+    };
+    let flags: u32 = buf[1];
+    let plen: i64 = buf[2] as i64;
+    return FrameHeader { kind: kind, flags: flags, payload_len: plen };
+}
+
+fn frame_priority(k: FrameKind) -> i64
+    requires { true; }
+    ensures {
+        result == kind_weight(k);
+        1 <= result && result <= 4;
+    }
+{
+    return match k {
+        FrameKind::Ping => 1,
+        FrameKind::Data => 2,
+        FrameKind::Ack => 3,
+        FrameKind::Close => 4,
+    };
+}
+
+fn payload_checksum(buf: Array<u32>, payload_len: i64) -> i64
+    requires {
+        len(buf) >= 4;
+        len(buf) <= 65536;
+        0 <= payload_len && payload_len <= len(buf) - 4;
+        forall |k: int| (4 <= k && k < 4 + payload_len) ==> (buf[k] <= 255);
+    }
+    ensures {
+        0 <= result;
+        result <= payload_len * 255;
+        payload_len == 0 ==> result == 0;
+        payload_len > 0 ==> result >= (buf[4] as int);
+    }
+{
+    let mut i: i64 = 0;
+    let mut acc: i64 = 0;
+    while i < payload_len
+        invariant { 0 <= i && i <= payload_len; }
+        invariant { 0 <= acc && acc <= i * 255; }
+        invariant { i == 0 ==> acc == 0; }
+        invariant { i > 0 ==> acc >= (buf[4] as int); }
+        decreases { payload_len - i }
+    {
+        let byte_val: i64 = buf[4 + i] as i64;
+        acc = acc + byte_val;
+        i = i + 1;
+    }
+    return acc;
+}

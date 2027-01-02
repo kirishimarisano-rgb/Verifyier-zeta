@@ -137,10 +137,11 @@ def fitting(program: Program, budget: Budget) -> tuple[set[int], int]:
 class ProvedRustCodegen(RustCodegen):
     """`elide=False` keeps every run-time check and only borrows; the benchmark uses it to tell the two effects apart."""
 
-    def __init__(self, program: Program, fits: set[int], prefix: str = "proved_", elide: bool = True) -> None:
-        super().__init__(program, "", "")
+    def __init__(self, program: Program, fits: set[int], prefix: str = "proved_", elide: bool = True, *, no_std: bool = False) -> None:
+        super().__init__(program, "", "", no_std=no_std)
         self.fits, self.prefix, self.elide = fits, prefix, elide
         self.count = {"array accesses": 0, "fixed-width operations": 0, "int operations": 0, "copies avoided": 0}
+        self._slice_params: set[str] = set()
 
     def generate(self) -> str:
         self.lines = []
@@ -151,14 +152,21 @@ class ProvedRustCodegen(RustCodegen):
     def signature(self, fn: FnDecl) -> str:
         parts = []
         for p in fn.params:
-            borrow = "&mut " if p.mutable else "&" if _is_non_copy_rust(p.type_ann, self.enums) else ""
-            parts.append(f"{self._rs_var(p.name)}: {borrow}{self._rs_type(p.type_ann)}")
+            if p.mutable:
+                parts.append(f"{self._rs_var(p.name)}: &mut {self._rs_type(p.type_ann)}")
+            elif isinstance(p.type_ann, ArrayType):
+                # Zero-copy read-only slice borrowing (&[T] accepts &Vec<T>, &[T; N], and subslices without heap allocation)
+                parts.append(f"{self._rs_var(p.name)}: &[{self._rs_type(p.type_ann.elem)}]")
+            else:
+                borrow = "&" if _is_non_copy_rust(p.type_ann, self.enums) else ""
+                parts.append(f"{self._rs_var(p.name)}: {borrow}{self._rs_type(p.type_ann)}")
         ret = "" if _is_void(fn.return_type) else f" -> {self._rs_type(fn.return_type)}"
         return f"pub unsafe fn {self.prefix}{fn.name}({', '.join(parts)}){ret}"
 
     def _emit_fn(self, fn: FnDecl) -> None:
         assert fn.body is not None
         self._current_ref_params = {p.name for p in fn.params if p.mutable or _is_non_copy_rust(p.type_ann, self.enums)}
+        self._slice_params = {p.name for p in fn.params if not p.mutable and isinstance(p.type_ann, ArrayType)}
         self.lines += [f"/// `{fn.name}` without the run-time checks that were proved to be superfluous.", "///", "/// # Safety",
                        "/// The caller guarantees:" if fn.requires else "/// Safe for every argument."]
         self.lines += [f"/// - `{format_expr(r)}`" for r in fn.requires]
@@ -200,18 +208,20 @@ class ProvedRustCodegen(RustCodegen):
             if isinstance(expr, CastExpr) and id(expr) in self.fits:
                 self.count["int operations"] += 1
                 return f"(({self._emit_expr(expr.expr)}) as {self._rs_type(expr.target_type)})"
+        if isinstance(expr, VarExpr) and expr.name in self._slice_params:
+            return f"({self._rs_var(expr.name)}).to_vec()"
         if isinstance(expr, CallExpr) and expr.callee not in ("len", "has_key", "get_or"):
             return self._call(expr)
         return super()._emit_expr(expr)
 
-    @staticmethod
-    def _arithmetic(op: str, left: str, right: str, name: str) -> str:
+    def _arithmetic(self, op: str, left: str, right: str, name: str) -> str:
         method = {"+": "unchecked_add", "-": "unchecked_sub", "*": "unchecked_mul"}.get(op)
         if method is not None:
             return f"({left}).{method}({right})"
-        t = _RS_PRIM + name
+        root = "::core::" if self.no_std else "::std::"
+        t = f"{root}primitive::{name}"
         overflow = f" && !(_zeta_l == {t}::MIN && _zeta_r == -1)" if name in ("i32", "i64") else ""
-        return f"({{ let _zeta_l: {t} = {left}; let _zeta_r: {t} = {right}; ::std::hint::assert_unchecked(_zeta_r != 0{overflow}); _zeta_l {op} _zeta_r }})"
+        return f"({{ let _zeta_l: {t} = {left}; let _zeta_r: {t} = {right}; {root}hint::assert_unchecked(_zeta_r != 0{overflow}); _zeta_l {op} _zeta_r }})"
 
     def _call(self, expr: CallExpr) -> str:
         callee = self.fns[expr.callee]
@@ -236,8 +246,8 @@ class ProvedRustCodegen(RustCodegen):
 def proved_rust(ctx: PluginContext) -> PluginOutput:
     program = ctx.program
     span = Span(1, 1)
-    if ctx.data["target"] != "rust":
-        return PluginOutput([Finding("ERROR", "PROVED_RUST_ONLY", "proved-rust needs --target rust", None, span.line, span.col)])
+    if ctx.data["target"] not in ("rust", "rust-crate", "wasm"):
+        return PluginOutput([Finding("ERROR", "PROVED_RUST_ONLY", "proved-rust needs a Rust target (--target rust|rust-crate|wasm)", None, span.line, span.col)])
     declared = {it.name for it in program.items if isinstance(it, (FnDecl, StructDecl, EnumDecl))}
     findings = [Finding("ERROR", "PROVED_NAME_COLLISION", f"'{proved_name(name)}' is already declared", name)
                 for name in sorted(declared) if proved_name(name) in declared]
@@ -247,7 +257,7 @@ def proved_rust(ctx: PluginContext) -> PluginOutput:
         fits, asked = fitting(program, ctx.budget)
     except (NotPrintable, NoSolver) as exc:
         return PluginOutput([Finding("ERROR", "CROSS_CHECK_UNAVAILABLE", str(exc))])
-    gen = ProvedRustCodegen(program, fits)
+    gen = ProvedRustCodegen(program, fits, no_std=bool(ctx.data.get("no_std", False)))
     code = gen.generate()
     return PluginOutput(details={"functions": {name: proved_name(name) for name in gen.fns}, "without_check": gen.count,
                                  "int_operations_with_check": asked - len(fits)}, code=code)

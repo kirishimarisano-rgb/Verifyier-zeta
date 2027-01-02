@@ -48,6 +48,7 @@ class CircuitBreakerConfig:
     max_same_error: int = 2
     max_cheat_strikes: int = 2
     agent_timeout_s: int = 60
+    auto_suggest: bool = False
 
 
 @dataclass
@@ -203,6 +204,44 @@ def _failure_signature_from_verify(ver: VerificationReport) -> str:
     return "verify|" + ";".join(sorted(parts))
 
 
+def _collect_auto_suggestions(mon: MonitorReport, ver: Optional[VerificationReport], timeout_ms: int) -> Optional[dict[str, Any]]:
+    """Run Houdini invariant/measure discovery (`zeta suggest`) when verification fails on loop-bearing functions."""
+    if mon.implementation is None or ver is None or ver.passed:
+        return None
+    from zeta.ast_nodes import FnDecl, IfStmt, WhileStmt
+
+    def has_loop(stmts: list[Any]) -> bool:
+        for s in stmts:
+            if isinstance(s, WhileStmt):
+                return True
+            if isinstance(s, IfStmt) and (has_loop(s.then_block) or (s.else_block and has_loop(s.else_block))):
+                return True
+        return False
+
+    failing_fns = {fn.name for fn in ver.functions if not fn.passed}
+    needs_suggest = any(
+        isinstance(it, FnDecl) and it.name in failing_fns and it.body is not None and has_loop(it.body)
+        for it in mon.implementation.items
+    )
+    if not needs_suggest:
+        return None
+    from zeta.suggest import suggest
+
+    res = suggest(mon.implementation, limit_s=min(10.0, max(2.0, timeout_ms * 2 / 1000.0)), timeout_ms=min(timeout_ms, 2000))
+    return {
+        "verified_with_suggestions": res.verified,
+        "guesses": res.guesses,
+        "loops": [
+            {"function": h.function, "line": h.line, "invariants": h.invariants, "decreases": h.decreases}
+            for h in res.loops
+        ],
+        "bugs": [
+            {"function": fn, "input": inp, "rule": fault.rule, "message": str(fault)}
+            for fn, inp, fault in res.bugs
+        ],
+    }
+
+
 def _write_feedback(
     work_dir: Path,
     iteration: int,
@@ -211,12 +250,13 @@ def _write_feedback(
     impl_path: Path,
     mon: MonitorReport,
     ver: Optional[VerificationReport],
+    suggestions: Optional[dict[str, Any]] = None,
 ) -> tuple[Path, Path]:
     work_dir.mkdir(parents=True, exist_ok=True)
     fb_json = work_dir / f"feedback_iter_{iteration}.json"
     fb_md = work_dir / f"feedback_iter_{iteration}.md"
 
-    payload = {
+    payload: dict[str, Any] = {
         "iteration": iteration,
         "failed_stage": stage,
         "spec_file": str(spec_path),
@@ -229,6 +269,8 @@ def _write_feedback(
             "Fix the implementation body so all Z3 proof obligations pass.",
         ],
     }
+    if suggestions is not None:
+        payload["suggestions"] = suggestions
     fb_json.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
     md_lines = [
@@ -254,6 +296,19 @@ def _write_feedback(
                 md_lines.append(
                     f"- `fn {fn.name}` `[{fail.rule}]` line {fail.line}:{fail.col}: {fail.message} | counterexample: `{json.dumps(fail.counterexample)}`"
                 )
+    if suggestions is not None:
+        md_lines.append("")
+        md_lines.append("## Automated Loop Invariant Suggestions (zeta suggest)")
+        for bug in suggestions.get("bugs", []):
+            md_lines.append(
+                f"- Concrete bug in `fn {bug['function']}` (`{bug['rule']}`): {bug['message']} with `{json.dumps(bug['input'])}`"
+            )
+        for loop in suggestions.get("loops", []):
+            md_lines.append(f"- `fn {loop['function']}` loop at line {loop['line']}:")
+            for inv in loop.get("invariants", []):
+                md_lines.append(f"  - `invariant {{ {inv}; }}`")
+            if loop.get("decreases"):
+                md_lines.append(f"  - `decreases {{ {loop['decreases']} }}`")
     fb_md.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
     return fb_json, fb_md
 
@@ -424,7 +479,8 @@ def run_agent_loop(
             )
 
         # Invoke model-agnostic external agent with structured feedback
-        fb_json, fb_md = _write_feedback(wdir, it, stage, spec_path, impl_path, mon, ver)
+        suggestions = _collect_auto_suggestions(mon, ver, timeout_ms) if (cfg.auto_suggest and stage == "verify") else None
+        fb_json, fb_md = _write_feedback(wdir, it, stage, spec_path, impl_path, mon, ver, suggestions=suggestions)
         rec.agent_invoked = True
         launch_error: Optional[str] = None
         output = ""

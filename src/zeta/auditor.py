@@ -552,23 +552,24 @@ class ContractAuditor:
 
         return cands
 
+    def _small_map_hint(self, val: z3.ExprRef, t: MapType, reg: Z3TypeRegistry) -> z3.BoolRef:
+        minfo = reg.map_sort_info(t)
+        k1 = reg.fresh_const(reg.fresh_name("_mk1"), t.key)
+        v1 = reg.fresh_const(reg.fresh_name("_mv1"), t.val)
+        p1 = z3.Bool(reg.fresh_name("_mp1"))
+        k2 = reg.fresh_const(reg.fresh_name("_mk2"), t.key)
+        v2 = reg.fresh_const(reg.fresh_name("_mv2"), t.val)
+        p2 = z3.Bool(reg.fresh_name("_mp2"))
+        data = z3.Store(z3.Store(z3.K(minfo.key_sort, reg.default_value(t.val)), k1, v1), k2, v2)
+        pres = z3.Store(z3.Store(z3.K(minfo.key_sort, z3.BoolVal(False)), k1, p1), k2, p2)
+        return val == minfo.ctor(data, pres)
+
     def _singleton_arrays(self, val: z3.ExprRef, t: TypeNode, reg: Z3TypeRegistry) -> list[z3.BoolRef]:
         if isinstance(t, ArrayType):
             info = reg.array_sort_info(t)
             return [info.len_acc(val) == 1, info.data_acc(val) == z3.K(z3.IntSort(), reg.default_value(t.elem))]
         if isinstance(t, MapType):
-            minfo = reg.map_sort_info(t)
-            k = reg.fresh_const(reg.fresh_name("_mk_w"), t.key)
-            v = reg.fresh_const(reg.fresh_name("_mv_w"), t.val)
-            return [
-                z3.Or(
-                    val == reg.default_value(t),
-                    val == minfo.ctor(
-                        z3.Store(z3.K(minfo.key_sort, reg.default_value(t.val)), k, v),
-                        z3.Store(z3.K(minfo.key_sort, z3.BoolVal(False)), k, z3.BoolVal(True)),
-                    ),
-                )
-            ]
+            return [self._small_map_hint(val, t, reg)]
         hints = []
         if isinstance(t, StructType) and t.name not in reg.enums:
             info = reg.struct_sort_info(t.name)
@@ -649,6 +650,8 @@ class ContractAuditor:
             if isinstance(t, ArrayType):
                 info = reg.array_sort_info(t)
                 small_array_hints.append(info.len_acc(val) <= 4)
+            elif isinstance(t, MapType):
+                small_array_hints.append(self._small_map_hint(val, t, reg))
             elif isinstance(t, StructType) and t.name not in reg.enums:
                 sinfo = reg.struct_sort_info(t.name)
                 for f in sinfo.decl.fields:

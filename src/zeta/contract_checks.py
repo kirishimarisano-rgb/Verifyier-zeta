@@ -64,6 +64,12 @@ def to_z3(reg: Z3TypeRegistry, value: Any, t: TypeNode, where: str) -> z3.ExprRe
             data = z3.Store(data, i, to_z3(reg, item, t.elem, f"{where}[{i}]"))
         return reg.array_sort_info(t).ctor(data, z3.IntVal(len(value)))
     assert isinstance(t, StructType)
+    if t.name in reg.enums:
+        einfo = reg.enum_sort_info(t.name)
+        prefix = f"{t.name}::"
+        if not isinstance(value, str) or not value.startswith(prefix) or value[len(prefix):] not in einfo.ctors:
+            raise mismatch(f"got {value!r:.60}")
+        return einfo.ctors[value[len(prefix):]]
     info = reg.struct_sort_info(t.name)
     names = [f.name for f in info.decl.fields]
     if not isinstance(value, dict):
@@ -86,6 +92,14 @@ def from_model(reg: Z3TypeRegistry, model: z3.ModelRef, term: z3.ExprRef, t: Typ
             raise ValueMismatch(f"array of length {length}")
         return [from_model(reg, model, z3.Select(data, i), t.elem) for i in range(length)]
     if isinstance(t, StructType):
+        if t.name in reg.enums:
+            ev = model.eval(term, model_completion=True)
+            sort = term.sort()
+            variants = reg.enums[t.name].variants
+            for idx, vname in enumerate(variants):
+                if z3.is_true(model.eval(ev == sort.constructor(idx)(), model_completion=True)):
+                    return f"{t.name}::{vname}"
+            raise ValueMismatch(f"no enum variant for {ev.sexpr()[:60]}")
         return {f.name: from_model(reg, model, part(i), f.type_ann) for i, f in enumerate(reg.structs[t.name].fields)}
     value = model.eval(term, model_completion=True)
     if z3.is_true(value) or z3.is_false(value):
@@ -107,6 +121,8 @@ def differ(reg: Z3TypeRegistry, a: z3.ExprRef, b: z3.ExprRef, t: TypeNode) -> z3
             0 <= k, k < info.len_acc(a), k < info.len_acc(b),
             differ(reg, z3.Select(info.data_acc(a), k), z3.Select(info.data_acc(b), k), t.elem)))
     if isinstance(t, StructType):
+        if t.name in reg.enums:
+            return a != b
         info = reg.struct_sort_info(t.name)
         return z3.Or(*[differ(reg, info.accessors[f.name](a), info.accessors[f.name](b), f.type_ann) for f in info.decl.fields])
     return a != b
@@ -235,6 +251,8 @@ def _solver(timeout_ms: float, *claims: z3.BoolRef) -> z3.Solver:
 
 def _scalars(reg: Z3TypeRegistry, term: z3.ExprRef, t: TypeNode) -> list[z3.ExprRef]:
     if isinstance(t, StructType):
+        if t.name in reg.enums:
+            return a != b
         info = reg.struct_sort_info(t.name)
         return [s for f in info.decl.fields for s in _scalars(reg, info.accessors[f.name](term), f.type_ann)]
     return [] if isinstance(t, ArrayType) else [term]
@@ -297,6 +315,8 @@ def _short_arrays(reg: Z3TypeRegistry, term: z3.ExprRef, t: TypeNode) -> list[z3
     if isinstance(t, ArrayType):
         return [reg.array_sort_info(t).len_acc(term) <= max(SMALL_SIZES)]
     if isinstance(t, StructType):
+        if t.name in reg.enums:
+            return a != b
         info = reg.struct_sort_info(t.name)
         return [h for f in info.decl.fields for h in _short_arrays(reg, info.accessors[f.name](term), f.type_ann)]
     return []
