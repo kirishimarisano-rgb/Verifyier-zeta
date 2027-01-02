@@ -265,6 +265,8 @@ def _edits(e: Expr, scope: _Scope, old: bool, bound: tuple[str, ...], parent: Op
             yield "dropped-condition", BoolLit(True, span)
             if e.callee == "has_key" and not isinstance(parent, UnaryOp):
                 yield "negation", UnaryOp("!", e, span)
+        if e.callee == "remove":
+            yield "dropped-condition", e.args[0]
         for i in range(len(e.args)):
             for j in range(i + 1, len(e.args)):
                 a, b = _type_of(e.args[i]), _type_of(e.args[j])

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Any, Iterator, Optional
 
 # Integer type domains
 INT_BOUNDS: dict[str, tuple[int, int]] = {
@@ -22,7 +22,8 @@ FORBIDDEN_KEYWORDS: frozenset[str] = frozenset(
     {"assume", "unsafe", "sorry", "admit", "extern", "panic"}
 )
 
-RESERVED_BUILTINS: frozenset[str] = frozenset({"len", "old", "result", "has_key", "get_or"})
+BUILTIN_CALLS: frozenset[str] = frozenset({"len", "has_key", "get_or", "remove"})
+RESERVED_BUILTINS: frozenset[str] = BUILTIN_CALLS | {"old", "result"}
 
 
 @dataclass(frozen=True)
@@ -395,3 +396,18 @@ class ForbiddenItem(Item):
 class Program:
     items: list[Item]
     source_path: Optional[str] = None
+
+
+def syntax_nodes(roots: list[Any]) -> Iterator[Any]:
+    stack: list[Any] = list(roots)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (list, tuple)):
+            stack.extend(node)
+        elif isinstance(node, (Expr, Stmt, MatchArm)):
+            yield node
+            stack.extend(v for k, v in vars(node).items() if k not in ("inferred_type", "target_type", "type_ann"))
+
+
+def expressions_in(roots: list[Any]) -> Iterator[Expr]:
+    return (n for n in syntax_nodes(roots) if isinstance(n, Expr))

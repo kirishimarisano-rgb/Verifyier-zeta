@@ -41,6 +41,7 @@ class _Printer:
         self.open: dict[int, bool] = {}
         self.bound: dict[int, str] = {}
         self.alive: list[Any] = []
+        self.spelled_out = False  # inside a constant array cvc5 wants a value, not the name of one
 
     def _name(self, prefix: str) -> str:
         self.size += 1
@@ -90,6 +91,8 @@ class _Printer:
         return self.open[key]
 
     def term(self, e: z3.ExprRef) -> str:
+        if self.spelled_out:
+            return self._application(e)
         key = e.get_id()
         if key in self.bound:
             return self.bound[key]
@@ -141,7 +144,10 @@ class _Printer:
                 return self.term(args[0]) if args else "true" if conjunction else "false"
             return f"({'and' if conjunction else 'or'} {' '.join(map(self.term, args))})"
         if kind == z3.Z3_OP_CONST_ARRAY:
-            return f"((as const {self.sort(e.sort())}) {self.term(args[0])})"
+            outside, self.spelled_out = self.spelled_out, True
+            value = self.term(args[0])
+            self.spelled_out = outside
+            return f"((as const {self.sort(e.sort())}) {value})"
         if kind in _OPERATORS:
             return f"({_OPERATORS[kind]} {' '.join(map(self.term, args))})"
         if kind in (z3.Z3_OP_DT_CONSTRUCTOR, z3.Z3_OP_DT_ACCESSOR, z3.Z3_OP_DT_RECOGNISER, z3.Z3_OP_DT_IS):

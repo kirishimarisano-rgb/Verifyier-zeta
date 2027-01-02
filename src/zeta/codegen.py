@@ -14,13 +14,15 @@ import os
 import shutil
 import subprocess
 import tempfile
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, Iterator, Optional
 
 from zeta import artifacts
 from zeta.anticheat import MonitorReport, monitor_files
 from zeta.ast_nodes import (
+    BUILTIN_CALLS,
     INT_BOUNDS,
     UNSIGNED_FIXED_INT_TYPES,
     ArrayLit,
@@ -56,6 +58,7 @@ from zeta.ast_nodes import (
     UnaryOp,
     VarExpr,
     WhileStmt,
+    expressions_in,
     types_equal,
 )
 from zeta.typecheck import typecheck_program
@@ -137,8 +140,81 @@ _PY_RUNTIME_NAMES: frozenset[str] = frozenset(
 def _is_fresh_value(expr: Expr) -> bool:
     """True when the emitted expression builds a new object nobody else can reference."""
     return isinstance(expr, (StructLit, ArrayLit, MapLit, EnumLit)) or (
-        isinstance(expr, CallExpr) and expr.callee not in ("len", "has_key", "get_or")
+        isinstance(expr, CallExpr) and expr.callee not in BUILTIN_CALLS
     )
+
+
+def _taken_out(stmt: AssignStmt) -> Optional[Expr]:
+    """The key, if the statement is `m = remove(m, key)`: then the entry can leave the map and nothing has to be copied.
+
+    The type checker allows no call that changes something inside another expression, so the key cannot change `m`."""
+    value, target = stmt.value, stmt.target
+    if isinstance(value, CallExpr) and value.callee == "remove" and isinstance(target, VarExpr):
+        whole, key = value.args
+        if isinstance(whole, VarExpr) and whole.name == target.name:
+            return key
+    return None
+
+
+def _executed(stmt: Stmt) -> list[Any]:
+    """The expressions and blocks of a statement that are there at run time. Proofs are not."""
+    if isinstance(stmt, AssertStmt):
+        return []
+    if isinstance(stmt, WhileStmt):
+        return [stmt.cond, *stmt.body]
+    return [v for v in vars(stmt).values() if isinstance(v, (Expr, list))]
+
+
+def _mentions(parts: list[Any]) -> Counter[str]:
+    """How often the code names each variable."""
+    found: Counter[str] = Counter()
+    for part in parts:
+        if isinstance(part, list):
+            found += _mentions(part)
+        elif isinstance(part, Stmt):
+            found += _mentions(_executed(part))
+        else:
+            found.update(e.name for e in expressions_in([part]) if isinstance(e, VarExpr))
+    return found
+
+
+def _declared(stmts: list[Stmt]) -> Iterator[LetStmt]:
+    for s in stmts:
+        if isinstance(s, LetStmt):
+            yield s
+        elif isinstance(s, WhileStmt):
+            yield from _declared(s.body)
+        elif isinstance(s, IfStmt):
+            yield from _declared([*s.then_block, *(s.else_block or [])])
+
+
+def last_uses(stmts: list[Stmt], owned: set[str], later: frozenset[str] = frozenset()) -> set[int]:
+    """ids of the variables, and of fields of them, that nothing names afterwards. Rust can move these instead of copying them.
+
+    `owned` are the variables that belong to the function and whose names mean one thing in all of it, `later` is named after `stmts`.
+    Whatever this gets wrong, rustc refuses; it cannot change what the code does."""
+    found: set[int] = set()
+    for s in reversed(stmts):
+        if isinstance(s, IfStmt):
+            found |= last_uses(s.then_block, owned, later) | last_uses(s.else_block or [], owned, later)
+        elif isinstance(s, WhileStmt):  # what is declared outside is needed again in the next round
+            found |= last_uses(s.body, owned, later | (_mentions([s]).keys() - {d.name for d in _declared(s.body)}))
+        else:
+            replaced = {s.target.name} if isinstance(s, AssignStmt) and isinstance(s.target, VarExpr) else set()  # it gets a new value
+            parts = [s.value] if isinstance(s, AssignStmt) and replaced else _executed(s)
+            later = frozenset() if isinstance(s, ReturnStmt) else later - replaced
+            times = _mentions(parts)
+            free = {n for n in owned if times[n] == 1 and n not in later}
+            for e in expressions_in(parts):
+                root = e
+                while isinstance(root, FieldExpr):
+                    root = root.target
+                if isinstance(root, VarExpr) and root.name in free:
+                    found.add(id(e))
+            later |= times.keys()
+            continue
+        later |= _mentions([s]).keys()
+    return found
 
 
 def _accept_owned_argument(fn: FnDecl, t: TypeNode, enums: Optional[dict[str, EnumDecl]] = None) -> bool:
@@ -336,6 +412,10 @@ class PythonCodegen:
             self.lines.append(f"{pad}{name} = _zeta_ref({value})")
             return True
         if isinstance(stmt, AssignStmt):
+            key = _taken_out(stmt)
+            if key is not None:
+                self.lines.append(f"{pad}{self._emit_expr(stmt.target)}.pop({self._emit_expr(key)}, None)")
+                return True
             target_type = getattr(stmt.target, "inferred_type", None)
             self.lines.append(f"{pad}{self._emit_expr(stmt.target)} = {self._emit_owned(stmt.value, target_type)}")
             return True
@@ -439,6 +519,9 @@ class PythonCodegen:
                 return f"({self._emit_expr(expr.args[1])} in {self._emit_expr(expr.args[0])})"
             if expr.callee == "get_or":
                 return f"({self._emit_expr(expr.args[0])}.get({self._emit_expr(expr.args[1])}, {self._emit_expr(expr.args[2])}))"
+            if expr.callee == "remove":
+                return ("(lambda _zeta_mm, _zeta_mk: {_zeta_k: _zeta_v for _zeta_k, _zeta_v in _zeta_mm.items() if _zeta_k != _zeta_mk})"
+                        f"({self._emit_expr(expr.args[0])}, {self._emit_expr(expr.args[1])})")
             # By-value arguments need no copy here: callees never write to them, and callees that
             # also take a mut parameter snapshot their by-value aggregates on entry.
             args = ", ".join(
@@ -501,6 +584,7 @@ class RustCodegen:
         }
         self.lines: list[str] = []
         self._current_ref_params: set[str] = set()
+        self._moved: set[int] = set()  # see last_uses()
 
     @staticmethod
     def _rs_ident(name: str) -> str:
@@ -569,6 +653,7 @@ class RustCodegen:
     def _emit_fn(self, fn: FnDecl) -> None:
         assert fn.body is not None
         self._current_ref_params = set()
+        self._moved = last_uses(fn.body, self._clear_names(fn) - {p.name for p in fn.params if p.mutable})
         param_parts: list[str] = []
         for p in fn.params:
             rt = self._rs_type(p.type_ann)
@@ -594,6 +679,12 @@ class RustCodegen:
         self.lines.append("}")
         self.lines.append("")
 
+    @staticmethod
+    def _clear_names(fn: FnDecl) -> set[str]:
+        """The names that mean the same variable everywhere in the function."""
+        names = Counter([*(p.name for p in fn.params), *(s.name for s in _declared(fn.body or []))])
+        return {name for name, times in names.items() if times == 1}
+
     def _emit_stmt(self, stmt: Stmt, indent: int) -> None:
         pad = "    " * indent
         if isinstance(stmt, AssertStmt):
@@ -605,6 +696,11 @@ class RustCodegen:
             self.lines.append(f"{pad}let {mut_kw}{self._rs_var(stmt.name)}{t_ann} = {self._emit_expr(stmt.value)};")
             return
         if isinstance(stmt, AssignStmt):
+            out = _taken_out(stmt)
+            if out is not None:
+                self.lines.append(f"{pad}let _zeta_key = {self._emit_expr(out)};")
+                self.lines.append(f"{pad}({self._emit_lvalue(stmt.target)}).remove(&_zeta_key);")
+                return
             rhs = self._emit_expr(stmt.value)
             self.lines.append(f"{pad}let _zeta_rhs = {rhs};")
             if isinstance(stmt.target, IndexExpr) and isinstance(getattr(stmt.target.target, "inferred_type", None), MapType):
@@ -709,6 +805,8 @@ class RustCodegen:
             return "true" if expr.value else "false"
         if isinstance(expr, (VarExpr, FieldExpr, IndexExpr)):
             place = self._emit_place(expr)
+            if id(expr) in self._moved:
+                return place
             return f"{_RS_CLONE}(&{place})" if t is None or _is_non_copy_rust(t, self.enums) else place
         if isinstance(expr, CastExpr):
             assert isinstance(expr.target_type, PrimitiveType)
@@ -771,6 +869,9 @@ class RustCodegen:
             if expr.callee == "get_or":
                 return (f"(match ({self._emit_place(expr.args[0])}).get(&({self._emit_expr(expr.args[1])})) "
                         f"{{ ::std::option::Option::Some(_zeta_v) => {_RS_CLONE}(_zeta_v), ::std::option::Option::None => {{ {self._emit_expr(expr.args[2])} }} }})")
+            if expr.callee == "remove":
+                return (f"({{ let mut _zeta_map: {self._rs_type(expr.inferred_type)} = {self._emit_expr(expr.args[0])}; "
+                        f"let _zeta_key = {self._emit_expr(expr.args[1])}; _zeta_map.remove(&_zeta_key); _zeta_map }})")
             callee = self.fns[expr.callee]
             # `self::` reaches the function even when a local variable has the same name.
             name = f"self::{self._rs_ident(expr.callee)}"

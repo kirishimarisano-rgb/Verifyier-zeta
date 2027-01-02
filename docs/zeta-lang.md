@@ -55,8 +55,10 @@ fn withdraw(mut a: Account, amount: i64) -> bool
 | `bool` | `true`、`false` |
 | `Array<T>` | 長度固定的值；用 `len(a)` 取長度、`a[i]` 取元素 |
 | `struct 名稱 { 欄位: 型別, }` | 不可遞迴 |
+| `enum 名稱 { 甲, 乙 }` | 幾個名字之一，不帶資料。寫成 `名稱::甲`，用 `match` 分辨，見第 18 節 |
+| `Map<K, V>` | 從鍵到值的對應。鍵只能是整數、`bool` 或 `enum`，見第 19 節 |
 
-- 識別字只能用 ASCII。`old`、`len`、`result` 是保留名稱。
+- 識別字只能用 ASCII。`old`、`len`、`result`、`has_key`、`get_or`、`remove` 是保留名稱。
 - 整數只有十進位，可用底線分隔（`1_000_000`），最長 1000 位。沒有小數、十六進位或字串。
 - 註解：`// 單行`，或可巢狀的 `/* 區塊 */`。註解內也不允許雙向控制字元與不可見換行。
 - 陣列只能由字面值 `[1, 2]`、`[]` 或複製而來，沒有 `push`，長度不會改變。要表達佇列，用固定長度的陣列加上長度欄位，見 `examples/ring_buffer`。
@@ -120,7 +122,7 @@ fn truncation() ensures {
 - 有回傳值的函式，每條路徑都必須 `return`。
 - 參數與 `let mut` 變數不能被遮蔽。
 - 賦值、`let`、傳值參數與回傳都是**複製**，兩個變數不會共用同一個陣列。
-- 不支援遞迴的 `fn`、`spec fn` 或 `struct`。
+- 遞迴的 `fn` 要用 `decreases` 證明它會結束，見第 20 節。不支援遞迴的 `spec fn` 或 `struct`。
 
 ## 6. `mut` 參數與呼叫位置
 
@@ -298,8 +300,10 @@ fn clear(mut a: Array<i64>)
 | `call_precondition` | 呼叫時滿足對方的 `requires` |
 | `int_overflow` | 固定位元運算與 `as` 轉型不超出範圍，包含中間結果與無號減法 |
 | `array_bounds`、`div_by_zero` | 索引在範圍內、除數不為零 |
+| `map_key_present` | `m[k]` 的鍵一定在裡面 |
 | `loop_invariant_entry`、`loop_invariant_preserve` | 不變量在進入前成立，且每一輪都保持 |
 | `loop_decreases_missing`、`…_nonneg`、`…_strict` | 迴圈會結束 |
+| `fn_decreases_nonneg`、`fn_decreases_strict` | 遞迴會結束 |
 | `spec_domain` | 合約、`invariant` 或 `decreases` 沒有越界 |
 | `contradictory_precondition` | `requires` 有合法輸入 |
 
@@ -316,8 +320,10 @@ fn clear(mut a: Array<i64>)
 | `int` | 任意精度 | 檢查式 `i64`，超出範圍會中止，`len` 也一樣（空的 struct 不占記憶體，陣列可以超過 2^63 個元素）；過大的常數可能無法編譯 |
 | 固定位元整數 | `int`，不在執行期檢查 | 對應型別 |
 | `Array<T>` | `list` | `Vec<T>` |
+| `Map<K, V>` | `dict` | `BTreeMap<K, V>` |
+| `enum` | 同名的 `Enum` 類別 | 同名的 `enum`，可以 `Copy` |
 | `mut` 純量 | 傳 `_zeta_ref(值)`，再讀 `.value` | `&mut` |
-| `mut` 陣列／struct | 直接傳物件，會就地修改 | `&mut` |
+| `mut` 陣列／`Map`／struct | 直接傳物件，會就地修改 | `&mut` |
 | `mut` 聚合參數與回傳型別**相同** | 直接傳物件時只改副本；要看到寫回，改傳 `_zeta_ref(物件)` | 可傳值或 `&mut`；傳 `&mut` 才看得到寫回 |
 
 ```python
@@ -640,13 +646,152 @@ zeta build … --target rust --plugin proved-rust
 
 老實說：大部分的加速來自不再複製陣列。拿掉檢查本身，依函式不同，可能快將近一倍，也可能完全沒差。數字見 `PROGRESS_V03.md`。
 
-## 18. v0.4 新增能力
+## 18. `enum` 與 `match`
 
-- **`enum` 與窮舉 `match`**：可宣告純變體列舉 `enum Role { Guest, User, Admin }`，並在規格與實作中使用 `match`（編譯期強制檢查窮舉與重複分支，同時支援 Z3、Backward WP + cvc5 Alethe、Python `Enum` 與 Rust `Copy` 列舉）。
-- **`Map<K, V>` 雜湊對應型別**：支援 `Map {}`、`Map { k: v }`、`has_key(m, k)`、`get_or(m, k, default)`、`m[k]`（驗證 `map_key_present`）與 `m[k] = v`，編譯為 Python `dict` 與 Rust `BTreeMap`。
-- **可證明終止的遞迴函式**：一般 `fn` 可加上 `decreases { 運算式 }`，支援直接與互相遞迴（遞迴循環中的每個函式都必須宣告 `decreases`，驗證入口非負 `fn_decreases_nonneg` 與每次遞迴嚴格遞減 `fn_decreases_strict`；未宣告終止量度的遞迴仍以 `UNSUPPORTED_RECURSION` 拒絕）。
-- **獨立反向 WP 驗證與 cvc5 Alethe 證明核對**：`--plugin wp-cross-check` 使用獨立的 Dijkstra 反向最弱前置條件（Backward WP）重新產生驗證條件，並啟用 cvc5 Alethe 證明核對。
-- **加密私鑰與金鑰撤銷**：`zeta key new`、`zeta key show`、`zeta review sign` 支援 `--passphrase-env ENV`（PKCS#8 密碼加密私鑰），`zeta build` 支援 `--sign-key-passphrase-env ENV`；`signers.json` 支援可選 `"revoked"` 公鑰清單，被撤銷的金鑰會以 `REVIEW_KEY_REVOKED` / `RECEIPT_KEY_REVOKED` 拒絕。
-- **進階建置目標與零複製切片**：`zeta build` 支援 `--target rust-crate`（產生完整 Cargo crate）、`--target wasm`（附加 `extern "C"` C-ABI 匯出包裝）與 `--nostd`（純 `#![no_std]` 或 `#![no_std]` + `alloc`）；`proved-rust` 2.0 將唯讀陣列參數借用為零複製切片 `&[T]`。
-- **代理自動不變量建議**：`zeta run-agent --auto-suggest` 在迴圈驗證失敗時自動呼叫 `zeta suggest`，將候選不變量、終止量度或具體反例寫入回饋檔。
+```zeta
+enum Order { Draft, Paid, Shipped, Cancelled }
 
+spec fn may_move(from: Order, to: Order) -> bool {
+    match from {
+        Order::Draft => to == Order::Paid || to == Order::Cancelled,
+        Order::Paid => to == Order::Shipped || to == Order::Cancelled,
+        _ => false,
+    }
+}
+
+fn step(mut state: Order, to: Order) -> bool
+    ensures {
+        result == may_move(old(state), to);
+        state == if result { to } else { old(state) };
+    }
+{
+    let allowed: bool = match state {
+        Order::Draft => to == Order::Paid || to == Order::Cancelled,
+        Order::Paid => to == Order::Shipped || to == Order::Cancelled,
+        _ => false,
+    };
+    if allowed { state = to; }
+    return allowed;
+}
+```
+
+- `match` 是運算式，每個分支給一個值。每種情況都要寫到，或用 `_ =>` 當最後一個分支。漏寫、重複、或 `_` 之後還有分支，都是型別錯誤。
+- 值只能用 `==` 和 `!=` 比較，不能比大小，也不能用 `as` 轉成數字。
+- 合約可以說「不管是哪一種」：`forall |s: Order| …`。
+
+```zeta-reject
+enum Light { Red, Green }
+fn next(l: Light) -> Light ensures { result != l; } { return l; }
+```
+
+## 19. `Map<K, V>`
+
+| 寫法 | 意思 |
+|---|---|
+| `Map { }`、`Map { 1: 10, 2: 20 }` | 字面值。同一個鍵寫兩次時，後面的算數 |
+| `has_key(m, k)` | `k` 在不在裡面 |
+| `m[k]` | `k` 的值。要先證明它在裡面（`map_key_present`） |
+| `get_or(m, k, d)` | `k` 的值，不在裡面就是 `d` |
+| `m[k] = v;` | 放進去或蓋掉。`m` 必須可變 |
+| `remove(m, k)` | 拿掉 `k` 之後的 `m`。`k` 不在裡面時就是原來的 `m` |
+| `a == b` | 鍵相同，每個鍵的值也相同。放進去的順序沒有影響 |
+
+`remove` 回傳新的對應，不會改到 `m`。要改 `m` 就寫 `m = remove(m, k);`，產生的程式會直接刪除，不會複製。
+
+```zeta
+struct Seat { guest: u32, paid: bool }
+
+fn cancel(mut seats: Map<u32, Seat>, seat: u32, guest: u32) -> bool
+    ensures {
+        result == (has_key(old(seats), seat) && old(seats)[seat].guest == guest && !old(seats)[seat].paid);
+        seats == if result { remove(old(seats), seat) } else { old(seats) };
+    }
+{
+    if !has_key(seats, seat) { return false; }
+    let found: Seat = seats[seat];
+    if found.guest != guest || found.paid { return false; }
+    seats = remove(seats, seat);
+    return true;
+}
+```
+
+「其他的鍵都沒有變」也可以用 `forall` 說。量詞的型別用鍵的型別：
+
+```zeta
+fn credit(mut balance: Map<u64, i64>, who: u64, amount: i64)
+    requires { 0 <= amount; amount <= 1_000_000; get_or(balance, who, 0) <= 1_000_000_000; }
+    ensures {
+        has_key(balance, who);
+        balance[who] == get_or(old(balance), who, 0) + amount;
+        forall |k: u64| k != who ==> has_key(balance, k) == has_key(old(balance), k);
+        forall |k: u64| k != who && has_key(balance, k) ==> balance[k] == old(balance)[k];
+    }
+{
+    balance[who] = get_or(balance, who, 0) + amount;
+}
+```
+
+```zeta-reject
+fn read(m: Map<u32, i64>, k: u32) -> i64 ensures { result == get_or(m, k, 0); } { return m[k]; }
+```
+
+沒有辦法走過每一個鍵，也沒有「有幾個鍵」。合約裡的鍵是數學整數：超出鍵型別的數字不在任何對應裡，`has_key(m, 0 - 1)` 對 `Map<u32, …>` 是 `false`。
+
+## 20. 遞迴
+
+```zeta
+fn gcd(a: u64, b: u64) -> u64
+    ensures { b == 0 ==> result == a; a == 0 && b != 0 ==> result == b; a != 0 || b != 0 ==> result > 0; }
+    decreases { b }
+{
+    if b == 0 { return a; }
+    return gcd(b, a % b);
+}
+```
+
+`decreases` 寫在 `ensures` 後面。每次遞迴呼叫時，被呼叫者的 `decreases` 不可為負，而且要比呼叫者一開始的值小（`fn_decreases_nonneg`、`fn_decreases_strict`）。互相呼叫的每個函式都要寫。沒寫的遞迴是 `UNSUPPORTED_RECURSION`。
+
+```zeta-reject
+fn forever(n: u32) -> u32 ensures { result == 0; } decreases { n } { return forever(n); }
+```
+
+證明保證會結束，不保證堆疊夠深。產生的程式真的會一層一層呼叫，很深的遞迴要改寫成迴圈。
+
+## 21. 第二套證明：`wp-cross-check`
+
+`cross-check` 換掉的是求解器，問題還是同一套程式算出來的。`--plugin wp-cross-check` 連問題都重新算：`wp.py` 從 `return` 往回推（反向最弱前置條件），不使用 `verifier.py` 的任何程式，再交給 cvc5 證明。
+
+- 找到反例是 `WP_FRONTENDS_DISAGREE`，沒有答案或無法表達是 `WP_CROSS_CHECK_UNDECIDED`，`requires` 沒有合法輸入是 `WP_VACUOUS`，cvc5 沒安裝或當機是 `WP_CROSS_CHECK_UNAVAILABLE`。
+- cvc5 也為每一項寫出 Alethe 格式的證明。`--proof-checker carcara` 會把每一份證明交給獨立的檢查程式 [Carcara](https://github.com/ufmg-smite/carcara)。它不接受是 `PROOF_REJECTED`，沒有證明是 `PROOF_MISSING`，它跑不起來是 `PROOF_CHECKER_UNAVAILABLE`，三種都不通過。
+- 沒有指定檢查程式時，`PROOF_MISSING` 只是提醒。
+
+報告與收據寫的就是發生過的事：
+
+| 欄位 | 意思 |
+|---|---|
+| `proofs`、`confirmed` | 要證明幾項、cvc5 同意幾項 |
+| `alethe_proof_checked` | 幾項有完整的證明。cvc5 在轉成 Alethe 之前自己檢查過，這裡**沒有別人**看過 |
+| `third_party_check` | `"status": "not requested"`，或 `"done"` 加上檢查程式的名稱、版本、雜湊，以及 `accepted`、`rejected`、`no_proof` 各幾項 |
+
+## 22. 其他建置目標
+
+| 選項 | 產物 |
+|---|---|
+| `--target rust-crate -o 資料夾` | `Cargo.toml` 與 `src/lib.rs`，可以直接當成相依套件 |
+| `--target wasm -o 檔案.rs` | Rust 原始碼，每個只用數字、`bool`、`enum` 的函式多一個 `zeta_export_<函式名>`。加上 `--compile-check` 會用 `rustc` 編成旁邊的 `.wasm` |
+| `--nostd` | 以上三種 Rust 產物都不使用 `std`。需要陣列或對應時使用 `alloc` |
+
+- 收據、簽章、`proved-rust`、`boundary-guard`、`translation-check` 都可以一起用。檔案全部寫好才算成功，任何一步失敗就一個都不寫。
+- 有 `boundary-guard` 時，匯出的是會先檢查 `requires` 的版本，不合法的呼叫會中止（trap）。沒有的話，檔案開頭會註明它不檢查。
+- `translation-check` 會在 Node.js 裡實際執行編好的 `.wasm`，與直譯器比對。
+- 找不到編譯目標是 `WASM_TARGET_MISSING`（`rustup target add wasm32-unknown-unknown`），編譯失敗是 `WASM_COMPILE_FAILED`，名稱相撞是 `WASM_EXPORT_NAME_COLLISION`。
+
+## 23. 加密的私鑰與撤銷
+
+- `zeta key new`、`zeta key show`、`zeta review sign` 的 `--passphrase-env 變數名` 從環境變數讀密碼，私鑰檔會用它加密。建置時用 `--sign-key-passphrase-env`。
+- 私鑰外流時，把公鑰加進 `signers.json` 的 `"revoked"` 清單。之後它簽過的審查紀錄是 `REVIEW_KEY_REVOKED`，收據是 `RECEIPT_KEY_REVOKED`。一個人用過好幾把鑰匙時，收據會列出每一把，撤銷任何一把都算。
+- v0.4 以前的收據只記下一把。同一個人有好幾份審查紀錄時無法確定是哪幾把，所以是 `RECEIPT_KEYS_UNKNOWN`，要用 `--review` 附上原始紀錄才能確認。
+
+## 24. 讓代理自己補不變量
+
+`zeta run-agent --auto-suggest` 在迴圈證明失敗時自動執行 `zeta suggest`，把找到的不變量、終止量度或具體反例寫進給代理的回饋檔。它只是提示，程式仍要自己通過驗證。

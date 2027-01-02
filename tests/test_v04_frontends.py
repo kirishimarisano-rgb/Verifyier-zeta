@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from zeta.cross_check import cross_check
 from zeta.parser import parse_source
 from zeta.plugins import Budget
 from zeta.typecheck import TypeCheckError, typecheck_program
@@ -155,3 +156,12 @@ def test_only_plain_values_can_be_keys(key: str) -> None:
 @pytest.mark.parametrize("key", ["int", "u32", "bool", "Kind"])
 def test_plain_values_can_be_keys(key: str) -> None:
     typecheck_program(parse_source(f"enum Kind {{ A, B }} fn f(m: Map<{key}, int>) -> int ensures {{ true; }} {{ return 0; }}"))
+
+
+def test_cvc5_reads_arrays_of_things_that_hold_arrays() -> None:
+    """The array behind `[x]` starts out with the same value everywhere. cvc5 wants that value written out, not a name for it."""
+    source = """
+        struct Item { tag: u32, notes: Array<u32> }
+        fn pair(n: u32) -> Array<Item> ensures { len(result) == 2; result[0] == result[1]; }
+        { let x: Item = Item { tag: n, notes: [n] }; return [x, x]; }"""
+    assert [f for f in cross_check(SimpleNamespace(program=parse_source(source), budget=Budget(20_000))).findings if f.severity == "ERROR"] == []

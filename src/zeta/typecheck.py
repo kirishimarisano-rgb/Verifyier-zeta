@@ -965,6 +965,23 @@ class TypeChecker:
                 return mt.val
             return None
 
+        # Built-in remove(map, key) -> the map without that key; the same map if the key is not in it
+        if expr.callee == "remove":
+            if len(expr.args) != 2:
+                self.error(f"remove() expects 2 arguments (map, key), got {len(expr.args)}", expr.span)
+                return None
+            mt = self._check_expr(expr.args[0], env, spec_ctx=spec_ctx, allow_old=allow_old)
+            if mt is not None and not isinstance(mt, MapType):
+                self.error(f"remove() first argument must be Map<K, V>, got {type_to_str(mt)}", expr.args[0].span)
+                return None
+            if isinstance(mt, MapType):
+                kt = self._check_expr(expr.args[1], env, spec_ctx=spec_ctx, allow_old=allow_old, expected=mt.key)
+                if kt and not self._type_assignable(kt, mt.key, spec_ctx=spec_ctx):
+                    self.error(f"remove() key expects {type_to_str(mt.key)}, got {type_to_str(kt)}", expr.args[1].span)
+                expr.inferred_type = mt
+                return mt
+            return None
+
         if expr.callee in self.spec_fns:
             sfn = self.spec_fns[expr.callee]
             if not spec_ctx:

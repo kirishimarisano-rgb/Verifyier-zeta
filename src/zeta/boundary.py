@@ -495,6 +495,9 @@ class _PythonGuard:
                 return f"({self.expr(e.args[1])} in {self.expr(e.args[0])})"
             if e.callee == "get_or":
                 return f"({self.expr(e.args[0])}.get({self.expr(e.args[1])}, {self.expr(e.args[2])}))"
+            if e.callee == "remove":
+                return ("(lambda _zeta_mm, _zeta_mk: {_zeta_k: _zeta_v for _zeta_k, _zeta_v in _zeta_mm.items() if _zeta_k != _zeta_mk})"
+                        f"({self.expr(e.args[0])}, {self.expr(e.args[1])})")
             self.needed[e.callee] = None
             return f"_zeta_spec_{e.callee}({', '.join(['_zeta_steps', *([args] if args else [])])})"
         if isinstance(e, QuantifierExpr):
@@ -612,6 +615,7 @@ class _RustGuard:
     def __init__(self, program: Program, spec_fns: dict[str, SpecFnDecl]) -> None:
         self.gen = RustCodegen(program, "", "")
         self.proved = False  # call proved_<fn> instead of <fn>
+        self.consumed: set[tuple[str, str]] = set()  # the parameters that proved_<fn> takes by value
         self.spec_fns = spec_fns
         self.needed: dict[str, None] = {}
         self._labels = 0
@@ -667,6 +671,9 @@ class _RustGuard:
             return f"(&{self._match(e, lambda body: self.owned(body, t))})"
         if isinstance(e, CallExpr) and e.callee == "get_or" and t is not None:
             return f"(&{self._lookup(e, f'{_RS_CLONE}(_zeta_mv)', self.owned(e.args[2], t))})"
+        if isinstance(e, CallExpr) and e.callee == "remove":
+            return (f"(&{{ let mut _zeta_items = {_RS_CLONE}({self.ref(e.args[0])}); "
+                    f"if let {_SOME}(_zeta_mk) = {self._key(e)} {{ _zeta_items.remove(&_zeta_mk); }} _zeta_items }})")
         if isinstance(e, CallExpr):
             return f"(&{self._call(e)})"
         raise NotExecutable(f"cannot evaluate `{format_expr(e)}` at run time", e.span)
@@ -678,16 +685,18 @@ class _RustGuard:
     def _variant(self, enum: str, variant: str) -> str:
         return f"{self.gen._rs_ident(enum)}::{self.gen._rs_ident(variant)}"
 
-    def _lookup(self, e: CallExpr, found: str, missing: str) -> str:
-        """`found` may use the reference _zeta_mv. A number that is no value of the key type is not a key of the map."""
+    def _key(self, e: CallExpr) -> str:
+        """The second argument, as an Option: a number that is no value of the key type is not a key of any map."""
         mt = e.args[0].inferred_type
         assert isinstance(mt, MapType)
         key = self.expr(e.args[1])
         if isinstance(mt.key, PrimitiveType) and not is_bool_type(mt.key):
-            key = f"<{self.gen._rs_type(mt.key)} as ::std::convert::TryFrom<{_I128}>>::try_from({key}).ok()"
-        else:
-            key = f"{_SOME}({key})"
-        return (f"(match ({self.ref(e.args[0])}, {key}) {{ (_zeta_mm, _zeta_mk) => "
+            return f"<{self.gen._rs_type(mt.key)} as ::std::convert::TryFrom<{_I128}>>::try_from({key}).ok()"
+        return f"{_SOME}({key})"
+
+    def _lookup(self, e: CallExpr, found: str, missing: str) -> str:
+        """`found` may use the reference _zeta_mv."""
+        return (f"(match ({self.ref(e.args[0])}, {self._key(e)}) {{ (_zeta_mm, _zeta_mk) => "
                 f"match _zeta_mk.as_ref().and_then(|_zeta_q| _zeta_mm.get(_zeta_q)) {{ {_SOME}(_zeta_mv) => {{ {found} }}, {_NONE} => {{ {missing} }} }} }})")
 
     def _call(self, e: CallExpr) -> str:
@@ -826,7 +835,7 @@ class _RustGuard:
                       f"        {_NONE} => return {_ERR}({_rust_string('Precondition violated: cannot evaluate ' + text)}),",
                       "    }"]
         if self.proved:  # every requires clause holds from here on, which is all that proved_<fn> asks for
-            borrowed = [name if p.mutable or not self._is_aggregate(p.type_ann) else f"&{name}" for p, name in zip(fn.params, passed)]
+            borrowed = [name if p.mutable or not self._is_aggregate(p.type_ann) or (fn.name, p.name) in self.consumed else f"&{name}" for p, name in zip(fn.params, passed)]
             lines += [f"    {_OK}(unsafe {{ self::proved_{fn.name}({', '.join(borrowed)}) }})", "}", ""]
         else:
             lines += [f"    {_OK}(self::{gen._rs_ident(fn.name)}({', '.join(passed)}))", "}", ""]
@@ -853,6 +862,10 @@ def boundary_guard(ctx: PluginContext) -> PluginOutput:
     guard: _PythonGuard | _RustGuard = (_PythonGuard if target == "python" else _RustGuard)(program, spec_fns)
     if isinstance(guard, _RustGuard):
         guard.proved = ctx.data.get("proved", False)
+        if guard.proved:
+            from zeta.proved_rust import consumed
+
+            guard.consumed = consumed(program)
     findings: list[Finding] = []
 
     def attempt(fn: FnDecl, rule_span: Span, what: str, build: Callable[[], str]) -> str:

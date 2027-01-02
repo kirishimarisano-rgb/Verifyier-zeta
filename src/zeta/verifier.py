@@ -223,6 +223,9 @@ class Z3TypeRegistry:
         self._enum_sorts[name] = info
         return info
 
+    def map_of_sort(self, sort: z3.SortRef) -> Optional[MapSortInfo]:
+        return next((info for info in self._map_sorts.values() if info.sort.eq(sort)), None)
+
     def map_sort_info(self, t: MapType) -> MapSortInfo:
         key = type_to_str(t)
         if key in self._map_sorts:
@@ -743,6 +746,11 @@ def eval_spec_expr(
             kv = evaluate(expr.args[1], env, old_env, types, reg, spec_fns)
             dv = evaluate(expr.args[2], env, old_env, types, reg, spec_fns)
             return z3.If(minfo.has(mv, kv), minfo.get(mv, kv), dv)
+        if expr.callee == "remove":
+            mt = _expr_type(expr.args[0], types, reg.structs, spec_fns)
+            assert isinstance(mt, MapType)
+            return reg.map_sort_info(mt).remove(evaluate(expr.args[0], env, old_env, types, reg, spec_fns),
+                                                evaluate(expr.args[1], env, old_env, types, reg, spec_fns))
         if expr.callee in spec_fns:
             sfn = spec_fns[expr.callee]
             arg_vals = [evaluate(a, env, old_env, types, reg, spec_fns) for a in expr.args]
@@ -822,6 +830,8 @@ def _expr_type(
             mt = _expr_type(expr.args[0], types, structs, spec_fns)
             if isinstance(mt, MapType):
                 return mt.val
+        if expr.callee == "remove":
+            return _expr_type(expr.args[0], types, structs, spec_fns)
         if expr.callee in spec_fns:
             return spec_fns[expr.callee].return_type
     return PrimitiveType("int", expr.span)
@@ -1208,9 +1218,10 @@ class Verifier:
         negated_cond: z3.BoolRef,
         *,
         use_smt_tactic: bool = False,
+        timeout_ms: Optional[int] = None,
     ) -> tuple[z3.CheckSatResult, z3.Solver]:
         solver = z3.Tactic("smt").solver() if use_smt_tactic else z3.Solver()
-        solver.set("timeout", self.timeout_ms)
+        solver.set("timeout", self.timeout_ms if timeout_ms is None else timeout_ms)
         solver.set("random_seed", 0)
         solver.set("smt.random_seed", 0)
         for a in assumptions:
@@ -1285,6 +1296,15 @@ class Verifier:
         if res == z3.unsat:
             return None
 
+        # A counterexample whose maps have a few keys. Nobody has to invent a map with any number of keys for it, which the
+        # solver often does not manage. Soundness: only an answer SAT counts, and it is a model of the full assumptions.
+        few = self._few_keys([*ob.assumptions, *ob.array_elem_axioms, neg_cond])
+        if few:
+            full = [*ob.assumptions, *ob.array_elem_axioms, *few]
+            example, its_solver = self._run_solver(full, neg_cond, timeout_ms=min(1_000, self.timeout_ms))
+            if example == z3.sat:
+                return self._counterexample(ob, full, neg_cond, its_solver)
+
         # Stage 2: fall back to full Z3 solver (with deferred array element axioms if any)
         # so counterexamples strictly obey element bounds and nonlinear/MBQI proofs get full power.
         used_assumptions = ob.assumptions
@@ -1296,18 +1316,7 @@ class Verifier:
             res, solver = res2, solver2
 
         if res == z3.sat:
-            model = self._minimize_counterexample(used_assumptions, neg_cond, ob.tracked, solver.model())
-            ce: dict[str, Any] = {}
-            for name, (z3_val, tnode) in ob.tracked.items():
-                ce[name] = self.reg.extract_model_value(model, z3_val, tnode)
-            return VerificationFailure(
-                fn_name=ob.fn_name,
-                rule=ob.rule,
-                message=ob.message,
-                line=ob.line,
-                col=ob.col,
-                counterexample=ce,
-            )
+            return self._counterexample(ob, used_assumptions, neg_cond, solver)
 
         # Never treat unknown as PASS!
         return VerificationFailure(
@@ -1318,6 +1327,38 @@ class Verifier:
             col=ob.col,
             counterexample={"_solver_reason": solver.reason_unknown()},
         )
+
+    def _counterexample(self, ob: ProofObligation, assumptions: list[z3.BoolRef], neg_cond: z3.BoolRef, solver: z3.Solver) -> VerificationFailure:
+        assert self.reg is not None
+        model = self._minimize_counterexample(assumptions, neg_cond, ob.tracked, solver.model())
+        return VerificationFailure(
+            fn_name=ob.fn_name,
+            rule=ob.rule,
+            message=ob.message,
+            line=ob.line,
+            col=ob.col,
+            counterexample={name: self.reg.extract_model_value(model, z3_val, tnode) for name, (z3_val, tnode) in ob.tracked.items()},
+        )
+
+    def _few_keys(self, formulas: list[z3.BoolRef]) -> list[z3.BoolRef]:
+        """"No map that the formulas speak of has more than two keys." Nothing if they speak of no map."""
+        assert self.reg is not None
+        maps: dict[int, tuple[z3.ExprRef, MapSortInfo]] = {}
+
+        def note(term: z3.ExprRef) -> bool:
+            if z3.is_const(term) and term.decl().kind() == z3.Z3_OP_UNINTERPRETED and (info := self.reg.map_of_sort(term.sort())):
+                maps[term.get_id()] = term, info
+            return False
+
+        for formula in formulas:
+            _any_subterm(formula, note)
+        found = []
+        for term, info in maps.values():
+            whole = info.empty()
+            for _ in range(2):
+                whole = z3.Store(whole, z3.Const(self.reg.fresh_name("key"), info.key_sort), z3.Const(self.reg.fresh_name("entry"), info.option))
+            found.append(term == whole)
+        return found
 
     def _check_ensures(self, state: SymState, ret_val: Optional[z3.ExprRef], span: Span) -> None:
         assert self._current_fn is not None and self.reg is not None
@@ -1906,6 +1947,13 @@ class Verifier:
                 if vb:
                     state.path_conds.append(z3.Implies(pres, z3.And(*vb)))
                 return z3.If(pres, val_e, dv)
+
+            if expr.callee == "remove":
+                mv = self._eval_exec_expr(expr.args[0], state, ec)
+                kv = self._eval_exec_expr(expr.args[1], state, ec)
+                mt = _expr_type(expr.args[0], state.types, self.structs, self.spec_fns)
+                assert isinstance(mt, MapType)
+                return self.reg.map_sort_info(mt).remove(mv, kv)
 
             if expr.callee in self.fns:
                 callee = self.fns[expr.callee]

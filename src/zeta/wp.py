@@ -49,7 +49,6 @@ from zeta.ast_nodes import (
     LetStmt,
     MapLit,
     MapType,
-    MatchArm,
     MatchExpr,
     OldExpr,
     PrimitiveType,
@@ -65,6 +64,7 @@ from zeta.ast_nodes import (
     UnaryOp,
     VarExpr,
     WhileStmt,
+    expressions_in,
     is_fixed_int_type,
     type_to_str,
 )
@@ -209,7 +209,7 @@ class WPGenerator:
     def _cycles(self) -> dict[str, frozenset[str]]:
         """For every fn that can reach itself: all fns that it reaches and that reach it."""
         def called(fn: FnDecl) -> set[str]:
-            return {e.callee for e in _expressions(fn.body or []) if isinstance(e, CallExpr) and e.callee in self.fns}
+            return {e.callee for e in expressions_in(fn.body or []) if isinstance(e, CallExpr) and e.callee in self.fns}
 
         direct = {name: called(fn) for name, fn in self.fns.items()}
         reach: dict[str, set[str]] = {}
@@ -504,6 +504,8 @@ class WPGenerator:
             return (t.apply(args[0][0], args[1][0]),)
         if e.callee == "get_or":
             return self._choice(t.apply(args[0][0], args[1][0]), self._at(args[0][1:], args[1][0]), args[2])
+        if e.callee == "remove":  # what the other parts say about a key that is not there means nothing
+            return (t.store(args[0][0], args[1][0], t.false), *args[0][1:])
         raise WPUnsupported(f"call of '{e.callee}'")
 
     # -- program expressions -------------------------------------------------
@@ -764,7 +766,7 @@ class WPGenerator:
         """The variables from outside that these statements may write to. `local` hides the ones with the same name."""
         found: set[str] = set()
         for s in stmts:
-            for e in _expressions([v for v in vars(s).values() if isinstance(v, Expr)]):
+            for e in expressions_in([v for v in vars(s).values() if isinstance(v, Expr)]):
                 if isinstance(e, CallExpr) and e.callee in self.fns:
                     found |= {a.name for a, p in zip(e.args, self.fns[e.callee].params) if p.mutable and isinstance(a, VarExpr)} - local
             if isinstance(s, LetStmt):
@@ -799,21 +801,6 @@ def _map(e: MapLit) -> MapType:
     found = _type(e)
     assert isinstance(found, MapType)
     return found
-
-
-def _nodes(roots: list[Any]) -> Iterator[Any]:
-    stack: list[Any] = list(roots)
-    while stack:
-        node = stack.pop()
-        if isinstance(node, (list, tuple)):
-            stack.extend(node)
-        elif isinstance(node, (Expr, Stmt, MatchArm)):
-            yield node
-            stack.extend(v for k, v in vars(node).items() if k not in ("inferred_type", "target_type", "type_ann"))
-
-
-def _expressions(roots: list[Any]) -> Iterator[Expr]:
-    return (n for n in _nodes(roots) if isinstance(n, Expr))
 
 
 def wp_queries(program: Program) -> list[Query]:

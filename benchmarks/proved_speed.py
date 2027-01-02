@@ -29,7 +29,8 @@ from zeta.proved_rust import ProvedRustCodegen, fitting  # noqa: E402
 from zeta.typecheck import typecheck_program  # noqa: E402
 from zeta.verifier import verify_program  # noqa: E402
 
-SOURCES = {"search": "examples/binary_search.zeta", "ring": "examples/ring_buffer.zeta", "orders": "examples/order_settlement.zeta", "kernels": "benchmarks/kernels.zeta"}
+SOURCES = {"search": "examples/binary_search.zeta", "ring": "examples/ring_buffer.zeta", "orders": "examples/order_settlement.zeta", "kernels": "benchmarks/kernels.zeta",
+           "frames": "examples/protocol_frame.zeta", "ledger": "examples/verified_ledger.zeta", "recursive": "examples/recursive_math.zeta"}
 
 BY_HAND = """
 pub fn search(a: &[i64], target: i64) -> i64 {
@@ -50,6 +51,10 @@ pub fn next_order(orders: &[orders::Order]) -> i64 { orders.iter().position(|o| 
 pub fn count_above(a: &[i64], limit: i64) -> i64 { a.iter().filter(|&&v| v > limit).count() as i64 }
 pub fn largest(a: &[i64]) -> i64 { *a.iter().max().unwrap() }
 pub fn cap_all(a: &mut Vec<i64>, limit: i64) { for v in a.iter_mut() { if *v > limit { *v = limit } } }
+pub fn checksum(buf: &[u32], n: i64) -> i64 { buf[4..4 + n as usize].iter().map(|&v| v as i64).sum() }
+pub fn deposit(ledger: &mut std::collections::BTreeMap<u64, i64>, acct: u64, amount: i64) -> i64 { let v = ledger.entry(acct).or_insert(0); *v += amount; *v }
+pub fn triangular(n: i64) -> i64 { if n == 0 { 0 } else { triangular(n - 1) + n } }
+pub fn relabel(x: &mut kernels::Shelf, label: i64) { x.label = label; x.items[0] = label; }
 """
 
 # name, setup, and the call for standard, borrowed, proved and by hand
@@ -69,6 +74,18 @@ CASES = [
     ("cap_all, 100,000 elements", "let mut a: Vec<i64> = (0..100_000).map(|i| (i * 7919) % 1000).collect();",
      ["kernels::cap_all(&mut a, black_box(2000))", "unsafe { kernels::borrowed_cap_all(&mut a, black_box(2000)) }", "unsafe { kernels::proved_cap_all(&mut a, black_box(2000)) }",
       "by_hand::cap_all(&mut a, black_box(2000))"]),
+    ("payload_checksum, 60,000 words", "let buf: Vec<u32> = (0..60_004).map(|i| if i == 2 { 60_000 } else { i % 256 }).collect();",
+     ["frames::payload_checksum(buf.clone(), black_box(60_000))", "unsafe { frames::borrowed_payload_checksum(&buf, black_box(60_000)) }",
+      "unsafe { frames::proved_payload_checksum(&buf, black_box(60_000)) }", "by_hand::checksum(&buf, black_box(60_000))"]),
+    ("deposit, 10,000 accounts", "let mut m: std::collections::BTreeMap<u64, i64> = (0..10_000).map(|i| (i * 7, 5)).collect(); let mut k = 1u64;",
+     ["ledger::deposit(&mut m, ACCOUNT, 1)", "unsafe { ledger::borrowed_deposit(&mut m, ACCOUNT, 1) }", "unsafe { ledger::proved_deposit(&mut m, ACCOUNT, 1) }",
+      "by_hand::deposit(&mut m, ACCOUNT, 1)"]),
+    ("triangular, 1,000 calls deep", "",
+     ["recursive::triangular(black_box(1_000))", "unsafe { recursive::borrowed_triangular(black_box(1_000)) }", "unsafe { recursive::proved_triangular(black_box(1_000)) }",
+      "by_hand::triangular(black_box(1_000))"]),
+    ("relabel twice, 10,000 items", "let mut x = kernels::Shelf { label: 0, items: vec![1; 10_000] };",
+     ["{ x = kernels::relabel_twice(OLD, black_box(3)); }", "{ x = unsafe { kernels::borrowed_relabel_twice(OLD, black_box(3)) }; }",
+      "{ x = unsafe { kernels::proved_relabel_twice(OLD, black_box(3)) }; }", "{ by_hand::relabel(&mut x, black_box(3)); by_hand::relabel(&mut x, 4); }"]),
 ]
 
 MAIN = """
@@ -96,6 +113,8 @@ def program_text(batches: int) -> str:
         lines = [f"    {{ {setup}"]
         for i, call in enumerate(calls):
             call = call.replace("NEXT", "{ k = (k * 48271) % 2147483647; k % 3_000_000 }")
+            call = call.replace("OLD", "std::mem::replace(&mut x, kernels::Shelf { label: 0, items: Vec::new() })")
+            call = call.replace("ACCOUNT", "{ k = (k * 48271) % 2147483647; k % 10_000 * 7 }")
             lines.append(f"      macro_rules! f{i} {{ () => {{ || {{ black_box({call}); }} }} }}")
         for i in range(len(calls)):
             lines.append(f"      let mut n{i} = 1u32; while batch(f{i}!(), n{i}) * (n{i} as f64) < 1.0e6 {{ n{i} *= 2; }}")

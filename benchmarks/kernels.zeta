@@ -45,3 +45,25 @@ fn cap_all(mut a: Array<i64>, limit: i64)
         i = i + 1;
     }
 }
+
+struct Shelf { label: i64, items: Array<i64> }
+
+// A value goes in and a changed one comes out. Nothing has to be copied if the caller does not need the old one.
+fn relabel(x: Shelf, label: i64) -> Shelf
+    requires { len(x.items) >= 1; }
+    ensures { result.label == label; len(result.items) == len(x.items); result.items[0] == label; }
+{
+    let mut y: Shelf = x;
+    y.label = label;
+    y.items[0] = label;
+    return y;
+}
+
+fn relabel_twice(x: Shelf, label: i64) -> Shelf
+    requires { len(x.items) >= 1; }
+    ensures { result.label == 4; len(result.items) == len(x.items); result.items[0] == 4; }
+{
+    let mut y: Shelf = relabel(x, label);
+    y = relabel(y, 4);
+    return y;
+}

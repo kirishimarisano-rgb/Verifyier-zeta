@@ -289,6 +289,8 @@ class Interpreter:
             return args[1] in args[0]
         if e.callee == "get_or":
             return args[0].get(args[1], args[2])
+        if e.callee == "remove":
+            return {k: v for k, v in args[0].items() if k != args[1]}
         fn = self.spec_fns[e.callee]
         scope = {p.name: v for p, v in zip(fn.params, args)}
         if not all(self._spec(r, scope, scope) for r in fn.requires):
@@ -605,6 +607,9 @@ class _Frame:
                 return self.expr(e.args[1]) in self.expr(e.args[0])
             if e.callee == "get_or":
                 return self.expr(e.args[0]).get(self.expr(e.args[1]), self.expr(e.args[2]))
+            if e.callee == "remove":
+                whole, key = self.expr(e.args[0]), self.expr(e.args[1])
+                return {k: copy.deepcopy(v) for k, v in whole.items() if k != key}
             fn = self.owner.fns[e.callee]
             values = [copy.deepcopy(self.expr(a)) for a in e.args]
             return self.owner._call(fn, {p.name: v for p, v in zip(fn.params, values)}, self.check).result

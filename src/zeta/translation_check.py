@@ -53,6 +53,7 @@ class Call:
     cases: list[Env] = field(default_factory=list)
     samples: list[Sample] = field(default_factory=list)  # one per case, except for refusals
     handed_over: frozenset[str] = frozenset()  # parameters that come back as the result and not in the caller's own object
+    by_value: frozenset[str] = frozenset()  # parameters of a "borrowed" call that are not borrowed
 
 
 @dataclass
@@ -217,10 +218,10 @@ def rust_program(gen: RustCodegen, structs: dict[str, StructDecl], calls: list[C
     arms = []
     for i, c in enumerate(calls):
         read = " ".join(f"let mut a{k}: {spell(p.type_ann)} = Plain::get(from);" for k, p in enumerate(c.fn.params))
-        borrow = "&" if c.style == "borrowed" else ""
+        borrowed = {p.name for p in c.fn.params} - c.by_value if c.style == "borrowed" else set()
         args = ", ".join(
             f"&mut a{k}" if p.mutable and c.style != "owned"
-            else f"{'' if (isinstance(p.type_ann, PrimitiveType) or (isinstance(p.type_ann, StructType) and p.type_ann.name in gen.enums)) else borrow}a{k}.clone()"
+            else f"{'' if (isinstance(p.type_ann, PrimitiveType) or (isinstance(p.type_ann, StructType) and p.type_ann.name in gen.enums)) or p.name not in borrowed else '&'}a{k}.clone()"
             for k, p in enumerate(c.fn.params)
         )
         call = f"unsafe {{ g::{c.name}({args}) }}" if c.style == "borrowed" else f"g::{c.name}({args})"
@@ -371,7 +372,7 @@ def _say(reply: Reply) -> str:
 
 
 def plan(fn: FnDecl, name: str, guard: Optional[str], proved: Optional[str], target: str, accepted: list[Sample], refused: list[Env],
-         enums: dict[str, EnumDecl]) -> Iterator[Call]:
+         enums: dict[str, EnumDecl], by_value: frozenset[str] = frozenset()) -> Iterator[Call]:
     def scalar(t: TypeNode) -> bool:
         return isinstance(t, PrimitiveType) or (isinstance(t, StructType) and t.name in enums)
 
@@ -388,7 +389,7 @@ def plan(fn: FnDecl, name: str, guard: Optional[str], proved: Optional[str], tar
         if twins:
             yield Call(fn, name, "shared", "verified", [s.inputs for s in twins], twins)
     if proved is not None:
-        yield Call(fn, proved, "borrowed", "verified", inputs, accepted)
+        yield Call(fn, proved, "borrowed", "verified", inputs, accepted, by_value=by_value)
     if guard is not None:
         yield Call(fn, guard, styles[0], "guard", inputs, accepted, owned)
         if refused:
@@ -427,6 +428,11 @@ def prepare(program: Program, target: str, guards: dict[str, str], cases: Option
     sampler = Sampler(program)
     gen: Any = (PythonCodegen if target == "python" else RustCodegen)(program, "", "")
     trial = Trial(target, gen, sampler.structs)
+    by_value: set[tuple[str, str]] = set()
+    if proved:
+        from zeta.proved_rust import consumed
+
+        by_value = consumed(program)
     known: dict[str, list[Env]] = {}
     for case in cases.cases if cases is not None else ():
         known.setdefault(case.function, []).append(case.inputs)
@@ -453,7 +459,8 @@ def prepare(program: Program, target: str, guards: dict[str, str], cases: Option
             trial.findings.append(Finding("WARNING", "BRANCH_NOT_TESTED", f"No input was found for which the condition is {str(way).lower()}", fn.name, line, col))
         total.update(json.dumps([s.inputs for s in accepted], sort_keys=True).encode())
         name = gen._py_ident(fn.name) if target == "python" else gen._rs_ident(fn.name)
-        trial.calls += plan(fn, name, guards.get(fn.name), (proved or {}).get(fn.name), target, accepted, refused, sampler.enums)
+        trial.calls += plan(fn, name, guards.get(fn.name), (proved or {}).get(fn.name), target, accepted, refused, sampler.enums,
+                            frozenset(p for owner, p in by_value if owner == fn.name))
     trial.details = {"target": target, "functions": report, "inputs_sha256": total.hexdigest(), "runs": sum(len(c.cases) for c in trial.calls)}
     return trial
 
