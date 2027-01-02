@@ -66,7 +66,11 @@ def whole(path: Path) -> Path:
 
 
 def named(path: Path) -> str:
-    return f"the items in {'.'.join(whole(path))}" if path[-1] == _ELEMENT else ".".join(path)
+    if path[-1] == _ELEMENT:
+        return f"the items in {'.'.join(whole(path))}"
+    if path[-1] == _LENGTH:
+        return f"the length of {'.'.join(path[:-1])}"
+    return ".".join(path)
 
 
 # ---------------------------------------------------------------------------

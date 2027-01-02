@@ -11,7 +11,7 @@ from zeta.anticheat import check_forbidden
 from zeta.ast_nodes import FnDecl, Program
 from zeta.cases import load_cases
 from zeta.influence import RESULT, named
-from zeta.keys import Signer, load_signers, new_key
+from zeta.keys import Signer, load_signers, new_key, resolve_passphrase
 from zeta.parser import parse_source, read_source
 from zeta.registry import PluginConfigError, ReviewError
 from zeta.review import Deck, Record, _short, contract_sha256, deck, describe, load_record, person, record_text, says, sign, standing
@@ -224,7 +224,8 @@ def show(args: argparse.Namespace) -> Reply:
 
 def sign_record(args: argparse.Namespace) -> Reply:
     path = Path(args.file)
-    record, signer = load_record([path]), Signer(Path(args.key))
+    pw = resolve_passphrase(getattr(args, "passphrase_env", None))
+    record, signer = load_record([path]), Signer(Path(args.key), passphrase=pw)
     mine = [s for s in record.sessions if s.person == person(args.reviewer)]
     if not mine:
         raise ReviewError(f"{path} has no answers by {args.reviewer!r}")
@@ -283,12 +284,17 @@ def smt2_export(args: argparse.Namespace) -> Reply:
 
 
 def key_new(args: argparse.Namespace) -> Reply:
-    public = new_key(Path(args.file))
-    return {"key": public, "out_file": args.file}, [f"  public key: {public}", f"  private key: {args.file} (keep it secret and out of the repository)"], True
+    pw = resolve_passphrase(getattr(args, "passphrase_env", None))
+    public = new_key(Path(args.file), passphrase=pw)
+    enc_note = " (passphrase-encrypted)" if pw is not None else ""
+    return {"key": public, "out_file": args.file, "encrypted": pw is not None}, [
+        f"  public key: {public}", f"  private key: {args.file}{enc_note} (keep it secret and out of the repository)"
+    ], True
 
 
 def key_show(args: argparse.Namespace) -> Reply:
-    public = Signer(Path(args.file)).public
+    pw = resolve_passphrase(getattr(args, "passphrase_env", None))
+    public = Signer(Path(args.file), passphrase=pw).public
     return {"key": public}, [f"  public key: {public}"], True
 
 

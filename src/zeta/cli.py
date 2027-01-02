@@ -53,6 +53,7 @@ def _plugin_config(args: argparse.Namespace) -> PluginConfig | None:
 
     config = PluginConfig(plugins=tuple(args.plugin), profile=args.profile, external=tuple(args.external_plugin),
                           timeout_ms=args.plugin_timeout_ms or args.timeout_ms, **paths, **review,
+                          sign_key_passphrase_env=getattr(args, "sign_key_passphrase_env", None),
                           **({"slow_timeout_ms": args.plugin_timeout_ms} if args.plugin_timeout_ms else {}))
     config.names(args.subcommand)
     return config
@@ -489,6 +490,7 @@ def _add_people_parsers(sub: Any) -> None:
     p = command(review, "sign", "sign_record", "Sign one reviewer's answers")
     p.add_argument("file", help="Path to .zeta.review.json file")
     p.add_argument("--key", required=True, metavar="FILE", help="The reviewer's private key")
+    p.add_argument("--passphrase-env", default=None, metavar="ENV", help="Environment variable holding the private key passphrase")
     p.add_argument("--reviewer", required=True, metavar="NAME", help="Sign only this person's answers")
     p.add_argument("-o", "--out", default=None, help="Output file (default: sign in place)")
 
@@ -512,8 +514,10 @@ def _add_people_parsers(sub: Any) -> None:
 
     p = command(key, "new", "key_new", "Create a private key")
     p.add_argument("file", help="Where to write the private key; never overwrites a file")
+    p.add_argument("--passphrase-env", default=None, metavar="ENV", help="Encrypt the private key using the passphrase in this environment variable")
     p = command(key, "show", "key_show", "Print the public key of a private key")
     p.add_argument("file", help="Path to the private key")
+    p.add_argument("--passphrase-env", default=None, metavar="ENV", help="Environment variable holding the private key passphrase")
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -574,6 +578,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_build.add_argument("--receipt", default=None, metavar="FILE", help="Write a JSON verification receipt here (enables the receipt plugin)")
     p_build.add_argument("--receipt-md", default=None, metavar="FILE", help="Also write the receipt as Markdown")
     p_build.add_argument("--sign-key", default=None, metavar="FILE", help="Sign the receipt with the build system's private key (<receipt>.sig.json)")
+    p_build.add_argument("--sign-key-passphrase-env", default=None, metavar="ENV", help="Environment variable holding the build signing key passphrase")
     p_build.set_defaults(func=_cmd_build)
 
     # run-agent (model-agnostic agent dispatch with circuit breaker)

@@ -130,6 +130,7 @@ class PluginConfig:
     signers_path: Optional[Path] = None
     signers_sha256: Optional[str] = None
     sign_key_path: Optional[Path] = None  # signs the receipt
+    sign_key_passphrase_env: Optional[str] = None
     slow_timeout_ms: int = 600_000  # for plugins that are marked as slow
 
     def limit_ms(self, name: str) -> int:

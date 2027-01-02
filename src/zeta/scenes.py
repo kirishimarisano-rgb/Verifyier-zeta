@@ -246,16 +246,36 @@ def facts_of(question: Question, answer: Answer) -> list[Fact]:
 
 
 def get(values: Env, path: Path) -> Any:
+    if path and path[-1] == "#":
+        return len(get(values, path[:-1]))
     value: Any = values
     for name in path:
         value = value[name]
     return value
 
 
-def put(values: Env, path: Path, new: Any) -> Env:
+def _default_plain_elem(t: TypeNode, structs: dict[str, StructDecl]) -> Any:
+    if isinstance(t, ArrayType):
+        return []
+    if isinstance(t, StructType):
+        return {f.name: _default_plain_elem(f.type_ann, structs) for f in structs[t.name].fields}
+    return False if is_bool_type(t) else 0
+
+
+def put(values: Env, path: Path, new: Any, *, fill: Any = 0) -> Env:
     if not path:
         return new
-    return {**values, path[0]: put(values[path[0]], path[1:], new)}
+    if path[-1] == "#":
+        base = path[:-1]
+        arr = list(get(values, base))
+        n = max(0, int(new))
+        if n <= len(arr):
+            resized = arr[:n]
+        else:
+            pad_item = arr[0] if arr else fill
+            resized = arr + [copy.deepcopy(pad_item) for _ in range(n - len(arr))]
+        return put(values, base, resized)
+    return {**values, path[0]: put(values[path[0]], path[1:], new, fill=fill)}
 
 
 def flat(outcome: Env) -> Env:
@@ -372,13 +392,22 @@ class Contract:
         """Inputs with some of the values that a range is about, whether the person says yes to them, and outcomes that this rules out."""
         if not fact.inputs:
             return
-        t = next(t for p in fn.params for path, t in scalar_paths(p.name, p.type_ann, self.interp.structs) if path == fact.path)
-        bottom, top = type_range(t)
+        is_len = bool(fact.path) and fact.path[-1] == "#"
+        if is_len:
+            arr_t = next(t for p in fn.params for path, t in scalar_paths(p.name, p.type_ann, self.interp.structs) if path == fact.path[:-1])
+            assert isinstance(arr_t, ArrayType)
+            t: TypeNode = PrimitiveType("int", None)  # type: ignore[arg-type]
+            bottom, top = 0, MAX_ITEMS
+            fill = _default_plain_elem(arr_t.elem, self.interp.structs)
+        else:
+            t = next(t for p in fn.params for path, t in scalar_paths(p.name, p.type_ann, self.interp.structs) if path == fact.path)
+            bottom, top = type_range(t)
+            fill = 0
         ends = {v for v in (get(fact.inputs, fact.path), fact.says.low, fact.says.high, *fact.says.gaps, *numbers(fact.inputs)) if v is not None}
         for v in sorted(fact.of if fact.of is not None else {v + d for v in ends for d in (-1, 0, 1)}):
             if fact.says.other or abs(v) >= _VAST or (bottom is not None and v < bottom) or (top is not None and v > top):
                 continue
-            inputs, yes = put(fact.inputs, fact.path, bool(v) if is_bool_type(t) else v), Edges.claims(fact.says, v, fact.of)
+            inputs, yes = put(fact.inputs, fact.path, bool(v) if is_bool_type(t) else v, fill=fill), Edges.claims(fact.says, v, fact.of)
             others = [not yes] if fact.aim is None else [fact.aim] if not yes else [
                 r for r in range(-1, MAX_CODES + 1) if r != fact.aim and conforms(r, fn.return_type, self.interp.structs)]
             after = {p.name: inputs[p.name] for p in fn.params if p.mutable}
@@ -1388,6 +1417,8 @@ class Explorer:
 
     def _find_last_storable(self, limit: Limit | Span, up: bool) -> Optional[int]:
         """The last value with an outcome that fits. None if the type is the only limit, or if it is not proved to be one of storage."""
+        if limit.path and limit.path[-1] == "#":
+            return None
         model = self.models[limit.function]
         t = next(t for path, t in self._leaves(model) if path == limit.path)
         end, start = type_range(t)[up], get(limit.inputs, limit.path)

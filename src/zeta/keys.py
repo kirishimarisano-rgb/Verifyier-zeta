@@ -40,11 +40,32 @@ def _ed25519() -> tuple[Any, Any]:
     return ed25519, serialization
 
 
-def new_key(path: Path) -> str:
-    """Write a new private key and return its public key. Never overwrites a file."""
+def resolve_passphrase(env_var: str | None) -> bytes | None:
+    """Read a key passphrase from an environment variable so secrets never appear in argv."""
+    if env_var is None:
+        return None
+    val = os.environ.get(env_var)
+    if not val:
+        raise ReviewError(f"Passphrase environment variable {env_var!r} is not set or empty")
+    return val.encode("utf-8")
+
+
+def _encode_passphrase(passphrase: str | bytes | None) -> bytes | None:
+    if passphrase is None:
+        return None
+    raw = passphrase.encode("utf-8") if isinstance(passphrase, str) else passphrase
+    if not raw:
+        raise ReviewError("Key passphrase must not be empty")
+    return raw
+
+
+def new_key(path: Path, *, passphrase: str | bytes | None = None) -> str:
+    """Write a new private key (optionally passphrase-encrypted) and return its public key. Never overwrites a file."""
     ed25519, serialization = _ed25519()
     key = ed25519.Ed25519PrivateKey.generate()
-    text = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+    pw = _encode_passphrase(passphrase)
+    enc = serialization.BestAvailableEncryption(pw) if pw is not None else serialization.NoEncryption()
+    text = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, enc)
     try:
         with open(path, "xb", opener=lambda name, flags: os.open(name, flags, 0o600)) as stream:
             stream.write(text)
@@ -61,14 +82,22 @@ def _public_hex(private: Any) -> str:
 
 
 class Signer:
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, passphrase: str | bytes | None = None) -> None:
         ed25519, serialization = _ed25519()
+        pw = _encode_passphrase(passphrase)
         try:
-            key = serialization.load_pem_private_key(path.read_bytes(), password=None)
+            raw = path.read_bytes()
         except OSError as exc:
             raise ReviewError(f"Cannot read {path}: {exc.strerror or exc}") from exc
-        except (ValueError, TypeError) as exc:
-            raise ReviewError(f"{path} is not an unencrypted PEM private key") from exc
+        try:
+            key = serialization.load_pem_private_key(raw, password=pw)
+        except TypeError as exc:
+            if pw is None:
+                raise ReviewError(f"{path} is an encrypted PEM private key; supply --passphrase-env <ENV>") from exc
+            raise ReviewError(f"{path} is not an encrypted PEM private key (do not pass a passphrase for an unencrypted key)") from exc
+        except ValueError as exc:
+            msg = f"{path}: wrong passphrase or invalid PEM private key" if pw is not None else f"{path} is not an unencrypted PEM private key"
+            raise ReviewError(msg) from exc
         if not isinstance(key, ed25519.Ed25519PrivateKey):
             raise ReviewError(f"{path} is not an Ed25519 key")
         self._key, self.public = key, _public_hex(key)
@@ -113,9 +142,13 @@ class Signers:
     min_reviewers: int
     auditors: dict[str, frozenset[str]]  # by person(name)
     builders: dict[str, frozenset[str]]
+    revoked: frozenset[str] = frozenset()
 
     def builder_of(self, key: str) -> str | None:
         return next((name for name, keys in self.builders.items() if key in keys), None)
+
+    def is_revoked(self, key: str) -> bool:
+        return key in self.revoked
 
 
 def load_signers(path: Path, expected_sha256: str | None = None) -> Signers:
@@ -130,8 +163,9 @@ def load_signers(path: Path, expected_sha256: str | None = None) -> Signers:
         raise ReviewError(f"Cannot read {path}: {exc.strerror or exc}") from exc
     except ValueError as exc:
         raise ReviewError(f"{path} is not a valid signers file: {exc}") from exc
-    expect(isinstance(document, dict) and document.keys() == {"schema_version", "min_reviewers", "auditors", "builders"},
-           "must have exactly the keys schema_version, min_reviewers, auditors and builders")
+    required_keys = {"schema_version", "min_reviewers", "auditors", "builders"}
+    expect(isinstance(document, dict) and required_keys <= document.keys() <= required_keys | {"revoked"},
+           "must have keys schema_version, min_reviewers, auditors, builders (and optional revoked)")
     expect(document["schema_version"] == SIGNERS_VERSION, f"unsupported schema_version {document['schema_version']!r}; expected {SIGNERS_VERSION!r}")
     sha256 = sha256_canonical(document)
     expect(expected_sha256 is None or sha256 == expected_sha256.strip().lower(), f"the fingerprint is {sha256}, not the expected {expected_sha256}")
@@ -149,7 +183,12 @@ def load_signers(path: Path, expected_sha256: str | None = None) -> Signers:
             expect(len(set(keys)) == len(keys) and not seen & set(keys), f"{role}: a key of {name!r} is used twice")
             seen |= set(keys)
             roles[role][person(name)] = frozenset(keys)
+    revoked_raw = document.get("revoked", [])
+    expect(isinstance(revoked_raw, list) and all(
+        isinstance(k, str) and len(k) == 64 and set(k) <= set("0123456789abcdef") for k in revoked_raw),
+        "revoked must be a list of public keys (64 lower-case hexadecimal digits each)")
+    expect(len(set(revoked_raw)) == len(revoked_raw), "revoked lists a key twice")
     least = document["min_reviewers"]
     expect(isinstance(least, int) and not isinstance(least, bool) and 1 <= least <= len(roles["auditors"]),
            "min_reviewers must be at least 1 and at most the number of auditors")
-    return Signers(path, data, sha256, least, roles["auditors"], roles["builders"])
+    return Signers(path, data, sha256, least, roles["auditors"], roles["builders"], frozenset(revoked_raw))

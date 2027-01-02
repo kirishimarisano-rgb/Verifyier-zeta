@@ -40,6 +40,8 @@ def signature_text(receipt: str, signer: Signer) -> str:
 
 def builder_problem(signer: Signer, signers: Optional[Signers]) -> Optional[str]:
     """Why this key must not sign receipts here, if the signers file is known at build time."""
+    if signers is not None and signers.is_revoked(signer.public):
+        return f"The key {signer.public} has been revoked in {signers.path.name}"
     if signers is None or signers.builder_of(signer.public) is not None:
         return None
     return f"The key {signer.public} is not listed as a builder in {signers.path.name}"
@@ -69,6 +71,8 @@ def _authentic(path: Path, sig_path: Path, signers: Signers) -> tuple[list[Findi
     findings = []
     key, value = signature.get("key"), signature.get("signature")
     builder = signers.builder_of(key) if isinstance(key, str) else None
+    if isinstance(key, str) and signers.is_revoked(key):
+        findings.append(Finding("ERROR", "RECEIPT_KEY_REVOKED", f"{path.name} was signed with a revoked builder key"))
     if builder is None:
         findings.append(Finding("ERROR", "RECEIPT_UNKNOWN_KEY", f"{path.name} is not signed with the key of a builder in the signers file"))
     if not isinstance(key, str) or not isinstance(value, str) or not valid(key, value, RECEIPT_DOMAIN, data) \
@@ -131,6 +135,8 @@ def verify_receipt(receipt_path: Path, sig_path: Path, signers: Signers, files: 
         fail("RECEIPT_NOT_REVIEWED", "A complete reviewer is not a listed auditor")
     elif len(complete) < signers.min_reviewers:
         fail("RECEIPT_NOT_REVIEWED", f"{len(complete)} complete review(s), {signers.min_reviewers} required")
+    elif any(isinstance(r.get("key"), str) and signers.is_revoked(r["key"]) for r in review.get("reviewers", [])):
+        fail("RECEIPT_KEY_REVOKED", f"A reviewer key recorded in {receipt_path.name} has been revoked")
     if record is not None:
         if record.sha256 != review.get("record_sha256"):
             fail("RECEIPT_FILE_MISMATCH", "review: these are not the answers the receipt is about")

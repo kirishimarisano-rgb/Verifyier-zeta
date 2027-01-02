@@ -873,10 +873,10 @@ def build_verified(
             outputs += [receipt_path, *([plugins.receipt_md_path] if plugins.receipt_md_path is not None else [])]
         if plugins.sign_key_path is not None:
             from zeta.chain import builder_problem, signature_path
-            from zeta.keys import Signer
+            from zeta.keys import Signer, resolve_passphrase
 
             assert receipt_path is not None  # guaranteed by PluginConfig.names()
-            receipt_signer = Signer(plugins.sign_key_path)
+            receipt_signer = Signer(plugins.sign_key_path, passphrase=resolve_passphrase(plugins.sign_key_passphrase_env))
             if problem := builder_problem(receipt_signer, review.signers if review is not None else None):
                 return BuildReport(passed=False, target=target, errors=[{"rule": "SIGNING_KEY_REFUSED", "message": problem}])
             inputs.append(plugins.sign_key_path)

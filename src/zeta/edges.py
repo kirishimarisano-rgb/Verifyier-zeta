@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Any, Iterable, Iterator, Optional
 import z3
 
 from zeta.ast_nodes import ArrayType, PrimitiveType, TypeNode, is_bool_type, is_int_type
-from zeta.contract_checks import ContractModel, Leaf, Outcome, Typed
+from zeta.contract_checks import ContractModel, Leaf, Outcome, Typed, to_z3
 from zeta.interp import Undecided
 from zeta.mutate import answers_with_code
 
@@ -56,6 +56,10 @@ def _is(result: Any, aim: Aim) -> bool:
 
 def _named(aim: Aim) -> str:
     return "say yes" if aim is None else f"give {aim}"
+
+
+def _is_len_path(path: Path) -> bool:
+    return bool(path) and path[-1] == "#"
 
 
 class Edges:
@@ -158,25 +162,25 @@ class Edges:
         if aim is not None:  # codes are described in many ways; the promises must not allow this result without the comparison
             conditions = [z3.substitute(model.ensures(post), (post["result"], z3.IntVal(aim)))]
         visit(model.ensures(post))
-        self._kinds[function, aim] = range(len(found), len(found) + len(kinds := self._values(function, aim)))
+        self._kinds[function, aim] = range(len(found), len(found) + len(kinds := self._values(function, aim, has_limits=bool(found))))
         found += kinds
         self._limits[function, aim] = found
         return found
 
-    def _values(self, function: str, aim: Aim) -> list[z3.BoolRef]:
+    def _values(self, function: str, aim: Aim, *, has_limits: bool = False) -> list[z3.BoolRef]:
         """"It is a member", "it is no member", "it is of kind 2": one claim for each value of a flag or code that the promises
-        look at. For a function with several results only flags, since every result has borderline cases of its own."""
+        look at. Includes compact codes (<= 6 values) for code-returning functions with numeric limits so 2-wise pairs are covered."""
         ex, model = self.explorer, self.explorer.models[function]
         used, codes, found = ex.influence.mentions(function).ensures, ex.codes(function), []
         for path, t in ex._leaves(model):
-            if path in used and (is_bool_type(t) or aim is None and path in codes) and ex.influence.changes(function, path) is not False:
+            if path in used and ((is_bool_type(t) or aim is None and path in codes) or (has_limits and path in codes and len(codes[path]) <= 6)) and ex.influence.changes(function, path) is not False:
                 value = model.get(model.inputs, Leaf(path[0], path[1:], t))
                 found += [value, z3.Not(value)] if is_bool_type(t) else [value == v for v in codes[path]]
         return found
 
     def corners(self, function: str, aim: Aim = None) -> list[Env]:
         """Situations with this answer, each with as many limits met exactly as possible. Together they show every limit
-        that can be met exactly at all. Raises Undecided."""
+        that can be met exactly at all, plus 2-wise covering pairs of discrete conditions. Raises Undecided."""
         if (function, aim) not in self._corners:
             ex, model = self.explorer, self.explorer.models[function]
             if not can_answer(model, aim):
@@ -185,7 +189,9 @@ class Edges:
             variables = [*model.typed(model.inputs), *model.typed(post)]
             yes, found, kinds = [model.requires, model.ensures(post), _hits(post, aim)], [], self._kinds[function, aim]
             # Everything can be borderline for people of one kind only, and the rule that is missing may be about the others.
-            left = [[k, i] for k in kinds for i in range(kinds.start)] + [[i] for i in range(len(limits))]
+            # Also pair discrete flags/codes pairwise (2-wise covering) so forgotten "A && B ==> reject" rules are caught.
+            pairs_2wise = [[k1, k2] for k1 in kinds for k2 in range(k1 + 1, kinds.stop)] if len(kinds) <= 8 else []
+            left = [[k, i] for k in kinds for i in range(kinds.start)] + pairs_2wise + [[i] for i in range(len(limits))]
             while left or not found:
                 held = left[0] if left else []
                 left = left[1:]
@@ -229,9 +235,25 @@ class Edges:
         x = z3.Int(ex.reg.fresh_name("line"))
         if not inputs:
             return self._anywhere(model, path, x, aim)
-        t = self._type(model, path)
-        env = model.replace(ex.constants(model, inputs), Leaf(path[0], path[1:], t), x == 1 if is_bool_type(t) else x)
-        flag = [x >= 0, x <= 1] if is_bool_type(t) else []
+        if _is_len_path(path):
+            from zeta.scenes import get
+
+            base = path[:-1]
+            arr_t = self._type(model, base)
+            assert isinstance(arr_t, ArrayType)
+            info = ex.reg.array_sort_info(arr_t)
+            arr_plain = get(inputs, base)
+            fill = to_z3(ex.reg, arr_plain[0], arr_t.elem, "fill") if arr_plain else ex.reg.default_value(arr_t.elem)
+            data = z3.K(z3.IntSort(), fill)
+            for idx, item in enumerate(arr_plain):
+                data = z3.Store(data, z3.IntVal(idx), to_z3(ex.reg, item, arr_t.elem, "item"))
+            env = model.replace(ex.constants(model, inputs), Leaf(base[0], base[1:], arr_t), info.ctor(data, x))
+            flag = [x >= 0]
+            t = PrimitiveType("int", None)  # type: ignore[arg-type]
+        else:
+            t = self._type(model, path)
+            env = model.replace(ex.constants(model, inputs), Leaf(path[0], path[1:], t), x == 1 if is_bool_type(t) else x)
+            flag = [x >= 0, x <= 1] if is_bool_type(t) else []
         valid = z3.And(*[model.clause(r, env, env) for r in model.fn.requires])
         post: Outcome = {} if valid_only else model.after
         hit = z3.BoolVal(True) if valid_only else _hits(post, aim)
@@ -252,9 +274,17 @@ class Edges:
 
     def _anywhere(self, model: ContractModel, path: Path, x: z3.ArithRef, aim: Aim) -> tuple[z3.ArithRef, Any, Any]:
         """The same if everything else may be chosen freely: can it be yes, and are there acceptable inputs at all?"""
-        ex, t, post = self.explorer, self._type(model, path), model.after
-        value = model.get(model.inputs, Leaf(path[0], path[1:], t))
-        here = x == (z3.If(value, z3.IntVal(1), z3.IntVal(0)) if is_bool_type(t) else value)
+        ex, post = self.explorer, model.after
+        if _is_len_path(path):
+            base = path[:-1]
+            arr_t = self._type(model, base)
+            assert isinstance(arr_t, ArrayType)
+            value = ex.reg.array_sort_info(arr_t).len_acc(model.get(model.inputs, Leaf(base[0], base[1:], arr_t)))
+            here = z3.And(x == value, x >= 0)
+        else:
+            t = self._type(model, path)
+            value = model.get(model.inputs, Leaf(path[0], path[1:], t))
+            here = x == (z3.If(value, z3.IntVal(1), z3.IntVal(0)) if is_bool_type(t) else value)
         inputs = [(x, PrimitiveType("int", None)), *model.typed(model.inputs)]  # type: ignore[arg-type]
 
         def yes(*where: z3.BoolRef) -> Optional[bool]:
@@ -275,7 +305,14 @@ class Edges:
             return self._parts[function, path, aim]
         ex, model, found = self.explorer, self.explorer.models[function], []
         x, yes, _ = self._anywhere(model, path, z3.Int(ex.reg.fresh_name("part")), aim)
-        value, post = model.get(model.inputs, Leaf(path[0], path[1:], self._type(model, path))), model.after
+        if _is_len_path(path):
+            base = path[:-1]
+            arr_t = self._type(model, base)
+            assert isinstance(arr_t, ArrayType)
+            value = ex.reg.array_sort_info(arr_t).len_acc(model.get(model.inputs, Leaf(base[0], base[1:], arr_t)))
+        else:
+            value = model.get(model.inputs, Leaf(path[0], path[1:], self._type(model, path)))
+        post = model.after
         result: Optional[list[Answer]] = found
         first = [value == v for v in ends]
         while True:
@@ -308,6 +345,8 @@ class Edges:
                       *([x <= says.high] if says.high is not None else []), *[x != g for g in sorted(says.gaps)])
 
     def _type(self, model: ContractModel, path: Path) -> TypeNode:
+        if _is_len_path(path):
+            return PrimitiveType("int", None)  # type: ignore[arg-type]
         return next(t for p, t in self.explorer._leaves(model) if p == path)
 
     def line(self, function: str, inputs: Env, path: Path, values: Optional[list[int]] = None, valid: bool = False, aim: Aim = None) -> Optional[Answer]:
@@ -338,7 +377,7 @@ class Edges:
         elif not sure(yes()):
             result = Answer(False)
         else:
-            ends, bounds = [], type_range(self._type(model, path))
+            ends, bounds = [], (0, None) if _is_len_path(path) else type_range(self._type(model, path))
             for sign, end in zip((-1, 1), bounds):
                 def beyond(distance: int) -> bool:
                     return sure(yes(sign * (x - start) > distance))
@@ -432,7 +471,7 @@ class Edges:
                     return None
                 if mine is None or mine.other:
                     return None
-                bounds = self.explorer.reg.type_bounds(x, self._type(self.explorer.models[function], fact.path))
+                bounds = [x >= 0] if _is_len_path(fact.path) else self.explorer.reg.type_bounds(x, self._type(self.explorer.models[function], fact.path))
                 same = self.explorer._never([], *bounds, z3.Xor(claimed, self.inside(x, mine)))
                 wrong.append(None if same is None else not same)
         return False if True in wrong else None if None in wrong else True
@@ -450,12 +489,25 @@ class Edges:
     # ------------------------------------------------------------------
 
     def paths(self, function: str) -> list[Path]:
-        """The numbers and flags that the promises look at, for a function that answers yes or no, or with a code."""
+        """The numbers, flags, and range-constrained array lengths that the promises look at."""
         ex, model = self.explorer, self.explorer.models[function]
-        if not self.aims(function):
+        aims = self.aims(function)
+        if not aims:
             return []
         used = ex.influence.mentions(function).ensures
-        return [path for path, t in ex._leaves(model) if path in used and not isinstance(t, ArrayType) and ex.influence.changes(function, path) is not False]
+        result: list[Path] = []
+        for path, t in ex._leaves(model):
+            if path not in used or ex.influence.changes(function, path) is False:
+                continue
+            if not isinstance(t, ArrayType):
+                result.append(path)
+            else:
+                len_path = (*path, "#")
+                # Include len(a) Span questions when ensures places a numeric range limit on len(a)
+                lims = self.limits(function, aims[0])[: self._kinds[function, aims[0]].start]
+                if any(self._depends(function, lim, len_path) for lim in lims):
+                    result.append(len_path)
+        return result
 
     def _confirmed(self, function: str, known: Iterable[Fact], aim: Aim) -> Iterator[Env]:
         """Situations for which somebody has given this answer."""
@@ -547,6 +599,15 @@ class Edges:
 
     def _depends(self, function: str, e: z3.BoolRef, path: Path) -> bool:
         model = self.explorer.models[function]
+        if _is_len_path(path):
+            base = path[:-1]
+            arr_t = self._type(model, base)
+            assert isinstance(arr_t, ArrayType)
+            info = self.explorer.reg.array_sort_info(arr_t)
+            orig = model.get(model.inputs, Leaf(base[0], base[1:], arr_t))
+            altered = info.ctor(info.data_acc(orig), self.explorer.reg.fresh_const("elsewhere_len", PrimitiveType("int", None)))  # type: ignore[arg-type]
+            other = model.replace(model.inputs, Leaf(base[0], base[1:], arr_t), altered)
+            return not z3.simplify(e).eq(z3.simplify(z3.substitute(e, *zip(model.inputs.values(), other.values()))))
         t = self._type(model, path)
         other = model.replace(model.inputs, Leaf(path[0], path[1:], t), self.explorer.reg.fresh_const("elsewhere", t))
         return not z3.simplify(e).eq(z3.simplify(z3.substitute(e, *zip(model.inputs.values(), other.values()))))

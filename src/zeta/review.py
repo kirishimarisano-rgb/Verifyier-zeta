@@ -370,11 +370,25 @@ def standing(sessions: list[Session]) -> Standing:
         result.problems.append(Finding("ERROR", "REVIEW_HISTORY_MISSING",
                                        f"{result.name}: a later session builds on session {digest[:12]}, which is not in the record"))
     answers: dict[str, list[tuple[Session, Given]]] = {}
+    choice_sessions_by_call: dict[str, list[Session]] = {}
     for session in sessions:
         for given in session.given:
             answers.setdefault(given.id, []).append((session, given))
+            if isinstance(given.question, Choice):
+                call_key = sha256_canonical({"function": given.question.function, "inputs": given.question.inputs})
+                choice_sessions_by_call.setdefault(call_key, []).append(session)
     for entries in answers.values():
         current = [(s, g) for s, g in entries if not any(s.digest in before[t.digest] for t, _ in entries)]
+        # A later Choice for the exact same (function, inputs) in a following session supersedes an earlier Case
+        # when a contract was revised from deterministic to non-deterministic.
+        if current and isinstance(current[0][1].question, Case):
+            call_key = sha256_canonical({"function": current[0][1].question.function, "inputs": current[0][1].question.inputs})
+            later_choices = choice_sessions_by_call.get(call_key, [])
+            remaining = [(s, g) for s, g in current if not any(s.digest in before[cs.digest] for cs in later_choices)]
+            if not remaining:
+                result.revised += len(current)
+                continue
+            current = remaining
         said = {json.dumps(answer_to_dict(g.question, g.answer), sort_keys=True) for _, g in current}
         result.revised += len({json.dumps(answer_to_dict(g.question, g.answer), sort_keys=True) for _, g in entries} - said)
         if len(said) > 1:
@@ -464,9 +478,13 @@ def fits(explorer: Explorer, question: Question, answer: Optional[Answer]) -> bo
         return False
     leaves = {path: t for name, t in model.param_types.items() for path, t in scalar_paths(name, t, explorer.structs)}
     if isinstance(question, (Limit, Reach, Span)):
-        t = leaves.get(question.path)
-        if t is None or isinstance(t, ArrayType) or is_bool_type(t) and not (isinstance(question, Span) and question.values == [0, 1]):
-            return False
+        if isinstance(question, Span) and question.path and question.path[-1] == "#":
+            if not isinstance(leaves.get(question.path[:-1]), ArrayType):
+                return False
+        else:
+            t = leaves.get(question.path)
+            if t is None or isinstance(t, ArrayType) or is_bool_type(t) and not (isinstance(question, Span) and question.values == [0, 1]):
+                return False
     if isinstance(question, Reach):
         return True
     if isinstance(question, Decides) and not (model.returns_value and len(model.output_types) > 1 if question.output == ("result",)
@@ -588,6 +606,8 @@ def authenticate(record: Record, signers: Optional[Signers]) -> list[Finding]:
             problem("REVIEW_SIGNATURE_INVALID", session, "the signature does not belong to these answers")
         elif owners.setdefault(session.key, session.person) != session.person:
             problem("REVIEW_KEY_SHARED", session, "another reviewer signed with the same key")
+        elif signers is not None and signers.is_revoked(session.key):
+            problem("REVIEW_KEY_REVOKED", session, "this auditor key has been revoked in the signers file")
         elif signers is not None and session.key not in signers.auditors.get(session.person, ()):
             problem("REVIEW_UNKNOWN_KEY", session, "the signers file does not list this key for this auditor")
     return findings
@@ -824,8 +844,32 @@ def deck(program: Program, record: Optional[Record] = None, reviewer: str = "", 
     explorer.start()
     coverage = explorer.explore(mutants)
     chosen = explorer.smallest_set(mutants, coverage)
+    def _reask_question(g: Given) -> Question:
+        # If a previously deterministic Case now admits multiple outcomes under a revised contract,
+        # upgrade the re-asked question to a Choice so the reviewer can confirm non-determinism
+        # instead of deadlocking on Case.
+        if (
+            isinstance(g.question, Case)
+            and g.answer is not None
+            and g.answer.allowed
+            and g.answer.outcome is not None
+            and fits(explorer, g.question, g.answer)
+            and explorer._accepts(g.question.function, g.question.inputs) is True
+            and explorer._permits(g.question.function, g.question.inputs, flat(g.answer.outcome)) is True
+        ):
+            alt = explorer.also_permitted(Fact("case", g.question.function, g.question.inputs, True, g.answer.outcome, g.answer.open))
+            if alt is not None:
+                asked_pair = explorer.ask(g.question.function, g.question.inputs)
+                if asked_pair is not None and isinstance(asked_pair[0], Choice):
+                    opts = list(asked_pair[0].options)
+                    if g.answer.outcome not in opts:
+                        opts.insert(0, g.answer.outcome)
+                    return unhinted(Choice(g.question.function, g.question.inputs, opts))
+                return unhinted(Choice(g.question.function, g.question.inputs, [g.answer.outcome, alt]))
+        return g.question
+
     known = {g.id for g in kept}
-    asked = {question_id(q): q for g in again for q in [g.question]}
+    asked = {question_id(q): q for g in again for q in [_reask_question(g)]}
     fresh = {question_id(q): q for q in (unhinted(explorer.questions[i]) for i in chosen if question_id(explorer.questions[i]) not in known)}
     names = {it: i for i, it in enumerate(explorer.models)}
     digest = contract_sha256(program)
