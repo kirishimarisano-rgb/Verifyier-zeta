@@ -186,5 +186,5 @@ examples/        # 5 verified specs, lockfiles, and implementations; golden case
 benchmarks/      # Reproducible experiments: wrong contracts, attacks, random programs, broken tools, missing defences, speed
   unseen/, fresh/, sealed/, changing/  # Contracts from other fields. PROGRESS_V03.md has the first result with each, before anything was improved with it
 prompts/         # Role prompts: spec interviewer, implementer, security auditor
-tests/           # 1223 pytest tests (functional, bug-injection, rustc execution, red-team, plugins)
+tests/           # 1271 pytest tests (functional, bug-injection, rustc execution, red-team, plugins)
 ```
