@@ -77,8 +77,9 @@ def proved_name(fn_name: str) -> str:
 class _MachineInts(Z3TypeRegistry):
     """`int` values as they exist in generated Rust. Every stored one is an i64, and no Vec whose elements need memory is longer than that."""
 
-    def type_bounds(self, val: z3.ExprRef, t: TypeNode, *, include_array_quantifier: bool = True, stored: bool = False) -> list[z3.BoolRef]:
-        bounds = super().type_bounds(val, t, include_array_quantifier=include_array_quantifier, stored=stored)
+    def type_bounds(self, val: z3.ExprRef, t: TypeNode, *, include_array_quantifier: bool = True, stored: bool = False,
+                    ranges: bool = True) -> list[z3.BoolRef]:
+        bounds = super().type_bounds(val, t, include_array_quantifier=include_array_quantifier, stored=stored, ranges=ranges)
         if not stored:
             return bounds
         if isinstance(t, PrimitiveType) and t.name == "int":

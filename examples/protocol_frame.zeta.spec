@@ -63,6 +63,13 @@ fn frame_priority(k: FrameKind) -> i64
     }
 ;
 
+spec fn sum_of(buf: Array<u32>, start: int, count: int) -> int
+    requires { 0 <= start; 0 <= count; start + count <= len(buf); }
+    decreases { count }
+{
+    if count == 0 { 0 } else { sum_of(buf, start, count - 1) + buf[start + count - 1] }
+}
+
 fn payload_checksum(buf: Array<u32>, payload_len: i64) -> i64
     requires {
         len(buf) >= 4;
@@ -71,9 +78,6 @@ fn payload_checksum(buf: Array<u32>, payload_len: i64) -> i64
         forall |k: int| (4 <= k && k < 4 + payload_len) ==> (buf[k] <= 255);
     }
     ensures {
-        0 <= result;
-        result <= payload_len * 255;
-        payload_len == 0 ==> result == 0;
-        payload_len > 0 ==> result >= (buf[4] as int);
+        result == sum_of(buf, 4, payload_len);
     }
 ;

@@ -530,7 +530,7 @@ def _add_people_parsers(sub: Any) -> None:
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="zeta",
-        description="Verifyier-zeta v0.3: formal verification CLI for Zeta (.zeta / .zeta.spec)",
+        description="Verifyier-zeta v0.4: formal verification CLI for Zeta (.zeta / .zeta.spec)",
     )
     parser.add_argument("--json", action="store_true", default=False, help="Emit structured JSON output")
 

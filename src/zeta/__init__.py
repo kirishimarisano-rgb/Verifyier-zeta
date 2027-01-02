@@ -1,4 +1,4 @@
-"""Verifyier-zeta: Mini Rust-like formal verification language and plugin bus (v0.3)."""
+"""Verifyier-zeta: Mini Rust-like formal verification language and plugin bus (v0.4)."""
 
 import sys
 

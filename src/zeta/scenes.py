@@ -47,6 +47,7 @@ from zeta.ast_nodes import (
     StructDecl,
     StructType,
     TypeNode,
+    calls_itself,
     is_bool_type,
     is_int_type,
     type_to_str,
@@ -63,7 +64,7 @@ from zeta.mutate import Mutant, amount_mutants, edge_mutants, edit_mutants, exce
 from zeta.plugins import Budget
 from zeta.scales import Scales
 from zeta.typecheck import typecheck_program
-from zeta.verifier import Z3TypeRegistry
+from zeta.verifier import Verifier, Z3TypeRegistry, same_by_induction
 
 MAX_OPTIONS = 4
 _MANY = 16  # items of an array that nobody wants to choose one by one
@@ -536,6 +537,8 @@ class Explorer:
         self.structs, self.enums = self.checker.structs, self.checker.enums
         self.kinds = Kinds(self.structs, self.enums)
         self.reg = Z3TypeRegistry.of(self.checker)
+        self._recursions: dict[tuple[int, ...], tuple[Optional[bool], list[SpecFnDecl]]] = {}
+        self._compared: set[tuple[int, ...]] = set()  # definitions that _recognize() has looked at; _recursions keeps the objects
         self.models = {fn.name: ContractModel(fn, self.checker, self.reg) for fn in self.checker.fns.values()}
         self.contract = Contract(items)
         self.questions: list[Question] = []
@@ -933,7 +936,9 @@ class Explorer:
         """The near miss over the same symbolic inputs."""
         items = list(items)
         fn = next(it for it in items if isinstance(it, FnDecl) and it.name == model.fn.name)
-        return ContractModel(fn, SimpleNamespace(spec_fns={it.name: it for it in items if isinstance(it, SpecFnDecl)}), self.reg, beside=model)  # type: ignore[arg-type]
+        spec_fns = {it.name: it for it in items if isinstance(it, SpecFnDecl)}
+        self._recognize(spec_fns)
+        return ContractModel(fn, SimpleNamespace(spec_fns=spec_fns), self.reg, beside=model)  # type: ignore[arg-type]
 
     def add(self, question: Question, answer: Answer) -> int:
         self.questions.append(question)
@@ -1262,6 +1267,10 @@ class Explorer:
         the solver cannot tell."""
         result: Optional[bool] = False
         for twin in twins.values():
+            if (broken_recursion := self._never_ends(twin)) is not False:
+                if broken_recursion:
+                    return True
+                result = None
             post = twin.after
             for clauses, env, variables, known in (
                     (twin.fn.requires, twin.inputs, twin.typed(twin.inputs), []),
@@ -1279,6 +1288,40 @@ class Explorer:
                         return True
                     result = result if found == z3.unsat else None
         return result
+
+    def _never_ends(self, twin: ContractModel) -> Optional[bool]:
+        """Is there a recursive spec fn in the near miss whose body has no value, or that calls itself without getting nearer to
+        an end? Other spec fns are looked at where they are called."""
+        answers = [self._broken_recursion(fn, twin.spec_fns) for fn in twin.spec_fns.values()]
+        return True if True in answers else None if None in answers else False
+
+    def _broken_recursion(self, fn: SpecFnDecl, spec_fns: dict[str, SpecFnDecl]) -> Optional[bool]:
+        """False if it has a value wherever it may be called. The recursive spec fns of the contract itself are not the question."""
+        if not calls_itself(fn):
+            return False
+        meaning, objects = self.reg.meaning_of(fn, spec_fns)
+        key = (*meaning, *map(id, fn.requires))
+        if key not in self._recursions:
+            prover = Verifier(Program([]), timeout_ms=1000)
+            prover.load(SimpleNamespace(structs=self.structs, enums=self.enums, spec_fns=spec_fns, fns={}), self.reg)  # type: ignore[arg-type]
+            rules = [failure.rule for failure in prover.verify_spec_fn(fn).failures]
+            self._recursions[key] = (None if rules and all(r.endswith("_unknown") for r in rules) else bool(rules)), objects
+        return self._recursions[key][0]
+
+    def _recognize(self, spec_fns: dict[str, SpecFnDecl]) -> None:
+        """Z3 cannot see that two recursive definitions have the same values. If induction can, they get the same name."""
+        ours = self.checker.spec_fns
+        for name, fn in spec_fns.items():
+            own = ours.get(name)
+            if own is None or not calls_itself(own) or not calls_itself(fn) or len(own.requires) != len(fn.requires) or own.decreases is not fn.decreases:
+                continue
+            meaning, _ = self.reg.meaning_of(fn, spec_fns)
+            if meaning == self.reg.meaning_of(own, ours)[0] or meaning in self._compared or any(a is not b for a, b in zip(own.requires, fn.requires)):
+                continue
+            self._compared.add(meaning)
+            like = self.reg.recursion(own, ours)
+            if like is not None and self._broken_recursion(own, ours) is False and same_by_induction(own, fn, ours, spec_fns, self.reg, 500):
+                self.reg.adopt(fn, spec_fns, like)
 
     def _widen(self, relevant: list[int], model: ContractModel, twin: ContractModel, other: Contract) -> Optional[int]:
         """One more outcome in a situation that is already part of the review is easier to judge than a new situation."""

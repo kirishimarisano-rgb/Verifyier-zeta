@@ -371,6 +371,7 @@ class SpecFnDecl(Item):
     ensures: list[Expr]
     body: Expr
     span: Span
+    decreases: Optional[Expr] = None  # a spec fn that calls itself has one
 
 
 @dataclass
@@ -411,3 +412,20 @@ def syntax_nodes(roots: list[Any]) -> Iterator[Any]:
 
 def expressions_in(roots: list[Any]) -> Iterator[Expr]:
     return (n for n in syntax_nodes(roots) if isinstance(n, Expr))
+
+
+def spec_calls(roots: list[Any], spec_fns: dict[str, SpecFnDecl]) -> set[str]:
+    """The spec fns that are needed to know what these expressions mean, also those that are only called by others."""
+    found: set[str] = set()
+    todo = [roots]
+    while todo:
+        for e in expressions_in(todo.pop()):
+            if isinstance(e, CallExpr) and e.callee in spec_fns and e.callee not in found:
+                found.add(e.callee)
+                fn = spec_fns[e.callee]
+                todo.append([fn.body, fn.requires, fn.ensures, fn.decreases])
+    return found
+
+
+def calls_itself(fn: SpecFnDecl) -> bool:
+    return any(isinstance(e, CallExpr) and e.callee == fn.name for e in expressions_in([fn.body]))

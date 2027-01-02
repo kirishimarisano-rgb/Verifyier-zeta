@@ -14,9 +14,10 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass
-from typing import Callable, Iterable, Iterator, Optional
+from typing import Callable, Iterable, Iterator, Optional, Sequence
 
 MAX_TEXT = 20_000_000
+UNFOLDED = 3  # how often the meaning of a recursive function is written out around the values that a question is about
 
 BOOL, INT = "Bool", "Int"
 Sort = tuple[str, ...]  # ("Int",) is an integer, ("Int", "Bool") a function from integers to truth values
@@ -72,12 +73,23 @@ class Range:
 FREE = Range()
 
 
+@dataclass
+class Meaning:
+    """A function that is defined in terms of itself: for all `places`, its value is `body(places)`.
+
+    Whoever makes one has to see to it that such a function exists, see Recursion in wp.py."""
+
+    body: Callable[[tuple[Term, ...]], Term]
+    same_as: Callable[[tuple[Term, ...], str, tuple[Term, ...]], Optional[Term]]  # places, another function and its places: why the values are equal
+
+
 class Terms:
     def __init__(self) -> None:
         self._known: dict[tuple[object, ...], Term] = {}
         self._applied: dict[tuple[int, int], Term] = {}
         self._fresh = 0
         self.ranges: dict[str, Range] = {}
+        self.meanings: dict[str, Meaning] = {}  # of variables with a function sort
         self.true = self._make("true", (), None, (BOOL,))
         self.false = self._make("false", (), None, (BOOL,))
 
@@ -271,6 +283,15 @@ class Terms:
         return value
 
 
+def spine(t: Term) -> tuple[Term, tuple[Term, ...]]:
+    """The function and the places that it is applied to."""
+    places = []
+    while t.op == "apply":
+        places.append(t.args[1])
+        t = t.args[0]
+    return t, tuple(reversed(places))
+
+
 def walk(roots: Iterable[Term]) -> Iterator[Term]:
     """Every node once, arguments first."""
     seen: set[int] = set()
@@ -329,14 +350,14 @@ def assumed(terms: Terms, fact: Term) -> Iterator[Term]:
         elif f.op == "not" and f.args[0].op == "=>":
             stack += [terms.not_(f.args[0].args[1]), f.args[0].args[0]]
         elif f.op == "exists":
-            stack.append(_named(terms, f))
+            stack.append(named(terms, f))
         elif f.op == "not" and f.args[0].op == "forall":
-            stack.append(terms.not_(_named(terms, f.args[0])))
+            stack.append(terms.not_(named(terms, f.args[0])))
         elif f is not terms.true:
             yield f
 
 
-def _named(terms: Terms, quantifier: Term) -> Term:
+def named(terms: Terms, quantifier: Term) -> Term:
     return replace(terms, quantifier.args[0], {v.number: terms.fresh("any", v.sort) for v in quantifier.args[1:]})
 
 
@@ -350,7 +371,7 @@ def goals(terms: Terms, claim: Term) -> Iterator[tuple[list[Term], Term]]:
         elif goal.op == "=>":
             stack.append(([*given, goal.args[0]], goal.args[1]))
         elif goal.op == "forall":
-            stack.append((given, _named(terms, goal)))
+            stack.append((given, named(terms, goal)))
         elif goal is not terms.true:
             yield given, goal
 
@@ -367,13 +388,46 @@ class Question:
 
     def __init__(self, terms: Terms, facts: Iterable[Term]) -> None:
         self.terms = terms
-        unique: dict[int, Term] = {}
-        for fact in facts:
-            for part in assumed(terms, fact):
-                unique.setdefault(part.number, part)
-        self.facts = list(unique.values())
+        self.recursive: dict[str, Term] = {}  # the functions with a meaning that occur here
+        self._unique: dict[int, Term] = {}
+        self._values: dict[int, Term] = {}
+        self._learn(facts)
+        seen: dict[int, tuple[str, tuple[Term, ...]]] = {}
+        for _ in range(UNFOLDED):
+            self._learn([fact for t in list(walk(self._unique.values())) if t.number not in seen for fact in self._unfolded(t, seen)])
+        self.facts = list(self._unique.values())
         self.nodes = list(walk(self.facts))
-        self.quantified = any(t.op in ("forall", "exists") for t in self.nodes)
+        for t in self.nodes:
+            if t.op == "var" and t.data in terms.meanings:
+                self.recursive[t.data] = t  # type: ignore[index]
+        self.quantified = bool(self.recursive) or any(t.op in ("forall", "exists") for t in self.nodes)
+
+    def _learn(self, facts: Iterable[Term]) -> None:
+        for fact in facts:
+            for part in assumed(self.terms, fact):
+                self._unique.setdefault(part.number, part)
+
+    def _unfolded(self, t: Term, seen: dict[int, tuple[str, tuple[Term, ...]]]) -> Iterator[Term]:
+        """What the meaning of a recursive function says about this value of it."""
+        if t.open or len(t.sort) > 1 or t.op not in ("var", "apply"):
+            return
+        function, places = spine(t)
+        if (meaning := self.terms.meanings.get(function.data)) is None:  # type: ignore[call-overload]
+            return
+        for number, (other, its) in seen.items():
+            if other != function.data and (reason := meaning.same_as(places, other, its)) is not None:
+                yield self.terms.implies(reason, self.terms.eq(t, self._values[number]))
+        seen[t.number] = function.data, places  # type: ignore[assignment]
+        self._values[t.number] = t
+        yield self.terms.eq(t, meaning.body(places))
+
+    def _definitions(self) -> Iterator[Term]:
+        for name, function in self.recursive.items():
+            places = [self.terms.binder(s) for s in function.sort[:-1]]
+            value = function
+            for p in places:
+                value = self.terms.apply(value, p)
+            yield self.terms.forall(places, self.terms.eq(value, self.terms.meanings[name].body(tuple(places))))
 
     def scripts(self) -> list[str]:
         """The last text says everything. The ones before it leave something out, so only `unsat` counts for them."""
@@ -388,10 +442,7 @@ class Question:
     def _ranges(self, everywhere: bool) -> Iterator[Term]:
         terms, functions = self.terms, {}
         for t in self.nodes:
-            f, places = t, []
-            while f.op == "apply":
-                places.insert(0, f.args[1])
-                f = f.args[0]
+            f, places = spine(t)
             if f.op != "var" or len(t.sort) > 1:
                 if f.op == "var" and t.op == "var":
                     functions[f.number] = f
@@ -407,7 +458,7 @@ class Question:
                     value = terms.apply(value, p)
                 yield terms.forall(places, self._in_range(value, limits, places))
 
-    def _in_range(self, value: Term, limits: Range, places: list[Term]) -> Term:
+    def _in_range(self, value: Term, limits: Range, places: Sequence[Term]) -> Term:
         terms = self.terms
         if limits.key is not None:
             return terms.implies(value, terms.within(places[-1], limits.key))
@@ -431,7 +482,7 @@ class Question:
 
     def _text(self, exact_division: bool, everywhere: bool) -> str:
         facts = {f.number: f for f in self.facts}
-        extra = [*self._ranges(everywhere), *(() if exact_division else self._division_facts())]
+        extra = [*self._ranges(everywhere), *(() if exact_division else self._division_facts()), *(self._definitions() if everywhere else ())]
         for fact in extra:
             for part in assumed(self.terms, fact):
                 facts.setdefault(part.number, part)

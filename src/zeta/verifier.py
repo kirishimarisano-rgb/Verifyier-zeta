@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import itertools
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Optional
 
 import z3
@@ -48,7 +49,9 @@ from zeta.ast_nodes import (
     UnaryOp,
     VarExpr,
     WhileStmt,
+    calls_itself,
     is_fixed_int_type,
+    spec_calls,
     type_to_str,
 )
 from zeta.typecheck import TypeChecker, TypeCheckError, typecheck_program
@@ -167,6 +170,24 @@ class MapSortInfo:
 _REG_COUNTER = 0
 
 
+@dataclass
+class Recursion:
+    """What a spec fn that calls itself means to Z3: value(args) = the body, where the value of an inner call is taken from
+    `value` if `decreases` went down and was not negative, and from `other`, about which nothing is known, if not.
+
+    So there is a function with this meaning whatever the body says, and no definition can contradict itself. That each inner
+    call does go down is proved for the spec fn on its own, and then `value` is what the source says."""
+
+    name: str
+    value: z3.FuncDeclRef
+    other: z3.FuncDeclRef
+    inputs: list[z3.ExprRef]
+    measure: z3.ExprRef  # of the inputs
+    body: z3.ExprRef  # of the inputs
+
+_RECURSIONS = itertools.count(1)  # Z3 knows recursive functions by name, in all solvers
+
+
 class Z3TypeRegistry:
     """Builds and caches Z3 sorts for Zeta primitives, Array<T>, Map<K, V>, enums, and structs.
 
@@ -176,6 +197,8 @@ class Z3TypeRegistry:
 
     def __init__(self, structs: dict[str, StructDecl], enums: Optional[dict[str, EnumDecl]] = None, compares_arrays: bool = True) -> None:
         self.compares_arrays = compares_arrays
+        self._recursions: dict[tuple[int, ...], tuple[Optional[Recursion], list[SpecFnDecl]]] = {}
+        self.inside: Optional[Recursion] = None  # the spec fn whose body is being read, if it calls itself
         global _REG_COUNTER
         _REG_COUNTER += 1
         self._reg_id = _REG_COUNTER
@@ -222,6 +245,50 @@ class Z3TypeRegistry:
         info = EnumSortInfo(decl=decl, sort=sort, ctors=ctors)
         self._enum_sorts[name] = info
         return info
+
+    def meaning_of(self, fn: SpecFnDecl, spec_fns: dict[str, SpecFnDecl]) -> tuple[tuple[int, ...], list[SpecFnDecl]]:
+        """What decides the value of a recursive spec fn: its body, its measure and its helpers, but not its `requires`. And the
+        objects behind these ids, which have to be kept."""
+        helpers = [fn, *(spec_fns[name] for name in sorted(spec_calls([fn.body, fn.decreases], spec_fns) - {fn.name}))]
+        return (id(fn.body), id(fn.decreases), *map(id, helpers[1:])), helpers
+
+    def recursion(self, fn: SpecFnDecl, spec_fns: dict[str, SpecFnDecl]) -> Optional[Recursion]:
+        """None if `fn` does not call itself."""
+        if fn.decreases is None:
+            return None
+        key, helpers = self.meaning_of(fn, spec_fns)
+        if key not in self._recursions:
+            self._recursions[key] = (self._define(fn, spec_fns, key) if calls_itself(fn) else None), helpers
+        return self._recursions[key][0]
+
+    def adopt(self, fn: SpecFnDecl, spec_fns: dict[str, SpecFnDecl], like: Recursion) -> None:
+        """From now on `fn` means `like`. Only for a spec fn that was proved to have the same values, see same_by_induction()."""
+        key, helpers = self.meaning_of(fn, spec_fns)
+        self._recursions[key] = like, helpers
+
+    def recursions(self) -> list[Recursion]:
+        return [r for r, _ in self._recursions.values() if r is not None]
+
+    def _define(self, fn: SpecFnDecl, spec_fns: dict[str, SpecFnDecl], key: tuple[int, ...]) -> Recursion:
+        assert fn.decreases is not None
+        inputs = [self.fresh_const(self.fresh_name(p.name), p.type_ann) for p in fn.params]
+        name, sorts = f"{fn.name}!{next(_RECURSIONS)}", [*(x.sort() for x in inputs), self.z3_sort(fn.return_type)]
+        env, types = {p.name: x for p, x in zip(fn.params, inputs)}, {p.name: p.type_ann for p in fn.params}
+        measure = eval_spec_expr(fn.decreases, env, env, types, self, spec_fns)
+        found = Recursion(fn.name, z3.RecFunction(name, *sorts), z3.Function(f"{name}!other", *sorts), inputs, measure, measure)
+        self._recursions[key] = found, [fn]
+        found.body = self.read_body(fn, spec_fns, found)
+        z3.RecAddDefinition(found.value, inputs, found.body)
+        return found
+
+    def read_body(self, fn: SpecFnDecl, spec_fns: dict[str, SpecFnDecl], inner: Recursion) -> z3.ExprRef:
+        """The body for `inner.inputs`, where the values of inner calls come from `inner`."""
+        env, types = {p.name: x for p, x in zip(fn.params, inner.inputs)}, {p.name: p.type_ann for p in fn.params}
+        outside, self.inside = self.inside, inner
+        try:
+            return eval_spec_expr(fn.body, env, env, types, self, spec_fns)
+        finally:
+            self.inside = outside
 
     def map_of_sort(self, sort: z3.SortRef) -> Optional[MapSortInfo]:
         return next((info for info in self._map_sorts.values() if info.sort.eq(sort)), None)
@@ -296,10 +363,12 @@ class Z3TypeRegistry:
             return sinfo.ctor(*[self.default_value(f.type_ann) for f in sinfo.decl.fields])
         raise TypeError(f"Unsupported type for default value: {t!r}")
 
-    def type_bounds(self, val: z3.ExprRef, t: TypeNode, *, include_array_quantifier: bool = True, stored: bool = False) -> list[z3.BoolRef]:
-        """What the type says about a value. Without the quantified part this is less, so only `unsat` may be relied on."""
+    def type_bounds(self, val: z3.ExprRef, t: TypeNode, *, include_array_quantifier: bool = True, stored: bool = False,
+                    ranges: bool = True) -> list[z3.BoolRef]:
+        """What the type says about a value. Without the quantified part this is less, so only `unsat` may be relied on.
+        Without `ranges` it is what holds for every value a contract can write down: `[-1]` can be given to an `Array<u32>`."""
         bounds: list[z3.BoolRef] = []
-        if isinstance(t, PrimitiveType) and t.name in INT_BOUNDS:
+        if isinstance(t, PrimitiveType) and t.name in INT_BOUNDS and ranges:
             lo, hi = INT_BOUNDS[t.name]
             bounds = [val >= lo, val <= hi]
         elif isinstance(t, ArrayType):
@@ -307,14 +376,14 @@ class Z3TypeRegistry:
         elif isinstance(t, StructType) and t.name not in self.enums:
             sinfo = self.struct_sort_info(t.name)
             for f in sinfo.decl.fields:
-                bounds += self.type_bounds(sinfo.accessors[f.name](val), f.type_ann, include_array_quantifier=False, stored=stored)
-        return bounds + self._inner_bounds(val, t, [], [], stored) if include_array_quantifier else bounds
+                bounds += self.type_bounds(sinfo.accessors[f.name](val), f.type_ann, include_array_quantifier=False, stored=stored, ranges=ranges)
+        return bounds + self._inner_bounds(val, t, [], [], stored, ranges) if include_array_quantifier else bounds
 
-    def _inner_bounds(self, val: z3.ExprRef, t: TypeNode, places: list[z3.ExprRef], given: list[z3.BoolRef], stored: bool) -> list[z3.BoolRef]:
+    def _inner_bounds(self, val: z3.ExprRef, t: TypeNode, places: list[z3.ExprRef], given: list[z3.BoolRef], stored: bool, ranges: bool) -> list[z3.BoolRef]:
         """The same for everything inside arrays and maps, however deep. `places` leads to `val`, if all of `given` is true."""
         if isinstance(t, StructType) and t.name not in self.enums:
             sinfo = self.struct_sort_info(t.name)
-            return [b for f in sinfo.decl.fields for b in self._inner_bounds(sinfo.accessors[f.name](val), f.type_ann, places, given, stored)]
+            return [b for f in sinfo.decl.fields for b in self._inner_bounds(sinfo.accessors[f.name](val), f.type_ann, places, given, stored, ranges)]
         if not isinstance(t, (ArrayType, MapType)):
             return []
         found: list[z3.BoolRef] = []
@@ -335,9 +404,9 @@ class Z3TypeRegistry:
             minfo = self.map_sort_info(t)
             k = z3.Const(self.fresh_name("_mk"), minfo.key_sort)
             elem, seen, there, of = minfo.get(val, k), z3.Select(val, k), minfo.has(val, k), t.val
-            facts = self.type_bounds(k, t.key, include_array_quantifier=False, stored=stored)
-        everywhere(k, seen, there, facts + self.type_bounds(elem, of, include_array_quantifier=False, stored=stored))
-        return found + self._inner_bounds(elem, of, [*places, k], [*given, there], stored)
+            facts = self.type_bounds(k, t.key, include_array_quantifier=False, stored=stored, ranges=ranges)
+        everywhere(k, seen, there, facts + self.type_bounds(elem, of, include_array_quantifier=False, stored=stored, ranges=ranges))
+        return found + self._inner_bounds(elem, of, [*places, k], [*given, there], stored, ranges)
 
     @staticmethod
     def _int_or_text(value: z3.ExprRef) -> Any:
@@ -756,8 +825,21 @@ def eval_spec_expr(
             arg_vals = [evaluate(a, env, old_env, types, reg, spec_fns) for a in expr.args]
             s_env = {p.name: v for p, v in zip(sfn.params, arg_vals)}
             s_types = {p.name: p.type_ann for p in sfn.params}
+            recursion = reg.recursion(sfn, spec_fns)
+            if recursion is not None:
+                # The body is not read again here, so its proof has to cover these arguments.
+                checks.extend(b for p, v in zip(sfn.params, arg_vals) if isinstance(p.type_ann, PrimitiveType) for b in reg.type_bounds(v, p.type_ann))
             for req in sfn.requires:
                 checks.append(evaluate(req, s_env, s_env, s_types, reg, spec_fns))
+            if recursion is not None:
+                value = recursion.value(*arg_vals)
+                if reg.inside is not None and reg.inside.name == sfn.name:  # spec fns never call each other in a circle
+                    value = reg.inside.value(*arg_vals)
+                    measure = evaluate(sfn.decreases, s_env, s_env, s_types, reg, spec_fns)
+                    smaller = z3.simplify(z3.And(measure >= 0, measure < reg.inside.measure))
+                    checks.append(smaller)
+                    value = z3.If(smaller, value, reg.inside.other(*arg_vals))
+                return value
             return evaluate(sfn.body, s_env, s_env, s_types, reg, spec_fns)
         raise ValueError(f"Unsupported spec call: {expr.callee}")
     if isinstance(expr, QuantifierExpr):
@@ -1089,6 +1171,7 @@ class Verifier:
         types: dict[str, TypeNode] = {}
         path_conds: list[z3.BoolRef] = []
         tracked: dict[str, tuple[z3.ExprRef, TypeNode]] = {}
+        recursion = self.reg.recursion(fn, self.spec_fns) if isinstance(fn, SpecFnDecl) else None
 
         for p in fn.params:
             zv = self.reg.fresh_const(p.name, p.type_ann)
@@ -1097,9 +1180,11 @@ class Verifier:
             tracked[p.name] = (zv, p.type_ann)
             # Keep quantifier-free bounds in base path_conds; defer Array<T> quantified element bounds to Stage 2
             stored = isinstance(fn, FnDecl)
-            qf_b = self.reg.type_bounds(zv, p.type_ann, stored=stored, include_array_quantifier=False)
+            # Who calls a recursive spec fn proves the ranges of the numbers among its arguments, and nothing about those inside an array.
+            ranges = recursion is None or isinstance(p.type_ann, PrimitiveType)
+            qf_b = self.reg.type_bounds(zv, p.type_ann, stored=stored, include_array_quantifier=False, ranges=ranges)
             path_conds.extend(qf_b)
-            full_b = self.reg.type_bounds(zv, p.type_ann, stored=stored, include_array_quantifier=True)
+            full_b = self.reg.type_bounds(zv, p.type_ann, stored=stored, include_array_quantifier=True, ranges=ranges)
             if len(full_b) > len(qf_b):
                 self._array_elem_axioms.extend(full_b)
 
@@ -1133,7 +1218,12 @@ class Verifier:
             )
 
         if isinstance(fn, SpecFnDecl):
+            if fn.decreases is not None:
+                measure = self._spec(init_state, fn.decreases, env, env, types)
+            if recursion is not None:
+                self.reg.inside = replace(recursion, measure=measure)
             result = self._spec(init_state, fn.body, env, env, types)
+            self.reg.inside = None
             self._check_ensures(init_state, result, fn.span)
             end_states = []
         else:
@@ -1181,7 +1271,9 @@ class Verifier:
             self._add_obligation(
                 "spec_domain",
                 "Specification may be undefined (index out of bounds, zero divisor, cast out of range, "
-                "or unmet spec fn precondition)",
+                "or unmet spec fn precondition)" if self.reg.inside is None else
+                f"The body of '{self._current_fn.name}' may be undefined (index out of bounds, zero divisor, cast out of range, "
+                "unmet spec fn precondition, or a call of itself whose `decreases` is negative or does not go down)",
                 expr.span, z3.And(*checks), state, extra_conds=list(prior))
         return value
 
@@ -2042,6 +2134,29 @@ class Verifier:
             raise ValueError(f"Unsupported call in executable expression: {expr.callee}")
 
         raise TypeError(f"Unsupported executable expression: {expr!r}")
+
+
+def same_by_induction(one: SpecFnDecl, other: SpecFnDecl, beside_one: dict[str, SpecFnDecl], beside_other: dict[str, SpecFnDecl], reg: Z3TypeRegistry,
+                      timeout_ms: int) -> bool:
+    """Have two recursive spec fns with the same parameters, `requires` and `decreases` the same value wherever `requires` holds?
+
+    `one` has to be proved on its own before. Here the values of inner calls come from unknown functions, and the two bodies have to
+    agree whatever these are. So `other` is the body of `one` with the values of `other` inside. Every inner call of `one` is allowed
+    and has a smaller measure, where the values are the same by induction."""
+    assert one.decreases is not None
+    sorts = [*(reg.z3_sort(p.type_ann) for p in one.params), reg.z3_sort(one.return_type)]
+    inner, outer = (z3.Function(reg.fresh_name(f"{one.name}!{what}"), *sorts) for what in ("inner", "outer"))
+    inputs = {p.name: reg.fresh_const(reg.fresh_name(p.name), p.type_ann) for p in one.params}
+    types = {p.name: p.type_ann for p in one.params}
+    measure = eval_spec_expr(one.decreases, inputs, inputs, types, reg, beside_one)
+    shared = Recursion(one.name, inner, outer, list(inputs.values()), measure, measure)
+    solver = z3.Solver()
+    solver.set("timeout", timeout_ms)
+    for p in one.params:
+        solver.add(*reg.type_bounds(inputs[p.name], p.type_ann, ranges=isinstance(p.type_ann, PrimitiveType)))
+    solver.add(*[eval_spec_expr(r, inputs, inputs, types, reg, beside_one) for r in one.requires])
+    solver.add(reg.read_body(one, beside_one, shared) != reg.read_body(other, beside_other, shared))
+    return solver.check() == z3.unsat
 
 
 def verify_program(program: Program, timeout_ms: int = 5000) -> VerificationReport:

@@ -287,6 +287,8 @@ def check_forbidden(program: Program) -> list[AnticheatViolation]:
                 walk_expr(r)
             for e in item.ensures:
                 walk_expr(e)
+            if item.decreases is not None:
+                walk_expr(item.decreases)
             walk_expr(item.body)
         elif isinstance(item, FnDecl):
             check_name(item.name, item.span.line, item.span.col, "fn declaration")
@@ -403,7 +405,7 @@ def _canon_struct(s: StructDecl) -> dict[str, Any]:
 
 
 def _canon_spec_fn(sfn: SpecFnDecl) -> dict[str, Any]:
-    return {
+    out: dict[str, Any] = {
         "node": "SpecFnDecl",
         "name": sfn.name,
         "params": [_canon_param(p) for p in sfn.params],
@@ -412,6 +414,9 @@ def _canon_spec_fn(sfn: SpecFnDecl) -> dict[str, Any]:
         "ensures": [_canon_expr(e) for e in sfn.ensures],
         "body": _canon_expr(sfn.body),
     }
+    if sfn.decreases is not None:
+        out["decreases"] = _canon_expr(sfn.decreases)
+    return out
 
 
 def _canon_enum(e: EnumDecl) -> dict[str, Any]:

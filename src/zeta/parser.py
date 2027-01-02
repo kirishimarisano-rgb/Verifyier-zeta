@@ -249,17 +249,25 @@ class Parser:
         self.expect("RPAREN")
         return params
 
-    def parse_contract_clauses(self) -> tuple[list[Expr], list[Expr]]:
+    def parse_contract_clauses(self, what: str) -> tuple[list[Expr], list[Expr], Optional[Expr]]:
         requires: list[Expr] = []
         ensures: list[Expr] = []
-        while self.peek().kind in ("REQUIRES", "ENSURES"):
+        decreases: Optional[Expr] = None
+        while self.peek().kind in ("REQUIRES", "ENSURES", "DECREASES"):
             kind = self.advance().kind
+            d_tok = self.peek()
             clauses = self.parse_expr_clause_block()
             if kind == "REQUIRES":
                 requires.extend(clauses)
-            else:
+            elif kind == "ENSURES":
                 ensures.extend(clauses)
-        return requires, ensures
+            else:
+                if len(clauses) != 1:
+                    raise ParseError(f"{what} decreases block must contain exactly one expression", d_tok.line, d_tok.col)
+                if decreases is not None:
+                    raise ParseError(f"duplicate decreases clause on {what}", d_tok.line, d_tok.col)
+                decreases = clauses[0]
+        return requires, ensures, decreases
 
     def parse_expr_clause_block(self) -> list[Expr]:
         self.expect("LBRACE")
@@ -285,7 +293,7 @@ class Parser:
         params = self.parse_params()
         self.expect("ARROW", "spec fn must declare a return type with '->'")
         ret_type = self.parse_type()
-        requires, ensures = self.parse_contract_clauses()
+        requires, ensures, decreases = self.parse_contract_clauses("spec fn")
         self.expect("LBRACE")
         if self.match("RETURN"):
             body = self.parse_expr()
@@ -302,6 +310,7 @@ class Parser:
             ensures=ensures,
             body=body,
             span=kw.span,
+            decreases=decreases,
         )
 
     def parse_fn_decl(self) -> FnDecl:
@@ -315,23 +324,7 @@ class Parser:
             ret_type = self.parse_type()
         else:
             ret_type = PrimitiveType("void", kw.span)
-        requires: list[Expr] = []
-        ensures: list[Expr] = []
-        decreases: Optional[Expr] = None
-        while self.peek().kind in ("REQUIRES", "ENSURES", "DECREASES"):
-            kind = self.advance().kind
-            d_tok = self.peek()
-            clauses = self.parse_expr_clause_block()
-            if kind == "REQUIRES":
-                requires.extend(clauses)
-            elif kind == "ENSURES":
-                ensures.extend(clauses)
-            else:
-                if len(clauses) != 1:
-                    raise ParseError("fn decreases block must contain exactly one expression", d_tok.line, d_tok.col)
-                if decreases is not None:
-                    raise ParseError("duplicate decreases clause on fn", d_tok.line, d_tok.col)
-                decreases = clauses[0]
+        requires, ensures, decreases = self.parse_contract_clauses("fn")
         if self.match("SEMI"):
             body: Optional[list[Stmt]] = None
         else:

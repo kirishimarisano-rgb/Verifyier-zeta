@@ -64,11 +64,12 @@ from zeta.ast_nodes import (
     UnaryOp,
     VarExpr,
     WhileStmt,
+    calls_itself,
     expressions_in,
     is_fixed_int_type,
     type_to_str,
 )
-from zeta.logic import BOOL, INT, NotExpressible, Query, Question, Range, Sort, Term, Terms, digest, goals
+from zeta.logic import BOOL, INT, Meaning, NotExpressible, Query, Question, Range, Sort, Term, Terms, digest, goals, named
 from zeta.proof_checker import CheckerProblem, ProofChecker
 from zeta.typecheck import TypeCheckError, typecheck_program
 
@@ -103,13 +104,13 @@ class Layout:
     """Scalars have one part. Struct: the parts of its fields. Array: length, then the parts of an element, each as a
     function of the position. Map: "is this key there?", then the parts of a value, each as a function of the key."""
 
-    def __init__(self, structs: dict[str, Any], enums: dict[str, Any]) -> None:
-        self.structs, self.enums = structs, enums
+    def __init__(self, structs: dict[str, Any], enums: dict[str, Any], ranges: bool = True) -> None:
+        self.structs, self.enums, self.ranges = structs, enums, ranges
         self._parts: dict[str, tuple[Part, ...]] = {}
 
     def scalar_limits(self, t: TypeNode) -> Range:
         if isinstance(t, PrimitiveType) and t.name in INT_BOUNDS:
-            return Range(*INT_BOUNDS[t.name])
+            return Range(*INT_BOUNDS[t.name]) if self.ranges else Range()
         if isinstance(t, StructType) and t.name in self.enums:
             return Range(0, len(self.enums[t.name].variants) - 1)
         return Range()
@@ -167,6 +168,28 @@ def _listed(facts: Facts) -> list[Term]:
 
 
 @dataclass
+class Recursion:
+    """What a spec fn that calls itself means here, for one choice of the arrays and maps among its arguments. Those are handed
+    on as they are, so they belong to the name of the function, and it is a function of numbers and truth values.
+
+    An inner call only counts as `value` if the measure went down and was not negative. Otherwise it is `other`, about which
+    nothing is known. So a function with this meaning exists whatever the body says; see the class of this name in verifier.py."""
+
+    fn: SpecFnDecl
+    given: list[Value]  # the arguments of the first call
+    value: Term
+    other: Term
+
+    def scalars(self, args: list[Value]) -> list[Term]:
+        return [part for value in args for part in value if len(part.sort) == 1]
+
+    def arguments(self, places: tuple[Term, ...]) -> list[Value]:
+        """All arguments, if these are the scalars among them."""
+        rest = iter(places)
+        return [tuple(next(rest) if len(part.sort) == 1 else part for part in value) for value in self.given]
+
+
+@dataclass
 class Obligation:
     rule: str
     message: str
@@ -185,6 +208,9 @@ class WPGenerator:
         self._given: tuple[Term, ...] = ()
         self._effect: Optional[Expr] = None
         self._inlined: dict[tuple[Any, ...], tuple[Value, Term]] = {}
+        self._recursions: dict[tuple[Any, ...], Recursion] = {}
+        self._by_name: dict[object, Recursion] = {}
+        self._reading: Optional[tuple[Recursion, Term]] = None  # the recursive spec fn whose body is being read, and its measure
 
     def generate(self) -> list[Query]:
         if check_forbidden(self.program):
@@ -194,6 +220,7 @@ class WPGenerator:
         except TypeCheckError as exc:
             raise WPUnsupported(f"type check failed: {exc}") from exc
         self.layout = Layout(checker.structs, checker.enums)
+        self.loose = Layout(checker.structs, checker.enums, ranges=False)
         self.spec_fns, self.fns = checker.spec_fns, checker.fns
         self._cycle = self._cycles()
         for fn in self.fns.values():
@@ -243,11 +270,19 @@ class WPGenerator:
     def _questions(self, item: FnDecl | SpecFnDecl) -> list[Query]:
         self.obligations, self._facts, self._given = [], None, ()
         self._types: dict[str, TypeNode] = {p.name: p.type_ann for p in item.params}  # of what is in scope
-        inputs = {p.name: self._any(p.name, p.type_ann) for p in item.params}
+        recursive = isinstance(item, SpecFnDecl) and item.decreases is not None and calls_itself(item)
+        # Who calls a recursive spec fn proves the ranges of the numbers among its arguments, and nothing about those inside an array.
+        inputs = {p.name: self._any(p.name, p.type_ann, self.loose if recursive and not isinstance(p.type_ann, PrimitiveType) else self.layout)
+                  for p in item.params}
         self._claims("requires", item.requires, inputs, inputs, prove=False)
         requires = self._facts
         if isinstance(item, SpecFnDecl):
+            if item.decreases is not None:
+                (measure,), defined = self._spec(item.decreases, inputs, inputs)
+                self._prove("spec_domain", "decreases has a meaning", item.decreases.span, defined)
+                self._reading = (self._recursion(item, list(inputs.values())), measure) if recursive else None
             value, defined = self._spec(item.body, inputs, inputs)
+            self._reading = None
             self._prove("spec_domain", f"the body of spec fn '{item.name}' has a value", item.body.span, defined)
             self._claims("postcondition", item.ensures, {**inputs, "result": value}, inputs)
         else:
@@ -296,8 +331,8 @@ class WPGenerator:
 
     # -- values ------------------------------------------------------------
 
-    def _any(self, label: str, t: TypeNode) -> Value:
-        return tuple(self.terms.fresh(label, p.sort, p.limits) for p in self.layout.parts(t))
+    def _any(self, label: str, t: TypeNode, layout: Optional[Layout] = None) -> Value:
+        return tuple(self.terms.fresh(label, p.sort, p.limits) for p in (layout or self.layout).parts(t))
 
     def _default(self, t: TypeNode) -> Value:
         """Fills the places of an array or map that hold nothing. No rule ever looks at them."""
@@ -444,16 +479,73 @@ class WPGenerator:
         return (value,), t.forall(binders, t.implies(inside, defined))
 
     def _inline(self, fn: SpecFnDecl, args: list[Value]) -> tuple[Value, Term]:
+        if fn.decreases is not None and calls_itself(fn):
+            return self._recursive_call(fn, args)
         key = (fn.name, *(x.number for v in args for x in v))
         if key not in self._inlined:
             scope, t = dict(zip((p.name for p in fn.params), args)), self.terms
-            defined = t.true
-            for clause in fn.requires:
-                (truth,), ok = self._spec(clause, scope, scope)
-                defined = t.and_(defined, t.implies(defined, t.and_(ok, truth)))
+            defined = self._acceptable(fn, scope, t.true)
             value, ok = self._spec(fn.body, scope, scope)
             self._inlined[key] = value, t.and_(defined, t.implies(defined, ok))
         return self._inlined[key]
+
+    def _acceptable(self, fn: SpecFnDecl, scope: Env, defined: Term) -> Term:
+        t = self.terms
+        for clause in fn.requires:
+            (truth,), ok = self._spec(clause, scope, scope)
+            defined = t.and_(defined, t.implies(defined, t.and_(ok, truth)))
+        return defined
+
+    def _recursion(self, fn: SpecFnDecl, args: list[Value]) -> Recursion:
+        key = (fn.name, *(part.number for value in args for part in value if len(part.sort) > 1))
+        if key not in self._recursions:
+            [result] = self.layout.parts(fn.return_type)
+            sort = (*(part.sort[0] for value in args for part in value if len(part.sort) == 1), *result.sort)
+            found = self._recursions[key] = Recursion(fn, args, self.terms.fresh(fn.name, sort), self.terms.fresh(f"{fn.name} otherwise", sort))
+            self._by_name[found.value.data] = found
+
+            def same_as(places: tuple[Term, ...], other: str, its: tuple[Term, ...]) -> Optional[Term]:
+                return self._same_arguments(found, places, self._by_name[other], its)
+
+            self.terms.meanings[found.value.data] = Meaning(lambda places: self._body(found, places), same_as)  # type: ignore[index]
+        return self._recursions[key]
+
+    def _body(self, recursion: Recursion, places: tuple[Term, ...]) -> Term:
+        fn, outside = recursion.fn, self._reading
+        scope = dict(zip((p.name for p in fn.params), recursion.arguments(places)))
+        assert fn.decreases is not None
+        self._reading = recursion, self._spec(fn.decreases, scope, scope)[0][0]
+        (value,), _ = self._spec(fn.body, scope, scope)
+        self._reading = outside
+        return value
+
+    def _same_arguments(self, one: Recursion, places: tuple[Term, ...], other: Recursion, its: tuple[Term, ...]) -> Optional[Term]:
+        """A condition under which both calls have the same arguments, so that they have the same value.
+
+        `forall k. a[k] == b[k]` is there as `a[c] == b[c]` for a new name c. That may be used in this place, because if the two
+        differ anywhere, c can be such a position, and then nothing is said."""
+        if one.fn is not other.fn:
+            return None
+        t, found = self.terms, self.terms.true
+        for p, a, b in zip(one.fn.params, one.arguments(places), other.arguments(its)):
+            same = self._equal(a, b, p.type_ann)
+            for part in same.args if same.op == "and" else (same,):
+                found = t.and_(found, named(t, part) if part.op == "forall" else part)
+        return found
+
+    def _recursive_call(self, fn: SpecFnDecl, args: list[Value]) -> tuple[Value, Term]:
+        t, recursion, scope = self.terms, self._recursion(fn, args), dict(zip((p.name for p in fn.params), args))
+        numbers = (t.within(v[0], self.layout.scalar_limits(p.type_ann)) for p, v in zip(fn.params, args) if isinstance(p.type_ann, PrimitiveType) and v[0].sort == (INT,))
+        defined = self._acceptable(fn, scope, t.and_(*numbers))
+        value, other = recursion.value, recursion.other
+        for place in recursion.scalars(args):
+            value, other = t.apply(value, place), t.apply(other, place)
+        if self._reading is not None and self._reading[0] is recursion:
+            assert fn.decreases is not None
+            (measure,), ok = self._spec(fn.decreases, scope, scope)
+            smaller = t.and_(t.le(t.int(0), measure), t.lt(measure, self._reading[1]))
+            defined, value = t.and_(defined, t.implies(defined, t.and_(ok, smaller))), t.ite(smaller, value, other)
+        return (value,), defined
 
     # -- what contracts and programs have in common --------------------------
 

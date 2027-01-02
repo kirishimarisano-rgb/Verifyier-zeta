@@ -49,6 +49,7 @@ from zeta.ast_nodes import (
     UnaryOp,
     VarExpr,
     WhileStmt,
+    expressions_in,
     is_bool_type,
     is_fixed_int_type,
     is_int_type,
@@ -187,6 +188,7 @@ class TypeChecker:
                     f"spec fn '{sfn.name}' body has type {type_to_str(body_t)}, expected {type_to_str(sfn.return_type)}",
                     sfn.body.span,
                 )
+            self._check_measure(sfn, "spec fn", env)
             ens_env = dict(env)
             ens_env["result"] = VarBinding(sfn.return_type, mutable=False)
             for ens in sfn.ensures:
@@ -210,10 +212,7 @@ class TypeChecker:
                 et = self._check_expr(ens, ens_env, spec_ctx=True, allow_old=True, expected=PrimitiveType("bool", ens.span))
                 if et and not is_bool_type(et):
                     self.error(f"ensures clause must be bool, got {type_to_str(et)}", ens.span)
-            if fn.decreases is not None:
-                dt = self._check_expr(fn.decreases, env, spec_ctx=True, allow_old=False)
-                if dt and not is_int_type(dt):
-                    self.error(f"fn decreases expression must be an integer type, got {type_to_str(dt)}", fn.decreases.span)
+            self._check_measure(fn, "fn", env)
             if fn.body is not None:
                 body_env = dict(env)
                 guaranteed_return = self._check_block(fn.body, body_env)
@@ -291,56 +290,13 @@ class TypeChecker:
             dfs(sname, sdecl.span)
 
     def _check_spec_fn_cycles(self) -> None:
-        def collect_calls(expr: Expr, out: set[str]) -> None:
-            if isinstance(expr, CallExpr):
-                if expr.callee in self.spec_fns:
-                    out.add(expr.callee)
-                for a in expr.args:
-                    collect_calls(a, out)
-            elif isinstance(expr, BinOp):
-                collect_calls(expr.left, out)
-                collect_calls(expr.right, out)
-            elif isinstance(expr, UnaryOp):
-                collect_calls(expr.operand, out)
-            elif isinstance(expr, IndexExpr):
-                collect_calls(expr.target, out)
-                collect_calls(expr.index, out)
-            elif isinstance(expr, FieldExpr):
-                collect_calls(expr.target, out)
-            elif isinstance(expr, StructLit):
-                for _, v in expr.fields:
-                    collect_calls(v, out)
-            elif isinstance(expr, ArrayLit):
-                for e in expr.elements:
-                    collect_calls(e, out)
-            elif isinstance(expr, OldExpr):
-                collect_calls(expr.expr, out)
-            elif isinstance(expr, CastExpr):
-                collect_calls(expr.expr, out)
-            elif isinstance(expr, QuantifierExpr):
-                collect_calls(expr.body, out)
-            elif isinstance(expr, IfExpr):
-                collect_calls(expr.cond, out)
-                collect_calls(expr.then_expr, out)
-                collect_calls(expr.else_expr, out)
-            elif isinstance(expr, MatchExpr):
-                collect_calls(expr.scrutinee, out)
-                for arm in expr.arms:
-                    collect_calls(arm.body, out)
-            elif isinstance(expr, MapLit):
-                for k, v in expr.entries:
-                    collect_calls(k, out)
-                    collect_calls(v, out)
-
-        graph: dict[str, set[str]] = {}
+        """A spec fn may call itself, if it says what gets smaller each time. Other circles are not allowed."""
+        graph = {name: {e.callee for e in expressions_in([sfn.body, sfn.requires, sfn.ensures]) if isinstance(e, CallExpr) and e.callee in self.spec_fns}
+                 for name, sfn in self.spec_fns.items()}
         for name, sfn in self.spec_fns.items():
-            calls: set[str] = set()
-            collect_calls(sfn.body, calls)
-            for r in sfn.requires:
-                collect_calls(r, calls)
-            for e in sfn.ensures:
-                collect_calls(e, calls)
-            graph[name] = calls
+            if name in graph[name]:
+                graph[name].discard(name)
+                self._check_recursive_spec_fn(sfn)
 
         visiting: set[str] = set()
         visited: set[str] = set()
@@ -352,13 +308,45 @@ class TypeChecker:
             if name in visited:
                 return
             visiting.add(name)
-            for callee in graph.get(name, set()):
+            for callee in sorted(graph[name]):
                 dfs(callee)
             visiting.remove(name)
             visited.add(name)
 
         for name in self.spec_fns:
             dfs(name)
+
+    def _check_measure(self, fn: FnDecl | SpecFnDecl, what: str, env: dict[str, VarBinding]) -> None:
+        if fn.decreases is not None:
+            dt = self._check_expr(fn.decreases, env, spec_ctx=True, allow_old=False)
+            if dt and not is_int_type(dt):
+                self.error(f"{what} decreases expression must be an integer type, got {type_to_str(dt)}", fn.decreases.span)
+
+    def _check_recursive_spec_fn(self, sfn: SpecFnDecl) -> None:
+        name = sfn.name
+        if not sfn.params:
+            self.error(f"spec fn '{name}' calls itself and has no parameters, so nothing can get smaller", sfn.span)
+        if sfn.decreases is None:
+            self.error(f"Recursive spec fn cycle involving '{name}' is not allowed: '{name}' calls itself and has no `decreases`", sfn.span)
+            return
+        if sfn.ensures:
+            self.error(f"spec fn '{name}' calls itself, so it cannot have `ensures`", sfn.ensures[0].span)
+        for e in expressions_in([sfn.requires, sfn.ensures, sfn.decreases]):
+            if isinstance(e, CallExpr) and e.callee == name:
+                self.error(f"Recursive spec fn cycle involving '{name}' is not allowed: only the body may call '{name}' again", e.span)
+        if not (is_int_type(sfn.return_type) or is_bool_type(sfn.return_type) or isinstance(sfn.return_type, StructType) and sfn.return_type.name in self.enums):
+            self.error(f"spec fn '{name}' calls itself, so it must return a number, a bool or an enum, not {type_to_str(sfn.return_type)}", sfn.span)
+        for e in expressions_in([sfn.body]):
+            if isinstance(e, CallExpr) and e.callee == name and len(e.args) == len(sfn.params):
+                for arg, p in zip(e.args, sfn.params):
+                    if self._holds_many(p.type_ann) and not (isinstance(arg, VarExpr) and arg.name == p.name):
+                        self.error(f"'{name}' must hand on '{p.name}' as it is when it calls itself", arg.span)
+
+    def _holds_many(self, t: TypeNode) -> bool:
+        """Is there an array or a map in values of this type?"""
+        if isinstance(t, StructType) and t.name in self.structs:
+            return any(self._holds_many(f.type_ann) for f in self.structs[t.name].fields)
+        return isinstance(t, (ArrayType, MapType))
 
     def _type_assignable(self, actual: TypeNode, expected: TypeNode, spec_ctx: bool) -> bool:
         if types_equal(actual, expected):

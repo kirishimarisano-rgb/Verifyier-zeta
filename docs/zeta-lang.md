@@ -122,7 +122,7 @@ fn truncation() ensures {
 - 有回傳值的函式，每條路徑都必須 `return`。
 - 參數與 `let mut` 變數不能被遮蔽。
 - 賦值、`let`、傳值參數與回傳都是**複製**，兩個變數不會共用同一個陣列。
-- 遞迴的 `fn` 要用 `decreases` 證明它會結束，見第 20 節。不支援遞迴的 `spec fn` 或 `struct`。
+- 遞迴的 `fn` 與 `spec fn` 要用 `decreases` 證明它會結束，見第 20 節。不支援遞迴的 `struct`。
 
 ## 6. `mut` 參數與呼叫位置
 
@@ -311,7 +311,7 @@ fn clear(mut a: Array<i64>)
 
 ## 11. 大小限制
 
-運算式巢狀 128 層、區塊巢狀 64 層、`else if` 256 段；超過會得到明確的語法錯誤。單一函式的執行路徑超過 64 條後會自動合併，結果不變，但反例可能較少細節。陣列的 `==` 是保守比較：證明相等時一定相等，但逐元素相同的兩個陣列不一定能直接證出 `==`，此時改用長度加 `forall`。
+運算式巢狀 128 層、區塊巢狀 64 層、`else if` 256 段；超過會得到明確的語法錯誤。單一函式的執行路徑超過 64 條後會自動合併，結果不變，但反例可能較少細節。兩個陣列 `==`，就是長度相同，而且每個位置的值都相同。
 
 ## 12. 呼叫產生的程式
 
@@ -756,6 +756,49 @@ fn forever(n: u32) -> u32 ensures { result == 0; } decreases { n } { return fore
 ```
 
 證明保證會結束，不保證堆疊夠深。產生的程式真的會一層一層呼叫，很深的遞迴要改寫成迴圈。
+
+### 遞迴的 `spec fn`：合約裡的「總和」
+
+「全部加起來」這種話，要用會呼叫自己的 `spec fn` 才說得清楚。它同樣要寫 `decreases`：
+
+```zeta
+spec fn sum_of(a: Array<u32>, count: int) -> int
+    requires { 0 <= count; count <= len(a); }
+    decreases { count }
+{
+    if count == 0 { 0 } else { sum_of(a, count - 1) + a[count - 1] }
+}
+
+fn total(a: Array<u32>, n: i64) -> i64
+    requires { n == len(a); n <= 1_000_000; }
+    ensures { result == sum_of(a, n); }
+{
+    let mut i: i64 = 0;
+    let mut sum: i64 = 0;
+    while i < n
+        invariant { 0 <= i && i <= n; }
+        invariant { 0 <= sum && sum <= i * 4_294_967_295; }
+        invariant { sum == sum_of(a, i); }
+        decreases { n - i }
+    {
+        sum = sum + (a[i] as i64);
+        i = i + 1;
+    }
+    return sum;
+}
+```
+
+- 每次呼叫自己時，`decreases` 要變小而且不是負數，`requires` 也要成立。迴圈不變量照著同一個方向寫（上例都是從左邊加起），證明就只需要展開一步。
+- 就算定義寫錯，它也不會自相矛盾而讓別的東西「被證明」：沒有變小的那次呼叫，值當作未知，而且這個 `spec fn` 自己不會通過。
+- 回傳值只能是數字、`bool` 或 `enum`。陣列與 `Map` 參數（或含有它們的 struct）必須原封不動往下傳。不能寫 `ensures`，不能和別的 `spec fn` 繞成一圈。
+- 參數型別是 `u32` 這類時，呼叫的人要證明數字放得下。陣列裡面的數字沒有這項保證，需要就寫進 `requires`。
+- 「每個數都不是負的，所以總和不是負的」需要歸納法，求解器不會自己想到。把它寫成另一條 `ensures`，程式可以靠迴圈不變量證明；但人工審計會找不到問題來檢查這一條，`zeta review ask` 會說審計無法完整。已經有 `result == sum_of(…)` 時就不要再寫。
+- 用在 `requires` 時，`checked_` 函式在執行期最多呼叫 250 層，超過就拒絕這筆輸入。
+
+```zeta-reject
+spec fn endless(n: int) -> int decreases { n } { endless(n) + 1 }
+fn f(n: int) -> int ensures { result == endless(n); } { return n; }
+```
 
 ## 21. 第二套證明：`wp-cross-check`
 

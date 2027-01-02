@@ -19,7 +19,7 @@ from typing import Any, Iterable, Mapping, Optional
 
 import z3
 
-from zeta.ast_nodes import INT_BOUNDS, ArrayType, CallExpr, Expr, FnDecl, MapType, PrimitiveType, SpecFnDecl, StructDecl, StructType, TypeNode, type_to_str
+from zeta.ast_nodes import INT_BOUNDS, ArrayType, Expr, FnDecl, MapType, PrimitiveType, SpecFnDecl, StructDecl, StructType, TypeNode, spec_calls, type_to_str
 from zeta.auditor import MAX_CONCRETE_ARRAY, _blank, _has_array as has_items, _symbolic
 from zeta.cases import MISSING, GoldenCase
 from zeta.instances import _parts, limit_work
@@ -218,22 +218,6 @@ class Leaf:
 Outcome = dict[str, z3.ExprRef]  # `result` and the state of each `mut` parameter after the call
 
 
-def _called(expr: Expr, spec_fns: dict[str, SpecFnDecl]) -> set[str]:
-    """The spec fns that are needed to know what this expression means, also those that are only called by others."""
-    found: set[str] = set()
-    todo: list[Any] = [expr]
-    while todo:
-        node = todo.pop()
-        if isinstance(node, (list, tuple)):
-            todo += node
-        elif isinstance(node, (Expr, SpecFnDecl)):
-            if isinstance(node, CallExpr) and node.callee in spec_fns and node.callee not in found:
-                found.add(node.callee)
-                todo.append(spec_fns[node.callee])
-            todo += vars(node).values()
-    return found
-
-
 class ContractModel:
     """The contract of one fn over symbolic inputs. A changed version of it can be put `beside` it, over the same inputs."""
 
@@ -256,7 +240,7 @@ class ContractModel:
         if checks is not None:
             return self._translated(expr, env, old, checks)
         if id(expr) not in self._helpers:
-            self._helpers[id(expr)] = expr, tuple(sorted(id(self.spec_fns[name]) for name in _called(expr, self.spec_fns)))
+            self._helpers[id(expr)] = expr, tuple(sorted(id(self.spec_fns[name]) for name in spec_calls([expr], self.spec_fns)))
         key = (id(expr), self._helpers[id(expr)][1], *((name, term.get_id()) for scope in (env, old) for name, term in scope.items()), len(old))
         if key not in self._known:
             self._known[key] = self._translated(expr, env, old, None), (expr, self.spec_fns, list(env.values()), list(old.values()))

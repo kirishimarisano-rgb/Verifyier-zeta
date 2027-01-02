@@ -48,6 +48,7 @@ from zeta.ast_nodes import (
     TypeNode,
     UnaryOp,
     VarExpr,
+    calls_itself,
     is_bool_type,
     type_to_str,
 )
@@ -56,6 +57,7 @@ from zeta.plugins import Finding, PluginContext, PluginOutput
 from zeta.pretty import format_expr
 
 MAX_GUARD_STEPS = 50_000_000
+MAX_GUARD_DEPTH = 250  # calls of a recursive spec fn inside each other, so that a guard never runs out of stack
 _I128_MAX = 2**127 - 1
 
 
@@ -340,6 +342,12 @@ def _zeta_guard_near(steps, points, maps, low, high):
     return _zeta_guard_each(steps, [v for v in found if (low is None or low <= v) and (high is None or v <= high)])
 
 
+def _zeta_guard_enter(steps, depth):
+    steps[0] -= 1
+    if steps[0] < 0 or depth > @DEPTH@:
+        _zeta_guard_undefined("too many cases to check at run time")
+
+
 def _zeta_guard_mismatch(name):
     _zeta_guard_undefined("parameter '" + name + "' does not have its declared type")
 
@@ -415,10 +423,16 @@ def _zeta_guard_mut(name, value, shape, seen):
 '''
 
 
+def _depth(callee: SpecFnDecl, emitting: str, number: str = "") -> list[str]:
+    """What a recursive spec fn is told about how deep it is."""
+    return ([f"_zeta_depth + 1{number}"] if callee.name == emitting else [f"0{number}"]) if calls_itself(callee) else []
+
+
 class _PythonGuard:
     def __init__(self, program: Program, spec_fns: dict[str, SpecFnDecl]) -> None:
         self.gen = PythonCodegen(program, "", "")
         self.spec_fns = spec_fns
+        self.emitting = ""  # the spec fn that is being written
         self.needed: dict[str, None] = {}
 
     def shape(self, t: TypeNode) -> str:
@@ -499,7 +513,7 @@ class _PythonGuard:
                 return ("(lambda _zeta_mm, _zeta_mk: {_zeta_k: _zeta_v for _zeta_k, _zeta_v in _zeta_mm.items() if _zeta_k != _zeta_mk})"
                         f"({self.expr(e.args[0])}, {self.expr(e.args[1])})")
             self.needed[e.callee] = None
-            return f"_zeta_spec_{e.callee}({', '.join(['_zeta_steps', *([args] if args else [])])})"
+            return f"_zeta_spec_{e.callee}({', '.join(['_zeta_steps', *_depth(self.spec_fns[e.callee], self.emitting), *([args] if args else [])])})"
         if isinstance(e, QuantifierExpr):
             outside, loops, body = plan_loops(e, self.gen.enums)
             clauses = []
@@ -527,8 +541,10 @@ class _PythonGuard:
         return str(value) if isinstance(value, bool) else self.gen._py_variant(*value.split("::"))
 
     def spec_fn(self, spec: SpecFnDecl) -> str:
-        params = ", ".join(["_zeta_steps", *[self.var(p.name) for p in spec.params]])
-        return f"def _zeta_spec_{spec.name}({params}):\n    return {self.expr(spec.body)}\n"
+        recursive, self.emitting = calls_itself(spec), spec.name
+        params = ", ".join(["_zeta_steps", *(["_zeta_depth"] if recursive else []), *[self.var(p.name) for p in spec.params]])
+        enter = "    _zeta_guard_enter(_zeta_steps, _zeta_depth)\n" if recursive else ""
+        return f"def _zeta_spec_{spec.name}({params}):\n{enter}    return {self.expr(spec.body)}\n"
 
     def wrapper(self, fn: FnDecl, clauses: list[tuple[str, str]]) -> str:
         gen = self.gen
@@ -555,7 +571,7 @@ class _PythonGuard:
         return "\n".join(lines)
 
     def assemble(self, spec_fns: list[str], wrappers: list[str]) -> str:
-        return "\n".join([_PY_RUNTIME, "", self.struct_table(), "", *["\n" + part for part in [*spec_fns, *wrappers]]]).rstrip() + "\n"
+        return "\n".join([_PY_RUNTIME.replace("@DEPTH@", str(MAX_GUARD_DEPTH)), "", self.struct_table(), "", *["\n" + part for part in [*spec_fns, *wrappers]]]).rstrip() + "\n"
 
 
 # ---------------------------------------------------------------------------
@@ -617,6 +633,7 @@ class _RustGuard:
         self.proved = False  # call proved_<fn> instead of <fn>
         self.consumed: set[tuple[str, str]] = set()  # the parameters that proved_<fn> takes by value
         self.spec_fns = spec_fns
+        self.emitting = ""  # the spec fn that is being written
         self.needed: dict[str, None] = {}
         self._labels = 0
         self._near = False
@@ -702,7 +719,7 @@ class _RustGuard:
     def _call(self, e: CallExpr) -> str:
         self.needed[e.callee] = None
         spec = self.spec_fns[e.callee]
-        args = [self.ref(a) if self._is_aggregate(p.type_ann) else self.expr(a) for a, p in zip(e.args, spec.params)]
+        args = _depth(spec, self.emitting, "i128") + [self.ref(a) if self._is_aggregate(p.type_ann) else self.expr(a) for a, p in zip(e.args, spec.params)]
         return f"self::_zeta_spec_{e.callee}({', '.join(['_zeta_steps', *args])})?"
 
     def expr(self, e: Expr) -> str:
@@ -798,16 +815,18 @@ class _RustGuard:
             return f"{self.var(name)}: {self.gen._rs_type(t)}"
         return f"{self.var(name)}: " + (_BOOL if is_bool_type(t) else _I128)
 
-    def _function(self, name: str, params: list[str], returns: str, body: str) -> str:
+    def _function(self, name: str, params: list[str], returns: str, body: str, enter: str = "") -> str:
         # The value is bound before returning, so references to temporaries inside it stay alive long enough.
-        return (f"fn {name}({', '.join([f'_zeta_steps: {_STEPS}', *params])}) -> ::std::option::Option<{returns}> {{\n"
+        return (f"fn {name}({', '.join([f'_zeta_steps: {_STEPS}', *params])}) -> ::std::option::Option<{returns}> {{\n{enter}"
                 f"    let _zeta_value: {returns} = {body};\n    {_SOME}(_zeta_value)\n}}\n")
 
     def spec_fn(self, spec: SpecFnDecl) -> str:
-        t = spec.return_type
+        t, recursive, self.emitting = spec.return_type, calls_itself(spec), spec.name
         body = self.owned(spec.body, t) if self._is_aggregate(t) else self.expr(spec.body)
         returns = self.gen._rs_type(t) if (self._is_aggregate(t) or self._is_enum(t)) else _BOOL if is_bool_type(t) else _I128
-        return self._function(f"_zeta_spec_{spec.name}", [self._param(p.name, p.type_ann) for p in spec.params], returns, body)
+        enter = f"    if _zeta_depth > {MAX_GUARD_DEPTH}i128 {{ return {_NONE}; }}\n    self::_zeta_guard_charge(_zeta_steps, 1)?;\n" if recursive else ""
+        return self._function(f"_zeta_spec_{spec.name}", [*([f"_zeta_depth: {_I128}"] if recursive else []), *(self._param(p.name, p.type_ann) for p in spec.params)],
+                              returns, body, enter)
 
     def wrapper(self, fn: FnDecl, clauses: list[tuple[str, str]]) -> str:
         gen = self.gen
@@ -887,7 +906,7 @@ def boundary_guard(ctx: PluginContext) -> PluginOutput:
         clauses = [(attempt(fn, r.span, f"`{format_expr(r)}`", lambda r=r: guard.expr(r)), format_expr(r)) for r in fn.requires]
         wrappers.append(guard.wrapper(fn, clauses))
 
-    # spec fns call each other but never recursively, so this reaches a fixed point.
+    # Each spec fn is written once, so this reaches a fixed point.
     done: dict[str, str] = {}
     while pending := [name for name in guard.needed if name not in done]:
         for name in pending:

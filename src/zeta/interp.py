@@ -55,6 +55,7 @@ from zeta.ast_nodes import (
     UnaryOp,
     VarExpr,
     WhileStmt,
+    calls_itself,
     is_bool_type,
     type_to_str,
 )
@@ -65,6 +66,7 @@ if TYPE_CHECKING:
 Env = dict[str, Any]
 DEFAULT_FUEL = 2_000_000
 MAX_DEPTH = 200  # calls inside calls; what is deeper stays undecided
+MAX_SPEC_DEPTH = 1000  # the same for spec fns that call themselves
 
 
 class EvalError(Exception):
@@ -175,6 +177,8 @@ class Interpreter:
         self.enums = {it.name: it for it in items if isinstance(it, EnumDecl)}
         self.spec_fns = {it.name: it for it in items if isinstance(it, SpecFnDecl)}
         self.fns = {it.name: it for it in items if isinstance(it, FnDecl)}
+        self._recursive = {name for name, fn in self.spec_fns.items() if calls_itself(fn)}
+        self._open: dict[str, list[int]] = {}  # of each recursive spec fn: the measures of the calls that are not finished
         self.fuel = fuel
         self._left = fuel
         self._depth = 0
@@ -187,7 +191,7 @@ class Interpreter:
     # ------------------------------------------------------------------
 
     def value(self, expr: Expr, env: Env, old: Optional[Env] = None) -> Any:
-        self._left = self.fuel
+        self._left, self._open = self.fuel, {}
         with _room():
             return self._spec(expr, env, env if old is None else old)
 
@@ -295,7 +299,24 @@ class Interpreter:
         scope = {p.name: v for p, v in zip(fn.params, args)}
         if not all(self._spec(r, scope, scope) for r in fn.requires):
             raise Undefined(f"the requires clause of spec fn '{fn.name}' does not hold")
-        return self._spec(fn.body, scope, scope)
+        return self._recursion(fn, scope) if fn.name in self._recursive else self._spec(fn.body, scope, scope)
+
+    def _recursion(self, fn: SpecFnDecl, scope: Env) -> Any:
+        """Defined as in verifier.py: the numbers fit their types, and an inner call has a smaller measure that is not negative."""
+        for p in fn.params:
+            if isinstance(p.type_ann, PrimitiveType) and not conforms(scope[p.name], p.type_ann, self.structs, self.enums):
+                raise Undefined(f"{scope[p.name]!r} is not a {type_to_str(p.type_ann)}, as '{p.name}' of spec fn '{fn.name}' has to be")
+        measures = self._open.setdefault(fn.name, [])
+        measure = self._spec(fn.decreases, scope, scope) if fn.decreases is not None else 0
+        if measures and not 0 <= measure < measures[-1]:
+            raise Undefined(f"spec fn '{fn.name}' calls itself, and its measure goes from {measures[-1]} to {measure}")
+        if len(measures) >= MAX_SPEC_DEPTH:
+            raise Undecided(f"spec fn '{fn.name}' has more than {MAX_SPEC_DEPTH} calls inside each other")
+        measures.append(measure)
+        try:
+            return self._spec(fn.body, scope, scope)
+        finally:
+            measures.pop()
 
     def _quantifier(self, q: QuantifierExpr, env: Env, old: Env) -> bool:
         from zeta.boundary import NotExecutable, plan_loops
@@ -389,7 +410,7 @@ class Interpreter:
 
     def call(self, name: str, inputs: Env, *, check: bool = True) -> CallOutcome:
         """Run a function. With `check`, every rule the verifier claims to have proved is tested on the way."""
-        self._left, self._depth = self.fuel, 0
+        self._left, self._depth, self._open = self.fuel, 0, {}
         with _room():
             return self._call(self.fns[name], copy.deepcopy(inputs), check)
 

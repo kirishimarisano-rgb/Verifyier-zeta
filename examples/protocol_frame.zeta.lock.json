@@ -1,5 +1,5 @@
 {
-  "contract_sha256": "713cadb8517f628d0c961bde5f6a62de3cd265b958673c16934aeaa09b5a69f0",
+  "contract_sha256": "e4559c70f7049321b00cfc0ca0d70bdb8dc7d1e6bc4a284d475a6e5b30f6ba1b",
   "items": {
     "enums": {
       "FrameKind": {
@@ -371,104 +371,28 @@
           "ensures": [
             {
               "left": {
-                "node": "IntLit",
-                "value": 0
-              },
-              "node": "BinOp",
-              "op": "<=",
-              "right": {
-                "name": "result",
-                "node": "VarExpr"
-              }
-            },
-            {
-              "left": {
                 "name": "result",
                 "node": "VarExpr"
               },
               "node": "BinOp",
-              "op": "<=",
+              "op": "==",
               "right": {
-                "left": {
-                  "name": "payload_len",
-                  "node": "VarExpr"
-                },
-                "node": "BinOp",
-                "op": "*",
-                "right": {
-                  "node": "IntLit",
-                  "value": 255
-                }
-              }
-            },
-            {
-              "left": {
-                "left": {
-                  "name": "payload_len",
-                  "node": "VarExpr"
-                },
-                "node": "BinOp",
-                "op": "==",
-                "right": {
-                  "node": "IntLit",
-                  "value": 0
-                }
-              },
-              "node": "BinOp",
-              "op": "==>",
-              "right": {
-                "left": {
-                  "name": "result",
-                  "node": "VarExpr"
-                },
-                "node": "BinOp",
-                "op": "==",
-                "right": {
-                  "node": "IntLit",
-                  "value": 0
-                }
-              }
-            },
-            {
-              "left": {
-                "left": {
-                  "name": "payload_len",
-                  "node": "VarExpr"
-                },
-                "node": "BinOp",
-                "op": ">",
-                "right": {
-                  "node": "IntLit",
-                  "value": 0
-                }
-              },
-              "node": "BinOp",
-              "op": "==>",
-              "right": {
-                "left": {
-                  "name": "result",
-                  "node": "VarExpr"
-                },
-                "node": "BinOp",
-                "op": ">=",
-                "right": {
-                  "expr": {
-                    "index": {
-                      "node": "IntLit",
-                      "value": 4
-                    },
-                    "node": "IndexExpr",
-                    "target": {
-                      "name": "buf",
-                      "node": "VarExpr"
-                    }
+                "args": [
+                  {
+                    "name": "buf",
+                    "node": "VarExpr"
                   },
-                  "node": "CastExpr",
-                  "target_type": {
-                    "name": "int",
-                    "node": "PrimitiveType"
+                  {
+                    "node": "IntLit",
+                    "value": 4
+                  },
+                  {
+                    "name": "payload_len",
+                    "node": "VarExpr"
                   }
-                }
+                ],
+                "callee": "sum_of",
+                "node": "CallExpr"
               }
             }
           ],
@@ -652,7 +576,7 @@
             "node": "PrimitiveType"
           }
         },
-        "sha256": "c1cd0da35a43f68a37533c0594cf4775f5b2f2c2d180eb965f3fbb2d7c6f568d"
+        "sha256": "20af2f09ce55c3efe59cbcd5051c5793d6687908e87ee19136a63e4aadbd4b9d"
       }
     },
     "spec_fns": {
@@ -815,6 +739,179 @@
           }
         },
         "sha256": "55a9345bd90a8dc05e1cfac16009dbb470c8e92f6127d0e0c341e173233b7abf"
+      },
+      "sum_of": {
+        "canonical": {
+          "body": {
+            "cond": {
+              "left": {
+                "name": "count",
+                "node": "VarExpr"
+              },
+              "node": "BinOp",
+              "op": "==",
+              "right": {
+                "node": "IntLit",
+                "value": 0
+              }
+            },
+            "else_expr": {
+              "left": {
+                "args": [
+                  {
+                    "name": "buf",
+                    "node": "VarExpr"
+                  },
+                  {
+                    "name": "start",
+                    "node": "VarExpr"
+                  },
+                  {
+                    "left": {
+                      "name": "count",
+                      "node": "VarExpr"
+                    },
+                    "node": "BinOp",
+                    "op": "-",
+                    "right": {
+                      "node": "IntLit",
+                      "value": 1
+                    }
+                  }
+                ],
+                "callee": "sum_of",
+                "node": "CallExpr"
+              },
+              "node": "BinOp",
+              "op": "+",
+              "right": {
+                "index": {
+                  "left": {
+                    "left": {
+                      "name": "start",
+                      "node": "VarExpr"
+                    },
+                    "node": "BinOp",
+                    "op": "+",
+                    "right": {
+                      "name": "count",
+                      "node": "VarExpr"
+                    }
+                  },
+                  "node": "BinOp",
+                  "op": "-",
+                  "right": {
+                    "node": "IntLit",
+                    "value": 1
+                  }
+                },
+                "node": "IndexExpr",
+                "target": {
+                  "name": "buf",
+                  "node": "VarExpr"
+                }
+              }
+            },
+            "node": "IfExpr",
+            "then_expr": {
+              "node": "IntLit",
+              "value": 0
+            }
+          },
+          "decreases": {
+            "name": "count",
+            "node": "VarExpr"
+          },
+          "ensures": [],
+          "name": "sum_of",
+          "node": "SpecFnDecl",
+          "params": [
+            {
+              "mutable": false,
+              "name": "buf",
+              "type": {
+                "elem": {
+                  "name": "u32",
+                  "node": "PrimitiveType"
+                },
+                "node": "ArrayType"
+              }
+            },
+            {
+              "mutable": false,
+              "name": "start",
+              "type": {
+                "name": "int",
+                "node": "PrimitiveType"
+              }
+            },
+            {
+              "mutable": false,
+              "name": "count",
+              "type": {
+                "name": "int",
+                "node": "PrimitiveType"
+              }
+            }
+          ],
+          "requires": [
+            {
+              "left": {
+                "node": "IntLit",
+                "value": 0
+              },
+              "node": "BinOp",
+              "op": "<=",
+              "right": {
+                "name": "start",
+                "node": "VarExpr"
+              }
+            },
+            {
+              "left": {
+                "node": "IntLit",
+                "value": 0
+              },
+              "node": "BinOp",
+              "op": "<=",
+              "right": {
+                "name": "count",
+                "node": "VarExpr"
+              }
+            },
+            {
+              "left": {
+                "left": {
+                  "name": "start",
+                  "node": "VarExpr"
+                },
+                "node": "BinOp",
+                "op": "+",
+                "right": {
+                  "name": "count",
+                  "node": "VarExpr"
+                }
+              },
+              "node": "BinOp",
+              "op": "<=",
+              "right": {
+                "args": [
+                  {
+                    "name": "buf",
+                    "node": "VarExpr"
+                  }
+                ],
+                "callee": "len",
+                "node": "CallExpr"
+              }
+            }
+          ],
+          "return_type": {
+            "name": "int",
+            "node": "PrimitiveType"
+          }
+        },
+        "sha256": "5ef457ab2e83a3be802327a3fbd9dfc470fe947390271df35e12d0f737906399"
       }
     },
     "structs": {
