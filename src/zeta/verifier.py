@@ -921,6 +921,51 @@ class Verifier:
         solver.add(negated_cond)
         return solver.check(), solver
 
+    def _minimize_counterexample(
+        self,
+        assumptions: list[z3.BoolRef],
+        neg_cond: z3.BoolRef,
+        tracked: dict[str, tuple[z3.ExprRef, TypeNode]],
+        fallback_model: z3.ModelRef,
+    ) -> z3.ModelRef:
+        """Try a short Z3 Optimize pass to produce smaller, human-readable counterexamples.
+
+        Soundness: Optimize only searches models satisfying the exact same constraints
+        `assumptions + [neg_cond]`; any timeout, unknown, or Z3 error falls back to `fallback_model`.
+        """
+        assert self.reg is not None
+        all_c = [*assumptions, neg_cond]
+        if any(_contains_quantifier(e) for e in all_c):
+            return fallback_model
+        terms: list[z3.ArithRef] = []
+
+        def collect_metrics(val: z3.ExprRef, t: TypeNode) -> None:
+            if isinstance(t, PrimitiveType) and t.name != "bool" and t.name != "void":
+                terms.append(z3.If(val >= 0, val, -val))
+            elif isinstance(t, ArrayType):
+                terms.append(self.reg.array_sort_info(t).len_acc(val))
+            elif isinstance(t, StructType):
+                sinfo = self.reg.struct_sort_info(t.name)
+                for f in sinfo.decl.fields:
+                    collect_metrics(sinfo.accessors[f.name](val), f.type_ann)
+
+        for _, (z3_val, tnode) in tracked.items():
+            collect_metrics(z3_val, tnode)
+        if not terms:
+            return fallback_model
+        try:
+            opt = z3.Optimize()
+            opt.set("timeout", min(250, self.timeout_ms))
+            for a in assumptions:
+                opt.add(a)
+            opt.add(neg_cond)
+            opt.minimize(z3.Sum(terms) if len(terms) > 1 else terms[0])
+            if opt.check() == z3.sat:
+                return opt.model()
+        except z3.Z3Exception:
+            return fallback_model
+        return fallback_model
+
     def _solve_obligation(self, ob: ProofObligation) -> Optional[VerificationFailure]:
         assert self.reg is not None
         neg_cond = z3.Not(ob.condition)
@@ -945,14 +990,16 @@ class Verifier:
 
         # Stage 2: fall back to full Z3 solver (with deferred array element axioms if any)
         # so counterexamples strictly obey element bounds and nonlinear/MBQI proofs get full power.
+        used_assumptions = ob.assumptions
         if ob.array_elem_axioms or res == z3.unknown:
-            res2, solver2 = self._run_solver(ob.assumptions + ob.array_elem_axioms, neg_cond, use_smt_tactic=False)
+            used_assumptions = ob.assumptions + ob.array_elem_axioms
+            res2, solver2 = self._run_solver(used_assumptions, neg_cond, use_smt_tactic=False)
             if res2 == z3.unsat:
                 return None
             res, solver = res2, solver2
 
         if res == z3.sat:
-            model = solver.model()
+            model = self._minimize_counterexample(used_assumptions, neg_cond, ob.tracked, solver.model())
             ce: dict[str, Any] = {}
             for name, (z3_val, tnode) in ob.tracked.items():
                 ce[name] = self.reg.extract_model_value(model, z3_val, tnode)
