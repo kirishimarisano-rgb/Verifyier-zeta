@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "verifyier-zeta"
-version = "0.3.0"
+version = "0.4.0"
 description = "Zeta: a small Rust-like verified language whose contracts are reviewed by people who need not read them"
 readme = "HANDOFF.md"
 requires-python = ">=3.12"
@@ -37,4 +37,4 @@ zeta = ["review_page.html", "review_page.js", "alethe.rare"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["src"]
+pythonpath = ["src", "."]  # "." for `from benchmarks import …`, also when `pytest` is started as a program

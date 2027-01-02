@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, feat/neon-4h, feat/v0.3-stage1]
+    branches: [main, feat/neon-4h, feat/v0.3-stage1, feat/v0.4-opus]
   pull_request:
   workflow_dispatch:
 
@@ -30,6 +30,8 @@ jobs:
 
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
 
       - name: Install Verifyier-zeta and dev dependencies
         run: |
@@ -40,7 +42,35 @@ jobs:
         run: |
           python --version
           rustc --version
+          node --version
           python -c "import z3; print('Z3:', z3.get_version_string())"
 
       - name: Run full pytest suite
         run: python -m pytest -v -n auto tests
+
+  proofs:
+    name: Every proof, read by Carcara
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Verifyier-zeta and Carcara
+        run: |
+          python -m pip install -e ".[dev]"
+          cargo install carcara --version 1.2.0 --locked
+
+      - name: Prove the examples twice and have the second proofs checked
+        run: |
+          for file in examples/*.zeta; do
+            zeta verify "$file" --proof-checker carcara
+          done

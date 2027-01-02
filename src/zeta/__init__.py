@@ -2,7 +2,7 @@
 
 import sys
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 # Every pass is recursive. parser.py bounds the tree depth, and this gives those bounded passes
 # enough headroom that they never hit CPython's default limit of 1000 frames.
