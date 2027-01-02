@@ -3,7 +3,8 @@
 stdin:  {"code": source, "calls": [{"name", "params": [{"type", "mut"}], "returns", "cases": [[value, ...], ...]}]}
 stdout: one JSON line per call and case: {"result": value, "after": [value, ...]} or {"error": text}
 
-Types are "int", "bool", "void", ["array", type] or ["struct", class name, [[attribute, type], ...]]. `style` is
+Types are "int", "bool", "void", ["array", type], ["map", key type, value type], ["enum", class name, [member, ...]] or
+["struct", class name, [[attribute, type], ...]]. A map is a list of pairs, an enum value the number of its variant. `style` is
 "ref" (every mut argument goes in as the module's own reference object), "plain" (lists and objects go in as they
 are) or "shared" (like "ref", and equal arguments of one type are the same object, as careless callers do).
 """
@@ -22,6 +23,10 @@ def build(module, t, value):
         return value
     if t[0] == "array":
         return [build(module, t[1], v) for v in value]
+    if t[0] == "map":
+        return {build(module, t[1], k): build(module, t[2], v) for k, v in value}
+    if t[0] == "enum":
+        return getattr(module[t[1]], t[2][value])
     return module[t[1]](**{name: build(module, ft, v) for (name, ft), v in zip(t[2], value)})
 
 
@@ -38,6 +43,14 @@ def plain(module, t, value):
         if type(value) is not list:
             raise Wrong(f"expected list, got {type(value).__name__}")
         return [plain(module, t[1], v) for v in value]
+    if t[0] == "map":
+        if type(value) is not dict:
+            raise Wrong(f"expected dict, got {type(value).__name__}")
+        return [[plain(module, t[1], k), plain(module, t[2], v)] for k, v in value.items()]
+    if t[0] == "enum":
+        if type(value) is not module[t[1]]:
+            raise Wrong(f"expected {t[1]}, got {type(value).__name__}")
+        return t[2].index(value.name)
     if type(value) is not module[t[1]] or set(vars(value)) != {name for name, _ in t[2]}:
         raise Wrong(f"expected {t[1]}, got {type(value).__name__}")
     return [plain(module, ft, getattr(value, name)) for name, ft in t[2]]
@@ -47,9 +60,10 @@ def run(module, call, style, values):
     params, args, boxes, shared = call["params"], [], [], {}
     for p, value in zip(params, values):
         built = build(module, p["type"], value)
-        if style == "shared" and not isinstance(built, (int, bool)):
+        scalar = p["type"] in ("int", "bool") or p["type"][0] == "enum"
+        if style == "shared" and not scalar:
             built = shared.setdefault(json.dumps([p["type"], value]), built)
-        box = module["_zeta_ref"](built) if p["mut"] and (style != "plain" or p["type"] in ("int", "bool")) else None
+        box = module["_zeta_ref"](built) if p["mut"] and (style != "plain" or scalar) else None
         boxes.append((box, built))
         args.append(built if box is None else box)
     result = module[call["name"]](*args)

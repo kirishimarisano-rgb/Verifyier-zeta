@@ -475,7 +475,7 @@ class Explorer:
         self.items, self.query_ms = items, query_ms
         self.checker = typecheck_program(Program(list(items)))
         self.structs = self.checker.structs
-        self.reg = Z3TypeRegistry(self.structs)
+        self.reg = Z3TypeRegistry.of(self.checker)
         self.models = {fn.name: ContractModel(fn, self.checker, self.reg) for fn in self.checker.fns.values()}
         self.contract = Contract(items)
         self.questions: list[Question] = []

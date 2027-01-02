@@ -135,21 +135,47 @@ class EnumSortInfo:
 
 @dataclass
 class MapSortInfo:
-    sort: z3.DatatypeSortRef
-    ctor: z3.FuncDeclRef
-    data_acc: z3.FuncDeclRef
-    present_acc: z3.FuncDeclRef
+    """A map is one array from keys to `none` or `some(value)`. There is no second place for the value of a key that is
+    not in the map, so two maps with the same content are the same term, and `==` needs no axiom."""
+
+    sort: z3.ArraySortRef
+    option: z3.DatatypeSortRef
     key_sort: z3.SortRef
     val_sort: z3.SortRef
+
+    @property
+    def none(self) -> z3.ExprRef:
+        return self.option.constructor(0)()
+
+    def empty(self) -> z3.ExprRef:
+        return z3.K(self.key_sort, self.none)
+
+    def has(self, m: z3.ExprRef, k: z3.ExprRef) -> z3.BoolRef:
+        return self.option.recognizer(1)(z3.Select(m, k))
+
+    def get(self, m: z3.ExprRef, k: z3.ExprRef) -> z3.ExprRef:
+        """The value of a key that is in the map. Whoever asks has to make sure that it is."""
+        return self.option.accessor(1, 0)(z3.Select(m, k))
+
+    def put(self, m: z3.ExprRef, k: z3.ExprRef, v: z3.ExprRef) -> z3.ExprRef:
+        return z3.Store(m, k, self.option.constructor(1)(v))
+
+    def remove(self, m: z3.ExprRef, k: z3.ExprRef) -> z3.ExprRef:
+        return z3.Store(m, k, self.none)
 
 
 _REG_COUNTER = 0
 
 
 class Z3TypeRegistry:
-    """Builds and caches Z3 sorts for Zeta primitives, Array<T>, Map<K, V>, enums, and structs."""
+    """Builds and caches Z3 sorts for Zeta primitives, Array<T>, Map<K, V>, enums, and structs.
 
-    def __init__(self, structs: dict[str, StructDecl], enums: Optional[dict[str, EnumDecl]] = None) -> None:
+    Every value has exactly one term. What an array holds outside its bounds is the default value, so `==` on terms is
+    `==` on values. type_bounds() says so about variables, but only if `compares_arrays`: nothing else can see the difference.
+    """
+
+    def __init__(self, structs: dict[str, StructDecl], enums: Optional[dict[str, EnumDecl]] = None, compares_arrays: bool = True) -> None:
+        self.compares_arrays = compares_arrays
         global _REG_COUNTER
         _REG_COUNTER += 1
         self._reg_id = _REG_COUNTER
@@ -160,6 +186,10 @@ class Z3TypeRegistry:
         self._struct_sorts: dict[str, StructSortInfo] = {}
         self._enum_sorts: dict[str, EnumSortInfo] = {}
         self._fresh_counter = 0
+
+    @classmethod
+    def of(cls, checker: TypeChecker) -> Z3TypeRegistry:
+        return cls(checker.structs, checker.enums, compares_arrays=checker.compares_arrays)
 
     def fresh_name(self, prefix: str) -> str:
         self._fresh_counter += 1
@@ -199,21 +229,11 @@ class Z3TypeRegistry:
             return self._map_sorts[key]
         k_sort = self.z3_sort(t.key)
         v_sort = self.z3_sort(t.val)
-        dt = z3.Datatype(f"ZetaMap_{self._reg_id}_{len(self._map_sorts)}")
-        dt.declare(
-            "mk",
-            ("data", z3.ArraySort(k_sort, v_sort)),
-            ("present", z3.ArraySort(k_sort, z3.BoolSort())),
-        )
-        sort = dt.create()
-        info = MapSortInfo(
-            sort=sort,
-            ctor=sort.constructor(0),
-            data_acc=sort.accessor(0, 0),
-            present_acc=sort.accessor(0, 1),
-            key_sort=k_sort,
-            val_sort=v_sort,
-        )
+        option = z3.Datatype(f"ZetaEntry_{self._reg_id}_{len(self._map_sorts)}")
+        option.declare("none")
+        option.declare("some", ("value", v_sort))
+        entry = option.create()
+        info = MapSortInfo(sort=z3.ArraySort(k_sort, entry), option=entry, key_sort=k_sort, val_sort=v_sort)
         self._map_sorts[key] = info
         return info
 
@@ -264,8 +284,7 @@ class Z3TypeRegistry:
             info = self.array_sort_info(t)
             return info.ctor(z3.K(z3.IntSort(), self.default_value(t.elem)), z3.IntVal(0))
         if isinstance(t, MapType):
-            minfo = self.map_sort_info(t)
-            return minfo.ctor(z3.K(minfo.key_sort, self.default_value(t.val)), z3.K(minfo.key_sort, z3.BoolVal(False)))
+            return self.map_sort_info(t).empty()
         if isinstance(t, StructType):
             if t.name in self.enums:
                 einfo = self.enum_sort_info(t.name)
@@ -275,54 +294,47 @@ class Z3TypeRegistry:
         raise TypeError(f"Unsupported type for default value: {t!r}")
 
     def type_bounds(self, val: z3.ExprRef, t: TypeNode, *, include_array_quantifier: bool = True, stored: bool = False) -> list[z3.BoolRef]:
-        if isinstance(t, PrimitiveType):
-            if t.name in INT_BOUNDS:
-                lo, hi = INT_BOUNDS[t.name]
-                return [val >= lo, val <= hi]
+        """What the type says about a value. Without the quantified part this is less, so only `unsat` may be relied on."""
+        bounds: list[z3.BoolRef] = []
+        if isinstance(t, PrimitiveType) and t.name in INT_BOUNDS:
+            lo, hi = INT_BOUNDS[t.name]
+            bounds = [val >= lo, val <= hi]
+        elif isinstance(t, ArrayType):
+            bounds = [self.array_sort_info(t).len_acc(val) >= 0]
+        elif isinstance(t, StructType) and t.name not in self.enums:
+            sinfo = self.struct_sort_info(t.name)
+            for f in sinfo.decl.fields:
+                bounds += self.type_bounds(sinfo.accessors[f.name](val), f.type_ann, include_array_quantifier=False, stored=stored)
+        return bounds + self._inner_bounds(val, t, [], [], stored) if include_array_quantifier else bounds
+
+    def _inner_bounds(self, val: z3.ExprRef, t: TypeNode, places: list[z3.ExprRef], given: list[z3.BoolRef], stored: bool) -> list[z3.BoolRef]:
+        """The same for everything inside arrays and maps, however deep. `places` leads to `val`, if all of `given` is true."""
+        if isinstance(t, StructType) and t.name not in self.enums:
+            sinfo = self.struct_sort_info(t.name)
+            return [b for f in sinfo.decl.fields for b in self._inner_bounds(sinfo.accessors[f.name](val), f.type_ann, places, given, stored)]
+        if not isinstance(t, (ArrayType, MapType)):
             return []
+        found: list[z3.BoolRef] = []
+
+        def everywhere(place: z3.ExprRef, seen: z3.ExprRef, condition: z3.BoolRef, facts: list[z3.BoolRef]) -> None:
+            if facts:
+                found.append(z3.ForAll([*places, place], z3.Implies(z3.And(*given, condition), z3.And(*facts)), patterns=[seen]))
+
         if isinstance(t, ArrayType):
             info = self.array_sort_info(t)
-            arr_len = info.len_acc(val)
-            constraints: list[z3.BoolRef] = [arr_len >= 0]
-            if include_array_quantifier:
-                k = z3.Int(self.fresh_name("_k"))
-                sel = z3.Select(info.data_acc(val), k)
-                elem_bounds = self.type_bounds(sel, t.elem, stored=stored, include_array_quantifier=False)
-                if elem_bounds:
-                    constraints.append(
-                        z3.ForAll(
-                            [k],
-                            z3.Implies(z3.And(k >= 0, k < arr_len), z3.And(*elem_bounds)),
-                            patterns=[sel],
-                        )
-                    )
-            return constraints
-        if isinstance(t, MapType):
-            if not include_array_quantifier:
-                return []
+            k = z3.Int(self.fresh_name("_k"))
+            elem = seen = z3.Select(info.data_acc(val), k)
+            there, of = z3.And(k >= 0, k < info.len_acc(val)), t.elem
+            facts: list[z3.BoolRef] = []
+            if self.compares_arrays:
+                everywhere(k, seen, z3.Not(there), [elem == self.default_value(of)])
+        else:
             minfo = self.map_sort_info(t)
             k = z3.Const(self.fresh_name("_mk"), minfo.key_sort)
-            sel = z3.Select(minfo.data_acc(val), k)
-            pres = z3.Select(minfo.present_acc(val), k)
-            vb = self.type_bounds(sel, t.val, stored=stored, include_array_quantifier=False)
-            if vb:
-                return [z3.ForAll([k], z3.Implies(pres, z3.And(*vb)), patterns=[sel])]
-            return []
-        if isinstance(t, StructType):
-            if t.name in self.enums:
-                return []
-            sinfo = self.struct_sort_info(t.name)
-            constraints = []
-            for f in sinfo.decl.fields:
-                constraints.extend(
-                    self.type_bounds(
-                        sinfo.accessors[f.name](val),
-                        f.type_ann,
-                        include_array_quantifier=include_array_quantifier, stored=stored,
-                    )
-                )
-            return constraints
-        return []
+            elem, seen, there, of = minfo.get(val, k), z3.Select(val, k), minfo.has(val, k), t.val
+            facts = self.type_bounds(k, t.key, include_array_quantifier=False, stored=stored)
+        everywhere(k, seen, there, facts + self.type_bounds(elem, of, include_array_quantifier=False, stored=stored))
+        return found + self._inner_bounds(elem, of, [*places, k], [*given, there], stored)
 
     @staticmethod
     def _int_or_text(value: z3.ExprRef) -> Any:
@@ -365,63 +377,45 @@ class Z3TypeRegistry:
         walk(ev)
         return list(overrides.values()), default_val
 
+    def _map_entries(self, model: z3.ModelRef, val: z3.ExprRef, t: MapType) -> tuple[list[z3.ExprRef], bool]:
+        """The keys that a model mentions, and whether every other key is in the map as well. `val` may be from another z3 context."""
+        of = val.sort().domain()
+        if isinstance(t.key, StructType):
+            return [of.constructor(i)() for i in range(of.num_constructors())], False
+        if of.kind() == z3.Z3_BOOL_SORT:
+            return [z3.BoolVal(False, of.ctx), z3.BoolVal(True, of.ctx)], False
+        entries, default = self._array_store_entries(model, val)
+        keys = [k for k, _ in entries]
+        whole = model.eval(val, model_completion=True)
+        if not keys and z3.is_quantifier(whole) and whole.is_lambda():
+            _any_subterm(whole.body(), lambda x: bool(z3.is_int_value(x) and not any(x.eq(k) for k in keys) and keys.append(x)))
+        return keys, default is not None and z3.is_app(default) and default.num_args() == 1  # `some(value)`; `none` has no argument
+
     def concrete_map_expr(self, model: z3.ModelRef, val: z3.ExprRef, t: MapType) -> z3.ExprRef:
-        """Build a self-contained Z3 Map expression (free of model-local as-array refs)."""
-        ev = model.eval(val, model_completion=True)
-        if not _any_subterm(ev, z3.is_as_array):
-            return ev
+        """The map of a model as a term of its own, without references into the model."""
         minfo = self.map_sort_info(t)
-        p_entries, p_def = self._array_store_entries(model, minfo.present_acc(val))
-        d_entries, d_def = self._array_store_entries(model, minfo.data_acc(val))
-        p_base = z3.BoolVal(True) if (p_def is not None and z3.is_true(p_def)) else z3.BoolVal(False)
-        d_base = self.default_value(t.val)
-        if d_def is not None and not _any_subterm(d_def, z3.is_as_array):
-            d_base = d_def
-        pres = z3.K(minfo.key_sort, p_base)
-        data = z3.K(minfo.key_sort, d_base)
-        for k_e, v_e in d_entries:
-            if not _any_subterm(k_e, z3.is_as_array) and not _any_subterm(v_e, z3.is_as_array):
-                data = z3.Store(data, k_e, v_e)
-        for k_e, p_e in p_entries:
-            if not _any_subterm(k_e, z3.is_as_array):
-                pres = z3.Store(pres, k_e, z3.BoolVal(True) if z3.is_true(p_e) else z3.BoolVal(False))
-                dv = model.eval(z3.Select(minfo.data_acc(val), k_e), model_completion=True)
-                if not _any_subterm(dv, z3.is_as_array):
-                    data = z3.Store(data, k_e, dv)
-        return minfo.ctor(data, pres)
+        whole = model.eval(val, model_completion=True)
+        if not _any_subterm(whole, lambda x: z3.is_as_array(x) or z3.is_quantifier(x)):
+            return whole
+        made = minfo.empty()
+        for key in self._map_entries(model, val, t)[0]:
+            if z3.is_true(model.eval(minfo.has(val, key), model_completion=True)):
+                value = model.eval(minfo.get(val, key), model_completion=True)
+                if not _any_subterm(value, z3.is_as_array):
+                    made = minfo.put(made, key, value)
+        return made
 
     def _extract_map_value(self, model: z3.ModelRef, val: z3.ExprRef, t: MapType, max_entries: int = 8) -> dict[str, Any]:
         minfo = self.map_sort_info(t)
-        p_eval = model.eval(minfo.present_acc(val), model_completion=True)
-        p_entries, p_def = self._array_store_entries(model, minfo.present_acc(val))
-        # Also inspect Lambda predicates for explicit constant keys (e.g. (lambda (x) (= x 0)))
-        if not p_entries and z3.is_quantifier(p_eval) and p_eval.is_lambda():
-            cand_keys: list[z3.ExprRef] = []
-            seen_k: set[str] = set()
-            stack = [p_eval.body()]
-            while stack:
-                n = stack.pop()
-                if z3.is_int_value(n) and minfo.key_sort.kind() == z3.Z3_INT_SORT:
-                    sx = n.sexpr()
-                    if sx not in seen_k:
-                        seen_k.add(sx)
-                        cand_keys.append(n)
-                elif z3.is_app(n):
-                    stack.extend(n.children())
-            for ck in cand_keys[:max_entries]:
-                p_entries.append((ck, model.eval(z3.Select(minfo.present_acc(val), ck), model_completion=True)))
+        keys, others = self._map_entries(model, val, t)
         out: dict[str, Any] = {}
-        shown = 0
-        for k_e, p_e in p_entries:
-            if z3.is_true(p_e):
-                if shown >= max_entries:
-                    out["..."] = "more entries"
-                    break
-                k_py = self.extract_model_value(model, k_e, t.key, max_array_elems=4)
-                v_py = self.extract_model_value(model, z3.Select(minfo.data_acc(val), k_e), t.val, max_array_elems=4)
-                out[str(k_py)] = v_py
-                shown += 1
-        if p_def is not None and z3.is_true(p_def):
+        there = [k for k in keys if z3.is_true(model.eval(minfo.has(val, k), model_completion=True))]
+        for key in there[:max_entries]:
+            shown = str(self.extract_model_value(model, key, t.key, max_array_elems=4))
+            out[shown] = self.extract_model_value(model, minfo.get(val, key), t.val, max_array_elems=4)
+        if len(there) > max_entries:
+            out["..."] = "more entries"
+        if others:
             out["_other_keys"] = "present"
         return out
 
@@ -667,8 +661,8 @@ def eval_spec_expr(
             minfo = reg.map_sort_info(target_t)
             m_val = evaluate(expr.target, env, old_env, types, reg, spec_fns)
             k_val = evaluate(expr.index, env, old_env, types, reg, spec_fns)
-            checks.append(z3.Select(minfo.present_acc(m_val), k_val))
-            return z3.Select(minfo.data_acc(m_val), k_val)
+            checks.append(minfo.has(m_val, k_val))
+            return minfo.get(m_val, k_val)
         assert isinstance(target_t, ArrayType)
         info = reg.array_sort_info(target_t)
         arr_val = evaluate(expr.target, env, old_env, types, reg, spec_fns)
@@ -700,14 +694,12 @@ def eval_spec_expr(
         mt = expr.inferred_type
         assert isinstance(mt, MapType)
         minfo = reg.map_sort_info(mt)
-        data = z3.K(minfo.key_sort, reg.default_value(mt.val))
-        pres = z3.K(minfo.key_sort, z3.BoolVal(False))
+        made = minfo.empty()
         for k_e, v_e in expr.entries:
             kv = evaluate(k_e, env, old_env, types, reg, spec_fns)
-            vv = evaluate(v_e, env, old_env, types, reg, spec_fns)
-            data = z3.Store(data, kv, vv)
-            pres = z3.Store(pres, kv, z3.BoolVal(True))
-        return minfo.ctor(data, pres)
+            checks.extend(reg.type_bounds(kv, mt.key))  # no map of this type can have any other key
+            made = minfo.put(made, kv, evaluate(v_e, env, old_env, types, reg, spec_fns))
+        return made
     if isinstance(expr, MatchExpr):
         scrut = evaluate(expr.scrutinee, env, old_env, types, reg, spec_fns)
         arm_conds: list[z3.BoolRef] = []
@@ -742,7 +734,7 @@ def eval_spec_expr(
             minfo = reg.map_sort_info(mt)
             mv = evaluate(expr.args[0], env, old_env, types, reg, spec_fns)
             kv = evaluate(expr.args[1], env, old_env, types, reg, spec_fns)
-            return z3.Select(minfo.present_acc(mv), kv)
+            return minfo.has(mv, kv)
         if expr.callee == "get_or":
             mt = _expr_type(expr.args[0], types, reg.structs, spec_fns)
             assert isinstance(mt, MapType)
@@ -750,7 +742,7 @@ def eval_spec_expr(
             mv = evaluate(expr.args[0], env, old_env, types, reg, spec_fns)
             kv = evaluate(expr.args[1], env, old_env, types, reg, spec_fns)
             dv = evaluate(expr.args[2], env, old_env, types, reg, spec_fns)
-            return z3.If(z3.Select(minfo.present_acc(mv), kv), z3.Select(minfo.data_acc(mv), kv), dv)
+            return z3.If(minfo.has(mv, kv), minfo.get(mv, kv), dv)
         if expr.callee in spec_fns:
             sfn = spec_fns[expr.callee]
             arg_vals = [evaluate(a, env, old_env, types, reg, spec_fns) for a in expr.args]
@@ -879,7 +871,7 @@ class Verifier:
                 errors=[{"rule": "TYPE_ERROR", **e.to_dict()} for e in exc.errors],
             )
 
-        self.load(checker, Z3TypeRegistry(checker.structs, checker.enums))
+        self.load(checker, Z3TypeRegistry.of(checker))
 
         if not self.fns and not self.spec_fns:
             return VerificationReport(
@@ -1109,7 +1101,7 @@ class Verifier:
             req_z3 = self._spec(init_state, req, env, self._old_env, types)
             path_conds.append(req_z3)
 
-        if fn.requires and self._is_unsatisfiable(path_conds):
+        if fn.requires and self._is_unsatisfiable(path_conds, self._array_elem_axioms):
             # Every obligation would hold vacuously. Only a definite UNSAT counts: this is a guard against
             # meaningless PASS results, and an undecided query proves nothing about the contract.
             return FunctionVerificationResult(
@@ -1158,11 +1150,14 @@ class Verifier:
             failures=failures,
         )
 
-    def _is_unsatisfiable(self, conds: list[z3.BoolRef]) -> bool:
+    def _is_unsatisfiable(self, conds: list[z3.BoolRef], about_types: list[z3.BoolRef]) -> bool:
         solver = z3.Solver()
         solver.set("timeout", min(self.timeout_ms, 1000))
         solver.add(*conds)
-        return solver.check() == z3.unsat
+        if solver.check() == z3.unsat:
+            return True
+        solver.add(*about_types)
+        return bool(about_types) and solver.check() == z3.unsat
 
     def _spec(self, state, expr, env, old, types, prior=()):
         """Evaluate a spec expression and require it to be defined.
@@ -1246,7 +1241,7 @@ class Verifier:
                 terms.append(z3.If(val >= 0, val, -val))
             elif isinstance(t, ArrayType):
                 terms.append(self.reg.array_sort_info(t).len_acc(val))
-            elif isinstance(t, StructType):
+            elif isinstance(t, StructType) and t.name not in self.enums:
                 sinfo = self.reg.struct_sort_info(t.name)
                 for f in sinfo.decl.fields:
                     collect_metrics(sinfo.accessors[f.name](val), f.type_ann)
@@ -1472,79 +1467,102 @@ class Verifier:
         return [state]
 
     def _assign_target(self, target: Expr, new_val: z3.ExprRef, state: SymState) -> None:
+        """Every index is evaluated once, from the variable inwards, like the program does it. Then the parts are put back together."""
         assert self.reg is not None
-        if isinstance(target, VarExpr):
-            state.env[target.name] = new_val
-            if target.name in state.types:
-                state.tracked[target.name] = (new_val, state.types[target.name])
-            return
+        path: list[Expr] = []
+        while isinstance(target, (IndexExpr, FieldExpr)):
+            path.append(target)
+            target = target.target
+        if not isinstance(target, VarExpr):
+            raise ValueError(f"Unsupported assignment target: {target!r}")
 
-        if isinstance(target, IndexExpr):
-            arr_val = self._eval_exec_expr(target.target, state)
-            idx_val = self._eval_exec_expr(target.index, state)
-            target_t = _expr_type(target.target, state.types, self.structs, self.spec_fns)
-            if isinstance(target_t, MapType):
-                minfo = self.reg.map_sort_info(target_t)
-                updated_map = minfo.ctor(
-                    z3.Store(minfo.data_acc(arr_val), idx_val, new_val),
-                    z3.Store(minfo.present_acc(arr_val), idx_val, z3.BoolVal(True)),
+        inner = state.env[target.name]
+        rebuild: list[Callable[[z3.ExprRef], z3.ExprRef]] = []
+        for depth, step in enumerate(reversed(path)):
+            is_last = depth == len(path) - 1
+            of = _expr_type(step.target, state.types, self.structs, self.spec_fns)
+            if isinstance(step, FieldExpr):
+                assert isinstance(of, StructType)
+                sinfo = self.reg.struct_sort_info(of.name)
+                rebuild.append(lambda new, sinfo=sinfo, whole=inner, field=step.field: sinfo.ctor(
+                    *(new if f.name == field else sinfo.accessors[f.name](whole) for f in sinfo.decl.fields)))
+                inner = sinfo.accessors[step.field](inner)
+                continue
+            assert isinstance(step, IndexExpr)
+            idx_val = self._eval_exec_expr(step.index, state)
+            if isinstance(of, MapType):
+                minfo = self.reg.map_sort_info(of)
+                rebuild.append(lambda new, minfo=minfo, whole=inner, key=idx_val: minfo.put(whole, key, new))
+                if not is_last:  # writing a new key is what maps are for, but a part of a missing value is nothing
+                    inner = self._read_part(step, of, inner, idx_val, state)
+                continue
+            assert isinstance(of, ArrayType)
+            info = self.reg.array_sort_info(of)
+            rebuild.append(lambda new, info=info, whole=inner, i=idx_val: info.ctor(z3.Store(info.data_acc(whole), i, new), info.len_acc(whole)))
+            if is_last:
+                self._add_obligation(
+                    rule="array_bounds",
+                    message="Array index write may be out of bounds (requires 0 <= index < len(array))",
+                    span=step.span,
+                    condition=z3.And(idx_val >= 0, idx_val < info.len_acc(inner)),
+                    state=state,
                 )
-                self._assign_target(target.target, updated_map, state)
-                return
-            assert isinstance(target_t, ArrayType)
-            info = self.reg.array_sort_info(target_t)
-            arr_len = info.len_acc(arr_val)
-            self._add_obligation(
-                rule="array_bounds",
-                message="Array index write may be out of bounds (requires 0 <= index < len(array))",
-                span=target.span,
-                condition=z3.And(idx_val >= 0, idx_val < arr_len),
-                state=state,
-            )
-            updated_arr = info.ctor(z3.Store(info.data_acc(arr_val), idx_val, new_val), arr_len)
-            self._assign_target(target.target, updated_arr, state)
-            return
+            else:
+                inner = self._read_part(step, of, inner, idx_val, state)
 
-        if isinstance(target, FieldExpr):
-            obj_val = self._eval_exec_expr(target.target, state)
-            obj_t = _expr_type(target.target, state.types, self.structs, self.spec_fns)
-            assert isinstance(obj_t, StructType)
-            sinfo = self.reg.struct_sort_info(obj_t.name)
-            field_vals = [
-                new_val if f.name == target.field else sinfo.accessors[f.name](obj_val)
-                for f in sinfo.decl.fields
-            ]
-            updated_obj = sinfo.ctor(*field_vals)
-            self._assign_target(target.target, updated_obj, state)
-            return
+        for put in reversed(rebuild):
+            new_val = put(new_val)
+        state.env[target.name] = new_val
+        if target.name in state.types:
+            state.tracked[target.name] = (new_val, state.types[target.name])
 
-        raise ValueError(f"Unsupported assignment target: {target!r}")
+    def _read_part(self, expr: IndexExpr, of: TypeNode, whole: z3.ExprRef, place: z3.ExprRef, state: SymState,
+                   ec: Optional[list[z3.BoolRef]] = None) -> z3.ExprRef:
+        """`whole[place]` in a program, where the place has to be proved to hold something."""
+        assert self.reg is not None
+        if isinstance(of, MapType):
+            minfo = self.reg.map_sort_info(of)
+            present, part, held = minfo.has(whole, place), minfo.get(whole, place), of.val
+            rule, message = "map_key_present", "Map lookup key may not be present (requires has_key(map, key))"
+        else:
+            assert isinstance(of, ArrayType)
+            info = self.reg.array_sort_info(of)
+            present, part, held = z3.And(place >= 0, place < info.len_acc(whole)), z3.Select(info.data_acc(whole), place), of.elem
+            rule, message = "array_bounds", "Array index read may be out of bounds (requires 0 <= index < len(array))"
+        self._add_obligation(rule=rule, message=message, span=expr.span, condition=present, state=state, extra_conds=ec)
+        # Explicitly propagate the limits of the part under a valid index for fast Z3 reasoning
+        limits = self.reg.type_bounds(part, held, stored=True, include_array_quantifier=False)
+        if limits:
+            state.path_conds.append(z3.Implies(present, z3.And(*limits)))
+        return part
 
     # ------------------------------------------------------------------
     # While Loop Verification (Invariant + Decreases + Havoc)
     # ------------------------------------------------------------------
 
-    def _collect_modified_vars(self, stmts: list[Stmt], out: set[str]) -> None:
+    def _collect_modified_vars(self, stmts: list[Stmt], out: set[str], local: frozenset[str] = frozenset()) -> None:
+        """Variables from outside `stmts` that they may write to. A `let` in them hides an outer variable of the same name."""
         for s in stmts:
+            named: set[str] = set()
             if isinstance(s, AssignStmt):
                 root = self._root_var(s.target)
                 if root is not None:
-                    out.add(root)
-                self._collect_mut_call_args(s.value, out)
+                    named.add(root)
+                self._collect_mut_call_args(s.value, named)
             elif isinstance(s, IfStmt):
-                self._collect_mut_call_args(s.cond, out)
-                self._collect_modified_vars(s.then_block, out)
-                if s.else_block:
-                    self._collect_modified_vars(s.else_block, out)
+                self._collect_mut_call_args(s.cond, named)
+                self._collect_modified_vars(s.then_block, out, local)
+                self._collect_modified_vars(s.else_block or [], out, local)
             elif isinstance(s, WhileStmt):
-                self._collect_mut_call_args(s.cond, out)
-                self._collect_modified_vars(s.body, out)
+                self._collect_mut_call_args(s.cond, named)
+                self._collect_modified_vars(s.body, out, local)
             elif isinstance(s, ExprStmt):
-                self._collect_mut_call_args(s.expr, out)
-            elif isinstance(s, LetStmt):
-                self._collect_mut_call_args(s.value, out)
-            elif isinstance(s, ReturnStmt) and s.value is not None:
-                self._collect_mut_call_args(s.value, out)
+                self._collect_mut_call_args(s.expr, named)
+            elif isinstance(s, (LetStmt, ReturnStmt)) and s.value is not None:
+                self._collect_mut_call_args(s.value, named)
+            out |= named - local
+            if isinstance(s, LetStmt):
+                local |= {s.name}
 
     def _collect_mut_call_args(self, expr: Expr, out: set[str]) -> None:
         # Only direct calls at statement boundaries can have effects.
@@ -1797,42 +1815,9 @@ class Verifier:
             raise ValueError(f"Unsupported binary op: {op}")
 
         if isinstance(expr, IndexExpr):
-            arr_val = self._eval_exec_expr(expr.target, state, ec)
-            idx_val = self._eval_exec_expr(expr.index, state, ec)
-            target_t = _expr_type(expr.target, state.types, self.structs, self.spec_fns)
-            if isinstance(target_t, MapType):
-                minfo = self.reg.map_sort_info(target_t)
-                present = z3.Select(minfo.present_acc(arr_val), idx_val)
-                self._add_obligation(
-                    rule="map_key_present",
-                    message="Map lookup key may not be present (requires has_key(map, key))",
-                    span=expr.span,
-                    condition=present,
-                    state=state,
-                    extra_conds=ec,
-                )
-                val_e = z3.Select(minfo.data_acc(arr_val), idx_val)
-                vb = self.reg.type_bounds(val_e, target_t.val, stored=True, include_array_quantifier=False)
-                if vb:
-                    state.path_conds.append(z3.Implies(present, z3.And(*vb)))
-                return val_e
-            assert isinstance(target_t, ArrayType)
-            info = self.reg.array_sort_info(target_t)
-            arr_len = info.len_acc(arr_val)
-            self._add_obligation(
-                rule="array_bounds",
-                message="Array index read may be out of bounds (requires 0 <= index < len(array))",
-                span=expr.span,
-                condition=z3.And(idx_val >= 0, idx_val < arr_len),
-                state=state,
-                extra_conds=ec,
-            )
-            elem = z3.Select(info.data_acc(arr_val), idx_val)
-            # Explicitly propagate element bounds under valid index for fast Z3 reasoning
-            eb = self.reg.type_bounds(elem, target_t.elem, stored=True, include_array_quantifier=False)
-            if eb:
-                state.path_conds.append(z3.Implies(z3.And(idx_val >= 0, idx_val < arr_len), z3.And(*eb)))
-            return elem
+            whole = self._eval_exec_expr(expr.target, state, ec)
+            place = self._eval_exec_expr(expr.index, state, ec)
+            return self._read_part(expr, _expr_type(expr.target, state.types, self.structs, self.spec_fns), whole, place, state, ec)
 
         if isinstance(expr, EnumLit):
             return self.reg.enum_sort_info(expr.enum_name).ctors[expr.variant]
@@ -1841,14 +1826,11 @@ class Verifier:
             mt = expr.inferred_type
             assert isinstance(mt, MapType)
             minfo = self.reg.map_sort_info(mt)
-            data = z3.K(minfo.key_sort, self.reg.default_value(mt.val))
-            pres = z3.K(minfo.key_sort, z3.BoolVal(False))
+            made = minfo.empty()
             for k_e, v_e in expr.entries:
                 kv = self._eval_exec_expr(k_e, state, ec)
-                vv = self._eval_exec_expr(v_e, state, ec)
-                data = z3.Store(data, kv, vv)
-                pres = z3.Store(pres, kv, z3.BoolVal(True))
-            return minfo.ctor(data, pres)
+                made = minfo.put(made, kv, self._eval_exec_expr(v_e, state, ec))
+            return made
 
         if isinstance(expr, MatchExpr):
             scrut = self._eval_exec_expr(expr.scrutinee, state, ec)
@@ -1910,7 +1892,7 @@ class Verifier:
                 kv = self._eval_exec_expr(expr.args[1], state, ec)
                 mt = _expr_type(expr.args[0], state.types, self.structs, self.spec_fns)
                 assert isinstance(mt, MapType)
-                return z3.Select(self.reg.map_sort_info(mt).present_acc(mv), kv)
+                return self.reg.map_sort_info(mt).has(mv, kv)
 
             if expr.callee == "get_or":
                 mv = self._eval_exec_expr(expr.args[0], state, ec)
@@ -1919,8 +1901,7 @@ class Verifier:
                 mt = _expr_type(expr.args[0], state.types, self.structs, self.spec_fns)
                 assert isinstance(mt, MapType)
                 minfo = self.reg.map_sort_info(mt)
-                pres = z3.Select(minfo.present_acc(mv), kv)
-                val_e = z3.Select(minfo.data_acc(mv), kv)
+                pres, val_e = minfo.has(mv, kv), minfo.get(mv, kv)
                 vb = self.reg.type_bounds(val_e, mt.val, stored=True, include_array_quantifier=False)
                 if vb:
                     state.path_conds.append(z3.Implies(pres, z3.And(*vb)))
@@ -1952,9 +1933,19 @@ class Verifier:
                     and callee.decreases is not None
                     and self._caller_decreases is not None
                 ):
+                    domain: list[z3.BoolRef] = []
                     callee_dec = eval_spec_expr(
-                        callee.decreases, callee_pre_env, callee_pre_env, callee_types, self.reg, self.spec_fns
+                        callee.decreases, callee_pre_env, callee_pre_env, callee_types, self.reg, self.spec_fns, domain
                     )
+                    if domain:
+                        self._add_obligation(
+                            rule="spec_domain",
+                            message=f"Termination measure 'decreases' of '{callee.name}' may be undefined for these arguments",
+                            span=expr.span,
+                            condition=z3.And(*domain),
+                            state=state,
+                            extra_conds=ec,
+                        )
                     self._add_obligation(
                         rule="fn_decreases_nonneg",
                         message=f"Recursive call to '{callee.name}' has negative termination measure",

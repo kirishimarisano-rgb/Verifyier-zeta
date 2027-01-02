@@ -170,7 +170,7 @@ class ContractAuditor:
                 errors=[{"rule": "EMPTY_CONTRACT", "message": "The spec declares no fn, so there is no contract to audit"}],
             )
 
-        reg = Z3TypeRegistry(checker.structs, checker.enums)
+        reg = Z3TypeRegistry.of(checker)
         self._prover = Verifier(self.program, timeout_ms=self.timeout_ms)
         self._prover.load(checker, reg)
         results = [self._audit_function(fn, reg, checker.structs, checker.spec_fns) for fn in checker.fns.values()]
@@ -554,15 +554,10 @@ class ContractAuditor:
 
     def _small_map_hint(self, val: z3.ExprRef, t: MapType, reg: Z3TypeRegistry) -> z3.BoolRef:
         minfo = reg.map_sort_info(t)
-        k1 = reg.fresh_const(reg.fresh_name("_mk1"), t.key)
-        v1 = reg.fresh_const(reg.fresh_name("_mv1"), t.val)
-        p1 = z3.Bool(reg.fresh_name("_mp1"))
-        k2 = reg.fresh_const(reg.fresh_name("_mk2"), t.key)
-        v2 = reg.fresh_const(reg.fresh_name("_mv2"), t.val)
-        p2 = z3.Bool(reg.fresh_name("_mp2"))
-        data = z3.Store(z3.Store(z3.K(minfo.key_sort, reg.default_value(t.val)), k1, v1), k2, v2)
-        pres = z3.Store(z3.Store(z3.K(minfo.key_sort, z3.BoolVal(False)), k1, p1), k2, p2)
-        return val == minfo.ctor(data, pres)
+        small = minfo.empty()
+        for _ in range(2):
+            small = z3.Store(small, reg.fresh_const(reg.fresh_name("_mk"), t.key), z3.Const(reg.fresh_name("_me"), minfo.option))
+        return val == small
 
     def _singleton_arrays(self, val: z3.ExprRef, t: TypeNode, reg: Z3TypeRegistry) -> list[z3.BoolRef]:
         if isinstance(t, ArrayType):
@@ -693,9 +688,14 @@ class ContractAuditor:
 
 
 def _blank(reg: Z3TypeRegistry, t: TypeNode, size: int) -> z3.ExprRef:
-    """A value of type `t` in which every array, at every depth, has `size` elements."""
+    """A value of type `t` in which every array and map, at every depth, has `size` elements, or as many as there are keys."""
     if isinstance(t, ArrayType):
         return reg.array_sort_info(t).ctor(z3.K(z3.IntSort(), _blank(reg, t.elem, size)), z3.IntVal(size))
+    if isinstance(t, MapType):
+        info, made = reg.map_sort_info(t), reg.default_value(t)
+        for key in _some_keys(reg, t.key, size):
+            made = info.put(made, key, _blank(reg, t.val, size))
+        return made
     if isinstance(t, StructType) and t.name not in reg.enums:
         info = reg.struct_sort_info(t.name)
         if info.decl.fields:
@@ -703,10 +703,43 @@ def _blank(reg: Z3TypeRegistry, t: TypeNode, size: int) -> z3.ExprRef:
     return reg.default_value(t)
 
 
+def _some_keys(reg: Z3TypeRegistry, t: TypeNode, count: int) -> list[z3.ExprRef]:
+    if isinstance(t, StructType):
+        return list(reg.enum_sort_info(t.name).ctors.values())[:count]
+    return [z3.BoolVal(b) for b in (False, True)][:count] if isinstance(t, PrimitiveType) and t.name == "bool" else [z3.IntVal(i) for i in range(count)]
+
+
+def map_entries(constant: z3.ExprRef) -> Optional[list[tuple[z3.ExprRef, z3.ExprRef]]]:
+    """Keys and values of a map that is written out, one `put` after the other. None if it is anything else."""
+    found: dict[int, tuple[z3.ExprRef, z3.ExprRef]] = {}
+    dropped: set[int] = set()
+    term = z3.simplify(constant)
+    while z3.is_store(term):
+        term, key, entry = term.children()
+        if key.get_id() not in found and key.get_id() not in dropped:
+            if not z3.is_app(entry) or entry.decl().kind() != z3.Z3_OP_DT_CONSTRUCTOR:
+                return None
+            if entry.num_args():
+                found[key.get_id()] = key, entry.arg(0)
+            else:
+                dropped.add(key.get_id())
+    return list(found.values()) if z3.is_K(term) and term.arg(0).num_args() == 0 else None
+
+
 def _symbolic(
     reg: Z3TypeRegistry, constant: z3.ExprRef, t: TypeNode, leaves: list[tuple[z3.ExprRef, TypeNode]]
 ) -> z3.ExprRef:
-    """Keep the array lengths of `constant` and replace every scalar in it by a fresh variable, listed in `leaves`."""
+    """Keep the array lengths of `constant` and replace every scalar in it by a fresh variable, listed in `leaves`.
+
+    The keys of a map become variables as well. Some of them may be equal, so this covers the smaller maps, too."""
+    if isinstance(t, MapType):
+        entries = map_entries(constant)
+        if entries is None or len(entries) > MAX_CONCRETE_ARRAY:
+            return constant
+        minfo, made = reg.map_sort_info(t), reg.default_value(t)
+        for key, value in entries:
+            made = minfo.put(made, _symbolic(reg, key, t.key, leaves), _symbolic(reg, value, t.val, leaves))
+        return made
     if isinstance(t, ArrayType):
         info = reg.array_sort_info(t)
         length = z3.simplify(info.len_acc(constant))
@@ -750,7 +783,7 @@ def _has_array(reg: Z3TypeRegistry, t: TypeNode) -> bool:
         if t.name in reg.enums:
             return False
         return any(_has_array(reg, f.type_ann) for f in reg.struct_sort_info(t.name).decl.fields)
-    return isinstance(t, ArrayType)
+    return isinstance(t, (ArrayType, MapType))
 
 
 class _ConstantSearch:
@@ -920,6 +953,9 @@ class _ConstantSearch:
                 if not z3.is_int_value(n) or n.as_long() > MAX_CONCRETE_ARRAY:
                     return "?"
                 return f"[{','.join(lengths(z3.Select(info.data_acc(constant), i), t.elem) for i in range(n.as_long()))}]"
+            if isinstance(t, MapType):
+                entries = map_entries(constant)
+                return "?" if entries is None else f"{{{','.join(lengths(value, t.val) for _, value in entries)}}}"
             if isinstance(t, StructType) and t.name not in self.reg.enums:
                 info = self.reg.struct_sort_info(t.name)
                 return f"({','.join(lengths(info.accessors[f.name](constant), f.type_ann) for f in info.decl.fields)})"
@@ -937,7 +973,10 @@ class _ConstantSearch:
                     data = z3.Store(data, i, self._concrete(model, z3.Select(info.data_acc(value), i), t.elem))
                 return info.ctor(data, length)
         if isinstance(t, MapType):
-            return self.reg.concrete_map_expr(model, value, t)
+            minfo, made = self.reg.map_sort_info(t), self.reg.concrete_map_expr(model, value, t)
+            for key, inside in map_entries(made) or []:
+                made = minfo.put(made, key, self._concrete(model, inside, t.val))
+            return made
         if isinstance(t, StructType) and t.name not in self.reg.enums:
             info = self.reg.struct_sort_info(t.name)
             if info.decl.fields:

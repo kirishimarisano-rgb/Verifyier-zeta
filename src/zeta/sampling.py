@@ -28,6 +28,7 @@ from zeta.ast_nodes import (
     IfExpr,
     IfStmt,
     IntLit,
+    MapType,
     PrimitiveType,
     Program,
     StructType,
@@ -72,7 +73,7 @@ class _Paths(Verifier):
         self.paths: dict[str, list[list[z3.BoolRef]]] = {}
         self.entry: dict[str, dict[str, z3.ExprRef]] = {}
 
-    def _is_unsatisfiable(self, conds: list[z3.BoolRef]) -> bool:
+    def _is_unsatisfiable(self, conds: list[z3.BoolRef], about_types: list[z3.BoolRef]) -> bool:
         return False
 
     def _solve_obligation(self, ob: ProofObligation) -> None:
@@ -117,6 +118,8 @@ class Sampler:
             return {f.name: self.value(f.type_ann, near) for f in self.structs[t.name].fields}
         if isinstance(t, ArrayType):
             return [self.value(t.elem, near) for _ in range(rng.choice((0, 1, 2, 3, MAX_LENGTH)))]
+        if isinstance(t, MapType):
+            return {self.value(t.key, near): self.value(t.val, near) for _ in range(rng.choice((0, 1, 2, 3, MAX_LENGTH)))}
         if is_bool_type(t):
             return rng.random() < 0.5
         assert isinstance(t, PrimitiveType)
@@ -153,6 +156,17 @@ class Sampler:
             elif len(items) < 3 * MAX_LENGTH:
                 items.insert(rng.randint(0, len(items)), self.value(t.elem, near))
             return items
+        if isinstance(t, MapType):
+            entries = dict(value)
+            what = rng.random()
+            if entries and what < 0.5:
+                key = rng.choice(list(entries))
+                entries[key] = copy.deepcopy(rng.choice(list(entries.values()))) if what < 0.1 else self.changed(entries[key], t.val, near)
+            elif entries and what < 0.7:
+                del entries[rng.choice(list(entries))]
+            elif len(entries) < 3 * MAX_LENGTH:
+                entries[self.value(t.key, near)] = self.value(t.val, near)
+            return entries
         return not value if isinstance(value, bool) else self.value(t, near)
 
     # ------------------------------------------------------------------
@@ -236,7 +250,7 @@ class Sampler:
                 if t.name not in self.enums:
                     accessors = reg.struct_sort_info(t.name).accessors
                     pending += [(accessors[f.name](term), f.type_ann) for f in self.structs[t.name].fields]
-            elif z3.is_int(term):
+            elif not isinstance(t, MapType) and z3.is_int(term):
                 numbers.append(term)
         return arrays, numbers
 
@@ -317,7 +331,8 @@ class Sampler:
 
 def _literal_values(value: Any) -> Iterator[int]:
     if isinstance(value, dict):
-        for item in value.values():
+        for key, item in value.items():
+            yield from _literal_values(key)  # a number if this is a map
             yield from _literal_values(item)
     elif isinstance(value, list):
         yield len(value)

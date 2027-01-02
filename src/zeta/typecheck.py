@@ -93,6 +93,7 @@ class TypeChecker:
         self._effect_root: Expr | None = None
         self._void_root: Expr | None = None
         self._bound_names: set[str] = set()
+        self.compares_arrays = False  # does any `==` or `!=` look into an array?
 
     def error(self, msg: str, span: Span) -> None:
         self.errors.append(TypeErrorInfo(msg, span.line, span.col))
@@ -240,13 +241,25 @@ class TypeChecker:
         elif isinstance(t, MapType):
             self._validate_type(t.key)
             self._validate_type(t.val)
-            if isinstance(t.key, PrimitiveType) and t.key.name == "void":
-                self.error("Map key type cannot be void", t.span)
+            self._validate_key(t.key, t.span)
+            if self.holds_array(t.val):
+                self.compares_arrays = True  # questions about whole maps compare their values
             if isinstance(t.val, PrimitiveType) and t.val.name == "void":
                 self.error("Map value type cannot be void", t.span)
         elif isinstance(t, StructType):
             if t.name not in self.structs and t.name not in self.enums:
                 self.error(f"Unknown type '{t.name}'", t.span)
+
+    def _validate_key(self, key: TypeNode, span: Span) -> None:
+        """Only what Python can hash, Rust can order, and both compare like the contract does."""
+        if is_int_type(key) or is_bool_type(key) or (isinstance(key, StructType) and key.name not in self.structs):
+            return
+        self.error(f"Map key type must be an integer type, bool or an enum, got {type_to_str(key)}", span)
+
+    def holds_array(self, t: TypeNode) -> bool:
+        if isinstance(t, StructType) and t.name in self.structs:
+            return any(self.holds_array(f.type_ann) for f in self.structs[t.name].fields)
+        return isinstance(t, ArrayType) or (isinstance(t, MapType) and self.holds_array(t.val))
 
     def _check_struct_cycles(self) -> None:
         visiting: set[str] = set()
@@ -768,6 +781,7 @@ class TypeChecker:
                 k_type = PrimitiveType("int", expr.span)
             if v_type is None:
                 v_type = PrimitiveType("int", expr.span)
+            self._validate_key(k_type, expr.span)
             mt = MapType(k_type, v_type, expr.span)
             expr.inferred_type = mt
             return mt
@@ -886,6 +900,8 @@ class TypeChecker:
                         f"Equality type mismatch: {type_to_str(lt)} {op} {type_to_str(rt)}",
                         expr.span,
                     )
+                elif self.holds_array(lt):
+                    self.compares_arrays = True
             bt = PrimitiveType("bool", expr.span)
             expr.inferred_type = bt
             return bt

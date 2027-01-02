@@ -13,7 +13,7 @@ The verified code is not touched. The guard itself is generated, not proved.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 
 from zeta.ast_nodes import (
@@ -34,7 +34,9 @@ from zeta.ast_nodes import (
     IntLit,
     MapLit,
     MapType,
+    MatchArm,
     MatchExpr,
+    OldExpr,
     PrimitiveType,
     Program,
     QuantifierExpr,
@@ -49,7 +51,7 @@ from zeta.ast_nodes import (
     is_bool_type,
     type_to_str,
 )
-from zeta.codegen import _RS_BORROW_MUT, _RS_BTREEMAP, _RS_CLONE, _RS_PRIM, _RS_USIZE, PythonCodegen, RustCodegen, _accept_owned_argument, _is_void
+from zeta.codegen import _RS_BORROW_MUT, _RS_BTREEMAP, _RS_CLONE, _RS_PRIM, _RS_USIZE, _RS_VEC, PythonCodegen, RustCodegen, _accept_owned_argument, _is_void
 from zeta.plugins import Finding, PluginContext, PluginOutput
 from zeta.pretty import format_expr
 
@@ -73,11 +75,30 @@ def guard_name(fn_name: str) -> str:
 
 
 @dataclass
+class Near:
+    """Enough numbers to decide about all numbers.
+
+    The bound variable is only used as a key of `maps` and in comparisons with `points`. Then nothing can tell two numbers
+    apart that lie between the same two neighbours among all these keys and points. So it is enough to try each of them,
+    and the number before and after it."""
+
+    points: list[Expr] = field(default_factory=list)
+    maps: list[Expr] = field(default_factory=list)
+    low: int | None = None  # the ends of the type of the bound variable
+    high: int | None = None
+
+
+@dataclass
 class Loop:
-    """`for name in max(lowers) .. min(uppers)` (upper ends exclusive), keeping values that pass `filters`."""
+    """What a bound variable runs through. Values that do not pass all `filters` are left out.
+
+    Either `values` lists everything (bool as Python values, enums as 'Enum::Variant'), or it is every key of the map
+    `keys`, or `max(lowers) .. min(uppers)` (upper ends exclusive), or the numbers around every one of `near`."""
 
     name: str
-    is_bool: bool
+    values: list[bool] | list[str] | None = None
+    keys: Expr | None = None
+    near: Near | None = None
     lowers: list[Expr] = field(default_factory=list)
     uppers: list[Expr] = field(default_factory=list)
     filters: list[Expr] = field(default_factory=list)
@@ -101,11 +122,26 @@ def _names(e: Expr) -> set[str]:
     return found
 
 
+def _parts(e: Expr) -> list[Expr]:
+    """The expressions directly inside `e`."""
+    found: list[Expr] = []
+    stack: list[object] = list(vars(e).values())
+    while stack:
+        node = stack.pop()
+        if isinstance(node, Expr):
+            found.append(node)
+        elif isinstance(node, (list, tuple)):
+            stack.extend(node)
+        elif isinstance(node, MatchArm):
+            stack.append(node.body)
+    return found
+
+
 def _shift(e: Expr, op: str, offset: Expr) -> Expr:
     return e if isinstance(offset, IntLit) and offset.value == 0 else BinOp(op, e, offset, e.span)
 
 
-def plan_loops(q: QuantifierExpr) -> tuple[list[Expr], list[Loop], Expr]:
+def plan_loops(q: QuantifierExpr, enums: Mapping[str, EnumDecl]) -> tuple[list[Expr], list[Loop], Expr]:
     """Split a quantifier into (conditions without binders, nested loops, remaining body).
 
     Ranges come only from the conditions that guard the body: values outside them make `forall` instances
@@ -166,6 +202,49 @@ def plan_loops(q: QuantifierExpr) -> tuple[list[Expr], list[Loop], Expr]:
                 found.append(IntLit(hi + 1 if upper else lo, q.span))
         return found
 
+    def map_with(name: str) -> Expr | None:
+        """A map that contains `name`, if one of the conditions says so."""
+        for c in conditions:
+            if isinstance(c, CallExpr) and c.callee == "has_key" and isinstance(c.args[1], VarExpr) and c.args[1].name == name:
+                if not _names(c.args[0]) & unbound:
+                    return c.args[0]
+        return None
+
+    def near(name: str) -> Near | None:
+        found = Near()
+
+        def is_name(e: Expr) -> bool:
+            while isinstance(e, CastExpr) and isinstance(e.target_type, PrimitiveType) and e.target_type.name == "int":
+                e = e.expr
+            return isinstance(e, VarExpr) and e.name == name
+
+        def same_between(e: Expr, before: bool = False) -> bool:
+            """Has `e` the same value, or none, for all numbers between two neighbours?"""
+            if name not in _names(e):
+                return True
+            if isinstance(e, BinOp) and e.op in ("==", "!=", "<", "<=", ">", ">="):
+                for mine, other in ((e.left, e.right), (e.right, e.left)):
+                    if is_name(mine) and not _names(other) & unbound:
+                        found.points.append(OldExpr(other, e.span) if before else other)
+                        return True
+            key = e.args[1] if isinstance(e, CallExpr) and e.callee in ("has_key", "get_or") else e.index if isinstance(e, IndexExpr) else None
+            if key is not None and is_name(key):
+                where = e.args[0] if isinstance(e, CallExpr) else e.target
+                if _names(where) & unbound or not isinstance(where.inferred_type, MapType):
+                    return False
+                found.maps.append(OldExpr(where, e.span, inferred_type=where.inferred_type) if before else where)
+                return not isinstance(e, CallExpr) or all(same_between(a, before) for a in e.args[2:])
+            if isinstance(e, (VarExpr, QuantifierExpr)):
+                return False
+            return all(same_between(p, before or isinstance(e, OldExpr)) for p in _parts(e))
+
+        t = types[name]
+        if not isinstance(t, PrimitiveType) or not same_between(q.body) or not found.maps:
+            return None  # without a map this is a statement about all numbers: give it a range
+        if t.name in INT_BOUNDS:
+            found.low, found.high = INT_BOUNDS[t.name]
+        return found
+
     def take(conditions_left: list[Expr]) -> list[Expr]:
         ready = [c for c in conditions_left if not _names(c) & unbound]
         conditions_left[:] = [c for c in conditions_left if _names(c) & unbound]
@@ -178,12 +257,25 @@ def plan_loops(q: QuantifierExpr) -> tuple[list[Expr], list[Loop], Expr]:
         for name in (n for n, _ in q.binders if n in unbound):
             t = types[name]
             if is_bool_type(t):
-                loop = Loop(name, True)
+                loop = Loop(name, [False, True])
+                break
+            if isinstance(t, StructType) and t.name in enums:
+                loop = Loop(name, [f"{t.name}::{v}" for v in enums[t.name].variants])
+                break
+            if (keys := map_with(name)) is not None:
+                loop = Loop(name, keys=keys)
+                if isinstance(t, PrimitiveType) and t.name in INT_BOUNDS:  # the keys may have a wider type
+                    lo, hi = INT_BOUNDS[t.name]
+                    low: Expr = UnaryOp("-", IntLit(-lo, q.span), q.span) if lo < 0 else IntLit(lo, q.span)
+                    waiting += [BinOp("<=", low, VarExpr(name, q.span), q.span), BinOp("<=", VarExpr(name, q.span), IntLit(hi, q.span), q.span)]
                 break
             if not isinstance(t, PrimitiveType):
                 raise NotExecutable(f"quantifier over '{name}: {type_to_str(t)}' has no finite range", q.span)
-            loop = Loop(name, False, ends(name, False), ends(name, True))
+            loop = Loop(name, lowers=ends(name, False), uppers=ends(name, True))
             if loop.lowers and loop.uppers:
+                break
+            if (around := near(name)) is not None:
+                loop = Loop(name, near=around)
                 break
         else:
             raise NotExecutable(
@@ -232,6 +324,20 @@ def _zeta_guard_range(steps, lowers, uppers):
     if steps[0] < 0:
         _zeta_guard_undefined("too many cases to check at run time")
     return _zeta_builtins.range(low, high)
+
+
+def _zeta_guard_each(steps, values):
+    steps[0] -= _zeta_builtins.len(values)
+    if steps[0] < 0:
+        _zeta_guard_undefined("too many cases to check at run time")
+    return _zeta_builtins.list(values)
+
+
+def _zeta_guard_near(steps, points, maps, low, high):
+    found = {0}
+    for point in _zeta_builtins.sum(maps, points):
+        found.update((point - 1, point, point + 1))
+    return _zeta_guard_each(steps, [v for v in found if (low is None or low <= v) and (high is None or v <= high)])
 
 
 def _zeta_guard_mismatch(name):
@@ -370,15 +476,14 @@ class _PythonGuard:
         if isinstance(e, ArrayLit):
             return f"[{', '.join(map(self.expr, e.elements))}]"
         if isinstance(e, EnumLit):
-            return f"{self.gen._py_struct(e.enum_name)}.{self.gen._py_ident(e.variant)}"
+            return self.gen._py_variant(e.enum_name, e.variant)
         if isinstance(e, MapLit):
             return f"{{{', '.join(f'{self.expr(k)}: {self.expr(v)}' for k, v in e.entries)}}}"
         if isinstance(e, MatchExpr):
             body_str = self.expr(e.arms[-1].body)
             for arm in reversed(e.arms[:-1]):
                 assert arm.pattern is not None
-                pat = f"{self.gen._py_struct(arm.pattern[0])}.{self.gen._py_ident(arm.pattern[1])}"
-                body_str = f"({self.expr(arm.body)} if (_zeta_gm == {pat}) else {body_str})"
+                body_str = f"({self.expr(arm.body)} if (_zeta_gm == {self.gen._py_variant(*arm.pattern)}) else {body_str})"
             return f"(lambda _zeta_gm: {body_str})({self.expr(e.scrutinee)})"
         if isinstance(e, IfExpr):
             return f"({self.expr(e.then_expr)} if {self.expr(e.cond)} else {self.expr(e.else_expr)})"
@@ -393,11 +498,20 @@ class _PythonGuard:
             self.needed[e.callee] = None
             return f"_zeta_spec_{e.callee}({', '.join(['_zeta_steps', *([args] if args else [])])})"
         if isinstance(e, QuantifierExpr):
-            outside, loops, body = plan_loops(e)
+            outside, loops, body = plan_loops(e, self.gen.enums)
             clauses = []
             for loop in loops:
-                source = "_zeta_builtins.map(_zeta_builtins.bool, _zeta_guard_range(_zeta_steps, (0,), (2,)))" if loop.is_bool else (
-                    f"_zeta_guard_range(_zeta_steps, ({', '.join(map(self.expr, loop.lowers))},), ({', '.join(map(self.expr, loop.uppers))},))")
+                if loop.values is not None:
+                    source = f"_zeta_guard_each(_zeta_steps, [{', '.join(map(self.constant, loop.values))}])"
+                elif loop.keys is not None:
+                    source = f"_zeta_guard_each(_zeta_steps, {self.expr(loop.keys)})"
+                elif loop.near is not None:
+                    points = ", ".join(map(self.expr, loop.near.points))
+                    lists = ", ".join(f"_zeta_builtins.list({self.expr(m)})" for m in loop.near.maps)
+                    source = f"_zeta_guard_near(_zeta_steps, [{points}], [{lists}], {loop.near.low}, {loop.near.high})"
+                else:
+                    source = (f"_zeta_guard_range(_zeta_steps, ({', '.join(map(self.expr, loop.lowers))},), "
+                              f"({', '.join(map(self.expr, loop.uppers))},))")
                 clauses.append(f"for {self.var(loop.name)} in {source}" + "".join(f" if {self.expr(c)}" for c in loop.filters))
             each = f"_zeta_builtins.{'all' if e.kind == 'forall' else 'any'}({self.expr(body)} {' '.join(clauses)})"
             if not outside:
@@ -405,6 +519,9 @@ class _PythonGuard:
             condition = " and ".join(map(self.expr, outside))
             return f"((not ({condition})) or {each})" if e.kind == "forall" else f"({condition} and {each})"
         raise NotExecutable(f"cannot evaluate `{format_expr(e)}` at run time", e.span)
+
+    def constant(self, value: bool | str) -> str:
+        return str(value) if isinstance(value, bool) else self.gen._py_variant(*value.split("::"))
 
     def spec_fn(self, spec: SpecFnDecl) -> str:
         params = ", ".join(["_zeta_steps", *[self.var(p.name) for p in spec.params]])
@@ -456,16 +573,35 @@ fn _zeta_guard_at<T>(array: &[T], index: {_I128}) -> ::std::option::Option<&T> {
     array.get(<{_RS_USIZE} as ::std::convert::TryFrom<{_I128}>>::try_from(index).ok()?)
 }}
 
+fn _zeta_guard_charge(steps: {_STEPS}, count: {_RS_USIZE}) -> ::std::option::Option<()> {{
+    steps.set(steps.get().checked_sub(count as {_I128})?);
+    if steps.get() < 0 {{ {_NONE} }} else {{ {_SOME}(()) }}
+}}
+
 fn _zeta_guard_range(steps: {_STEPS}, lowers: &[{_I128}], uppers: &[{_I128}]) -> ::std::option::Option<::std::ops::Range<{_I128}>> {{
     let low = *lowers.iter().max()?;
     let high = *uppers.iter().min()?;
     if low < high {{
-        steps.set(steps.get().checked_sub(high.checked_sub(low)?)?);
-        if steps.get() < 0 {{
-            return {_NONE};
-        }}
+        self::_zeta_guard_charge(steps, <{_RS_USIZE} as ::std::convert::TryFrom<{_I128}>>::try_from(high.checked_sub(low)?).ok()?)?;
     }}
     {_SOME}(low..high)
+}}
+'''
+
+
+_RS_NEAR = f'''
+fn _zeta_guard_near(steps: {_STEPS}, points: {_RS_VEC}<{_I128}>, low: {_I128}, high: {_I128}) -> ::std::option::Option<{_RS_VEC}<{_I128}>> {{
+    let mut found: {_RS_VEC}<{_I128}> = {_RS_VEC}::new();
+    found.push(0);
+    for point in points {{
+        for value in [point.saturating_sub(1), point, point.saturating_add(1)] {{
+            if low <= value && value <= high {{
+                found.push(value);
+            }}
+        }}
+    }}
+    self::_zeta_guard_charge(steps, found.len())?;
+    {_SOME}(found)
 }}
 '''
 
@@ -479,6 +615,7 @@ class _RustGuard:
         self.spec_fns = spec_fns
         self.needed: dict[str, None] = {}
         self._labels = 0
+        self._near = False
 
     @staticmethod
     def var(name: str) -> str:
@@ -526,9 +663,32 @@ class _RustGuard:
         if isinstance(e, IfExpr):
             return (f"(&(if {self.expr(e.cond)} {{ {_RS_CLONE}({self.ref(e.then_expr)}) }} "
                     f"else {{ {_RS_CLONE}({self.ref(e.else_expr)}) }}))")
+        if isinstance(e, MatchExpr) and t is not None:
+            return f"(&{self._match(e, lambda body: self.owned(body, t))})"
+        if isinstance(e, CallExpr) and e.callee == "get_or" and t is not None:
+            return f"(&{self._lookup(e, f'{_RS_CLONE}(_zeta_mv)', self.owned(e.args[2], t))})"
         if isinstance(e, CallExpr):
             return f"(&{self._call(e)})"
         raise NotExecutable(f"cannot evaluate `{format_expr(e)}` at run time", e.span)
+
+    def _match(self, e: MatchExpr, body: Callable[[Expr], str]) -> str:
+        arms = ", ".join(f"{'_' if a.pattern is None else self._variant(*a.pattern)} => {{ {body(a.body)} }}" for a in e.arms)
+        return f"(match ({self.expr(e.scrutinee)}) {{ {arms} }})"
+
+    def _variant(self, enum: str, variant: str) -> str:
+        return f"{self.gen._rs_ident(enum)}::{self.gen._rs_ident(variant)}"
+
+    def _lookup(self, e: CallExpr, found: str, missing: str) -> str:
+        """`found` may use the reference _zeta_mv. A number that is no value of the key type is not a key of the map."""
+        mt = e.args[0].inferred_type
+        assert isinstance(mt, MapType)
+        key = self.expr(e.args[1])
+        if isinstance(mt.key, PrimitiveType) and not is_bool_type(mt.key):
+            key = f"<{self.gen._rs_type(mt.key)} as ::std::convert::TryFrom<{_I128}>>::try_from({key}).ok()"
+        else:
+            key = f"{_SOME}({key})"
+        return (f"(match ({self.ref(e.args[0])}, {key}) {{ (_zeta_mm, _zeta_mk) => "
+                f"match _zeta_mk.as_ref().and_then(|_zeta_q| _zeta_mm.get(_zeta_q)) {{ {_SOME}(_zeta_mv) => {{ {found} }}, {_NONE} => {{ {missing} }} }} }})")
 
     def _call(self, e: CallExpr) -> str:
         self.needed[e.callee] = None
@@ -554,13 +714,9 @@ class _RustGuard:
                 return self._value(f"(*({self.ref(e.target)}).get(&({self.owned(e.index, target_t.key)}))?)", t)
             return self._value(f"(*self::_zeta_guard_at({self.ref(e.target)}, {self.expr(e.index)})?)", t)
         if isinstance(e, EnumLit):
-            return f"{self.gen._rs_ident(e.enum_name)}::{self.gen._rs_ident(e.variant)}"
+            return self._variant(e.enum_name, e.variant)
         if isinstance(e, MatchExpr):
-            arms_str = ", ".join(
-                f"{'_' if a.pattern is None else f'{self.gen._rs_ident(a.pattern[0])}::{self.gen._rs_ident(a.pattern[1])}'} => {{ {self.expr(a.body)} }}"
-                for a in e.arms
-            )
-            return f"(match ({self.expr(e.scrutinee)}) {{ {arms_str} }})"
+            return self._match(e, self.expr)
         if isinstance(e, CastExpr):
             return self.expr(e.expr)  # contracts are proved to cast only values that fit
         if isinstance(e, UnaryOp):
@@ -583,29 +739,43 @@ class _RustGuard:
             if e.callee == "len":
                 return f"(({self.ref(e.args[0])}).len() as {_I128})"
             if e.callee == "has_key":
-                mt = getattr(e.args[0], "inferred_type", None)
-                assert isinstance(mt, MapType)
-                return f"({self.ref(e.args[0])}).contains_key(&({self.owned(e.args[1], mt.key)}))"
+                return self._lookup(e, "true", "false")
             if e.callee == "get_or":
-                mt = getattr(e.args[0], "inferred_type", None)
-                assert isinstance(mt, MapType)
-                val_place = f"({self.ref(e.args[0])}).get(&({self.owned(e.args[1], mt.key)}))"
-                return f"(match {val_place} {{ {_SOME}(_zeta_mv) => {self._value('(*_zeta_mv)', mt.val)}, {_NONE} => {self.expr(e.args[2])} }})"
+                return self._lookup(e, self._value("(*_zeta_mv)", t), self.expr(e.args[2]))
             return self._call(e)
         if isinstance(e, QuantifierExpr):
             return self._quantifier(e)
         raise NotExecutable(f"cannot evaluate `{format_expr(e)}` at run time", e.span)
 
     def _quantifier(self, q: QuantifierExpr) -> str:
-        outside, loops, body = plan_loops(q)
+        outside, loops, body = plan_loops(q, self.gen.enums)
         self._labels += 1
         flag, label = f"_zeta_holds_{self._labels}", f"'_zeta_loop_{self._labels}"
         # `forall` starts true and stops at the first failure, `exists` the other way round.
         failing, after = ("!", "false") if q.kind == "forall" else ("", "true")
         code = f"if {failing}{self.expr(body)} {{ {flag} = {after}; break {label}; }}"
         for i, loop in reversed(list(enumerate(loops))):
-            source = "self::_zeta_guard_range(_zeta_steps, &[0], &[2])?.map(|v| v != 0)" if loop.is_bool else (
-                f"self::_zeta_guard_range(_zeta_steps, &[{', '.join(map(self.expr, loop.lowers))}], &[{', '.join(map(self.expr, loop.uppers))}])?")
+            if loop.values is not None:
+                each = [str(v).lower() if isinstance(v, bool) else self._variant(*v.split("::")) for v in loop.values]
+                source = f"{{ self::_zeta_guard_charge(_zeta_steps, {len(each)})?; [{', '.join(each)}] }}"
+            elif loop.keys is not None:
+                mt = loop.keys.inferred_type
+                assert isinstance(mt, MapType)
+                keys = self.ref(loop.keys)
+                source = (f"{{ self::_zeta_guard_charge(_zeta_steps, ({keys}).len())?; "
+                          f"({keys}).keys().map(|_zeta_q| {self._value('*_zeta_q', mt.key)}) }}")
+            elif loop.near is not None:
+                self._near = True
+                fill = "".join(f" _zeta_points.push({self.expr(p)});" for p in loop.near.points)
+                for m in loop.near.maps:
+                    assert isinstance(m.inferred_type, MapType)
+                    fill += f" _zeta_points.extend(({self.ref(m)}).keys().map(|_zeta_q| {self._value('*_zeta_q', m.inferred_type.key)}));"
+                low, high = (f"{_I128}::{end}" if v is None else f"({v}i128)" for v, end in ((loop.near.low, "MIN"), (loop.near.high, "MAX")))
+                source = (f"{{ let mut _zeta_points: {_RS_VEC}<{_I128}> = {_RS_VEC}::new();{fill} "
+                          f"self::_zeta_guard_near(_zeta_steps, _zeta_points, {low}, {high})? }}")
+            else:
+                source = (f"self::_zeta_guard_range(_zeta_steps, &[{', '.join(map(self.expr, loop.lowers))}], "
+                          f"&[{', '.join(map(self.expr, loop.uppers))}])?")
             skip = f"if !({' && '.join(map(self.expr, loop.filters))}) {{ continue; }} " if loop.filters else ""
             code = f"{label + ': ' if i == 0 else ''}for {self.var(loop.name)} in {source} {{ {skip}{code} }}"
         if outside:
@@ -663,7 +833,7 @@ class _RustGuard:
         return "\n".join([*parts, *lines])
 
     def assemble(self, spec_fns: list[str], wrappers: list[str]) -> str:
-        return "\n".join([_RS_RUNTIME, *spec_fns, *wrappers]).rstrip() + "\n"
+        return "\n".join([_RS_RUNTIME, *([_RS_NEAR] if self._near else []), *spec_fns, *wrappers]).rstrip() + "\n"
 
 
 def _rust_string(text: str) -> str:

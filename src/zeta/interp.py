@@ -11,10 +11,12 @@ for its input and says nothing about other inputs. Whatever has no meaning raise
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import itertools
+import sys
 from dataclasses import dataclass
-from typing import Any, Iterable, Optional
+from typing import TYPE_CHECKING, Any, Iterable, Iterator, Optional
 
 from zeta.ast_nodes import (
     INT_BOUNDS,
@@ -54,10 +56,15 @@ from zeta.ast_nodes import (
     VarExpr,
     WhileStmt,
     is_bool_type,
+    type_to_str,
 )
+
+if TYPE_CHECKING:
+    from zeta.boundary import Near
 
 Env = dict[str, Any]
 DEFAULT_FUEL = 2_000_000
+MAX_DEPTH = 200  # calls inside calls; what is deeper stays undecided
 
 
 class EvalError(Exception):
@@ -134,6 +141,19 @@ def _arrays(value: Any) -> Iterable[list[Any]]:
         yield value
 
 
+@contextlib.contextmanager
+def _room() -> Iterator[None]:
+    """Enough Python stack for MAX_DEPTH calls, whoever asks. An expression that needs more than that stays undecided."""
+    before = sys.getrecursionlimit()
+    sys.setrecursionlimit(max(before, 20_000))
+    try:
+        yield
+    except RecursionError as exc:
+        raise Undecided("the evaluation is nested too deeply") from exc
+    finally:
+        sys.setrecursionlimit(before)
+
+
 class _Return(Exception):
     def __init__(self, value: Any) -> None:
         self.value = value
@@ -157,6 +177,7 @@ class Interpreter:
         self.fns = {it.name: it for it in items if isinstance(it, FnDecl)}
         self.fuel = fuel
         self._left = fuel
+        self._depth = 0
         self.branches: dict[tuple[int, int, bool], int] = {}  # line, column and way of every branch, and how often it was taken
         self.wide = False  # an `int` left the range of 64 bits, where generated Rust stops on purpose
         self._plans: dict[int, tuple[Any, Any]] = {}  # id(quantifier) -> (quantifier, plan); keeps the node alive
@@ -167,7 +188,8 @@ class Interpreter:
 
     def value(self, expr: Expr, env: Env, old: Optional[Env] = None) -> Any:
         self._left = self.fuel
-        return self._spec(expr, env, env if old is None else old)
+        with _room():
+            return self._spec(expr, env, env if old is None else old)
 
     def first_false(self, clauses: list[Expr], env: Env, old: Optional[Env] = None) -> Optional[Expr]:
         """The first clause that does not hold, reading left to right like the contract, or None if all hold."""
@@ -240,7 +262,11 @@ class Interpreter:
         return f"{e.enum_name}::{e.variant}"
 
     def _s_map(self, e: MapLit, env: Env, old: Env) -> Any:
-        return {self._spec(k, env, old): self._spec(v, env, old) for k, v in e.entries}
+        made = {self._spec(k, env, old): self._spec(v, env, old) for k, v in e.entries}
+        t = e.inferred_type
+        if isinstance(t, MapType) and not all(conforms(k, t.key, self.structs, self.enums) for k in made):
+            raise Undefined(f"a key does not fit into {type_to_str(t)}")
+        return made
 
     def _s_match(self, e: MatchExpr, env: Env, old: Env) -> Any:
         scrut = self._spec(e.scrutinee, env, old)
@@ -274,7 +300,7 @@ class Interpreter:
 
         if id(q) not in self._plans:
             try:
-                self._plans[id(q)] = (q, plan_loops(q))
+                self._plans[id(q)] = (q, plan_loops(q, self.enums))
             except NotExecutable as exc:
                 self._plans[id(q)] = (q, exc)
         plan = self._plans[id(q)][1]
@@ -287,8 +313,12 @@ class Interpreter:
             if depth == len(loops):
                 return bool(self._spec(body, scope, before))
             loop = loops[depth]
-            if loop.is_bool:
-                values: Iterable[Any] = (False, True)
+            if loop.values is not None:
+                values: Iterable[Any] = loop.values
+            elif loop.keys is not None:
+                values = list(self._spec(loop.keys, scope, before))
+            elif loop.near is not None:
+                values = self._near(loop.near, scope, before)
             else:
                 values = range(max(self._spec(x, scope, before) for x in loop.lowers),
                                min(self._spec(x, scope, before) for x in loop.uppers))
@@ -302,6 +332,17 @@ class Interpreter:
         if not all(self._spec(c, env, old) for c in outside):
             return universal
         return visit(0, env, old)
+
+    def _near(self, near: Near, env: Env, old: Env) -> list[int]:
+        found = {0}
+        for e in [*near.points, *near.maps]:
+            try:
+                value = self._spec(e, env, old)
+            except Undefined:
+                continue  # it has no value for any number, and whoever needs it finds that out
+            for point in value if isinstance(value, dict) else [value]:
+                found |= {point - 1, point, point + 1}
+        return sorted(v for v in found if (near.low is None or near.low <= v) and (near.high is None or v <= near.high))
 
     def _unbounded(self, q: QuantifierExpr, env: Env, old: Env, why: str) -> bool:
         """No finite range. One instance can still settle it: a false one for forall, a true one for exists."""
@@ -346,12 +387,16 @@ class Interpreter:
 
     def call(self, name: str, inputs: Env, *, check: bool = True) -> CallOutcome:
         """Run a function. With `check`, every rule the verifier claims to have proved is tested on the way."""
-        self._left = self.fuel
-        return self._call(self.fns[name], copy.deepcopy(inputs), check)
+        self._left, self._depth = self.fuel, 0
+        with _room():
+            return self._call(self.fns[name], copy.deepcopy(inputs), check)
 
     def _call(self, fn: FnDecl, inputs: Env, check: bool) -> CallOutcome:
         if fn.body is None:
             raise Fault("UNIMPLEMENTED_FUNCTION", f"'{fn.name}' has no body")
+        if self._depth >= MAX_DEPTH:
+            raise Undecided(f"more than {MAX_DEPTH} calls inside each other")
+        self._depth += 1
         old = copy.deepcopy(inputs)
         if check:
             self._clauses(fn.requires, old, old, "call_precondition")
@@ -365,6 +410,7 @@ class Interpreter:
             frame.block(fn.body)
         except _Return as done:
             result = done.value
+        self._depth -= 1
         outcome = CallOutcome(result, {p.name: frame.env[p.name] for p in fn.params if p.mutable})
         if check:
             env = {**old, **outcome.mut, **({} if result is None else {"result": result})}
@@ -380,6 +426,8 @@ class Interpreter:
             if not holds:
                 raise Fault(rule, f"the clause on line {clause.span.line} is false", clause.span.line)
 
+
+_NOTHING = object()
 
 _SPEC: dict[type, Any] = {
     IntLit: Interpreter._s_literal, BoolLit: Interpreter._s_literal, VarExpr: Interpreter._s_name, OldExpr: Interpreter._s_old,
@@ -397,29 +445,39 @@ class _Frame:
         self.owner, self.fn, self.env, self.old, self.check = owner, fn, env, old, check
 
     def block(self, stmts: list[Stmt]) -> None:
-        declared: list[str] = []
-        for s in stmts:
-            self.owner._tick()
-            if isinstance(s, LetStmt):
-                self.env[s.name] = self.effect(s.value)
-                declared.append(s.name)
-            elif isinstance(s, AssignStmt):
-                self.assign(s.target, self.effect(s.value))
-            elif isinstance(s, IfStmt):
-                self.block(s.then_block if self.branch(s) else s.else_block or [])
-            elif isinstance(s, WhileStmt):
-                self.loop(s)
-            elif isinstance(s, AssertStmt):
-                if self.check:
-                    self.owner._clauses([s.expr], self.env, self.old, "assert")
-            elif isinstance(s, ReturnStmt):
-                raise _Return(None if s.value is None else self.effect(s.value))
-            elif isinstance(s, ExprStmt):
-                self.effect(s.expr)
-            else:
-                raise EvalError(f"cannot run {type(s).__name__}")
-        for name in declared:
-            del self.env[name]
+        hidden: Env = {}  # what the names that are declared here meant outside
+        try:
+            for s in stmts:
+                self.owner._tick()
+                if isinstance(s, LetStmt):
+                    value = self.effect(s.value)
+                    hidden.setdefault(s.name, self.env.get(s.name, _NOTHING))
+                    self.env[s.name] = value
+                else:
+                    self.statement(s)
+        finally:  # a return leaves the block as well
+            for name, value in hidden.items():
+                if value is _NOTHING:
+                    del self.env[name]
+                else:
+                    self.env[name] = value
+
+    def statement(self, s: Stmt) -> None:
+        if isinstance(s, AssignStmt):
+            self.assign(s.target, self.effect(s.value))
+        elif isinstance(s, IfStmt):
+            self.block(s.then_block if self.branch(s) else s.else_block or [])
+        elif isinstance(s, WhileStmt):
+            self.loop(s)
+        elif isinstance(s, AssertStmt):
+            if self.check:
+                self.owner._clauses([s.expr], self.env, self.old, "assert")
+        elif isinstance(s, ReturnStmt):
+            raise _Return(None if s.value is None else self.effect(s.value))
+        elif isinstance(s, ExprStmt):
+            self.effect(s.expr)
+        else:
+            raise EvalError(f"cannot run {type(s).__name__}")
 
     def branch(self, node: IfStmt | WhileStmt | IfExpr) -> bool:
         way = bool(self.expr(node.cond))

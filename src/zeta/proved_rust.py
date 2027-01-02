@@ -92,7 +92,7 @@ class _Fits(_Collector):
         self.asked: dict[int, list[Optional[Query]]] = {}  # id(expression) -> one entry per path, None if Z3 has no proof
 
     def load(self, checker: TypeChecker, reg: Z3TypeRegistry) -> None:
-        super().load(checker, _MachineInts(checker.structs, checker.enums))
+        super().load(checker, _MachineInts.of(checker))
 
     def _eval_exec_expr(self, expr: Expr, state: SymState, extra_conds: Optional[list[z3.BoolRef]] = None) -> z3.ExprRef:
         value = super()._eval_exec_expr(expr, state, extra_conds)

@@ -13,12 +13,13 @@ else is `unknown` and blocks.
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from typing import Any, Iterable, Optional
 
 import z3
 
-from zeta.ast_nodes import INT_BOUNDS, ArrayType, CallExpr, Expr, FnDecl, PrimitiveType, SpecFnDecl, StructType, TypeNode, type_to_str
+from zeta.ast_nodes import INT_BOUNDS, ArrayType, CallExpr, Expr, FnDecl, MapType, PrimitiveType, SpecFnDecl, StructType, TypeNode, type_to_str
 from zeta.auditor import MAX_CONCRETE_ARRAY, _blank, _has_array, _symbolic
 from zeta.cases import MISSING, GoldenCase
 from zeta.plugins import Budget, Finding, PluginContext, PluginOutput
@@ -36,6 +37,16 @@ Typed = list[tuple[z3.ExprRef, TypeNode]]
 
 class ValueMismatch(ValueError):
     """A concrete value does not belong to its declared type."""
+
+
+def map_key(text: Any, t: TypeNode) -> Any:
+    """JSON writes every key of an object as text. Anything that is not exactly how a key is written stays as it is."""
+    if isinstance(t, PrimitiveType) and isinstance(text, str):
+        if t.name == "bool":
+            return {"true": True, "false": False}.get(text, text)
+        if re.fullmatch(r"0|-?[1-9][0-9]{0,999}", text):
+            return int(text)
+    return text
 
 
 def to_z3(reg: Z3TypeRegistry, value: Any, t: TypeNode, where: str) -> z3.ExprRef:
@@ -63,6 +74,16 @@ def to_z3(reg: Z3TypeRegistry, value: Any, t: TypeNode, where: str) -> z3.ExprRe
         for i, item in enumerate(value):
             data = z3.Store(data, i, to_z3(reg, item, t.elem, f"{where}[{i}]"))
         return reg.array_sort_info(t).ctor(data, z3.IntVal(len(value)))
+    if isinstance(t, MapType):
+        if not isinstance(value, dict):
+            raise mismatch(f"got {value!r:.60}")
+        if len(value) > MAX_CASE_ARRAY:
+            raise mismatch(f"but it has more than {MAX_CASE_ARRAY} entries")
+        minfo, made = reg.map_sort_info(t), reg.default_value(t)
+        for key, item in value.items():
+            at = f"{where}[{key}]"
+            made = minfo.put(made, to_z3(reg, map_key(key, t.key), t.key, f"the key {at}"), to_z3(reg, item, t.val, at))
+        return made
     assert isinstance(t, StructType)
     if t.name in reg.enums:
         einfo = reg.enum_sort_info(t.name)
@@ -91,6 +112,14 @@ def from_model(reg: Z3TypeRegistry, model: z3.ModelRef, term: z3.ExprRef, t: Typ
         if not 0 <= length <= MAX_CONCRETE_ARRAY:
             raise ValueMismatch(f"array of length {length}")
         return [from_model(reg, model, z3.Select(data, i), t.elem) for i in range(length)]
+    if isinstance(t, MapType):
+        entry = term.sort().range()
+        keys, others = reg._map_entries(model, term, t)
+        if others or len(keys) > MAX_CONCRETE_ARRAY:
+            raise ValueMismatch("a map without end")
+        there = [k for k in keys if z3.is_true(model.eval(entry.recognizer(1)(z3.Select(term, k)), model_completion=True))]
+        found = {from_model(reg, model, k, t.key): from_model(reg, model, entry.accessor(1, 0)(z3.Select(term, k)), t.val) for k in there}
+        return dict(sorted(found.items()))
     if isinstance(t, StructType):
         if t.name in reg.enums:
             ev = model.eval(term, model_completion=True)
@@ -120,6 +149,12 @@ def differ(reg: Z3TypeRegistry, a: z3.ExprRef, b: z3.ExprRef, t: TypeNode) -> z3
         return z3.Or(info.len_acc(a) != info.len_acc(b), z3.And(
             0 <= k, k < info.len_acc(a), k < info.len_acc(b),
             differ(reg, z3.Select(info.data_acc(a), k), z3.Select(info.data_acc(b), k), t.elem)))
+    if isinstance(t, MapType):
+        minfo = reg.map_sort_info(t)
+        key = reg.fresh_const(reg.fresh_name("differs_at"), t.key)
+        return z3.And(*reg.type_bounds(key, t.key), z3.Or(
+            minfo.has(a, key) != minfo.has(b, key),
+            z3.And(minfo.has(a, key), minfo.has(b, key), differ(reg, minfo.get(a, key), minfo.get(b, key), t.val))))
     if isinstance(t, StructType):
         if t.name in reg.enums:
             return a != b
@@ -212,7 +247,7 @@ class ContractModel:
         found: list[Leaf] = []
 
         def visit(param: str, path: tuple[str, ...], t: TypeNode) -> None:
-            if isinstance(t, StructType):
+            if isinstance(t, StructType) and t.name not in self.reg.enums:
                 for f in self.reg.struct_sort_info(t.name).decl.fields:
                     visit(param, (*path, f.name), f.type_ann)
             else:
@@ -250,12 +285,10 @@ def _solver(timeout_ms: float, *claims: z3.BoolRef) -> z3.Solver:
 
 
 def _scalars(reg: Z3TypeRegistry, term: z3.ExprRef, t: TypeNode) -> list[z3.ExprRef]:
-    if isinstance(t, StructType):
-        if t.name in reg.enums:
-            return a != b
+    if isinstance(t, StructType) and t.name not in reg.enums:
         info = reg.struct_sort_info(t.name)
         return [s for f in info.decl.fields for s in _scalars(reg, info.accessors[f.name](term), f.type_ann)]
-    return [] if isinstance(t, ArrayType) else [term]
+    return [term] if isinstance(t, PrimitiveType) else []
 
 
 def _readable_model(solver: z3.Solver, scalars: list[z3.ExprRef]) -> z3.ModelRef:
@@ -314,9 +347,7 @@ def find(reg: Z3TypeRegistry, variables: Typed, claims: list[z3.BoolRef], budget
 def _short_arrays(reg: Z3TypeRegistry, term: z3.ExprRef, t: TypeNode) -> list[z3.BoolRef]:
     if isinstance(t, ArrayType):
         return [reg.array_sort_info(t).len_acc(term) <= max(SMALL_SIZES)]
-    if isinstance(t, StructType):
-        if t.name in reg.enums:
-            return a != b
+    if isinstance(t, StructType) and t.name not in reg.enums:
         info = reg.struct_sort_info(t.name)
         return [h for f in info.decl.fields for h in _short_arrays(reg, info.accessors[f.name](term), f.type_ann)]
     return []
@@ -333,8 +364,8 @@ def _shown(outputs: Values) -> dict[str, Any]:
 
 
 def _differences(a: Any, b: Any, where: str) -> list[tuple[str, Any, Any]]:
-    if isinstance(a, dict):
-        return [d for name in a for d in _differences(a[name], b[name], f"{where}.{name}")]
+    if isinstance(a, dict) and a.keys() == b.keys():
+        return [d for name in a for d in _differences(a[name], b[name], f"{where}.{name}" if str(name).isidentifier() else f"{where}[{name}]")]
     return [(where, a, b)] if a != b else []
 
 
@@ -345,7 +376,7 @@ def _text(value: Any) -> str:
 
 def _models(ctx: PluginContext) -> list[ContractModel]:
     checker = typecheck_program(ctx.program)
-    reg = Z3TypeRegistry(checker.structs)
+    reg = Z3TypeRegistry.of(checker)
     return [ContractModel(fn, checker, reg) for fn in checker.fns.values()]
 
 
