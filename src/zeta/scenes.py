@@ -27,7 +27,7 @@ import json
 import random
 from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
-from typing import Any, Callable, Iterable, Iterator, Optional
+from typing import Any, Callable, Iterable, Iterator, Mapping, Optional
 
 import z3
 
@@ -35,10 +35,12 @@ from zeta.ast_nodes import (
     INT_BOUNDS,
     ArrayType,
     CallExpr,
+    EnumDecl,
     Expr,
     FnDecl,
     IntLit,
     Item,
+    MapType,
     PrimitiveType,
     Program,
     SpecFnDecl,
@@ -46,11 +48,14 @@ from zeta.ast_nodes import (
     StructType,
     TypeNode,
     is_bool_type,
+    is_int_type,
     type_to_str,
     types_equal,
 )
-from zeta.contract_checks import ContractModel, Leaf, Outcome, Typed, ValueMismatch, differ, find, from_model, to_z3
-from zeta.edges import Edges, can_answer
+from zeta.contract_checks import (
+    FEW_ITEMS, MAX_CASE_ARRAY, MAX_LONG_ARRAY, ContractModel, Leaf, Outcome, Typed, ValueMismatch, differ, equals, find, fits_in_small, from_model, has_items, to_z3, with_text_keys, with_typed_keys
+)
+from zeta.edges import Edges, has_result
 from zeta.influence import NOTHING, RESULT, VALID, Influence, aspects
 from zeta.instances import ground, limit_work
 from zeta.interp import Env, Interpreter, Undecided, Undefined, conforms, same
@@ -61,7 +66,8 @@ from zeta.typecheck import typecheck_program
 from zeta.verifier import Z3TypeRegistry
 
 MAX_OPTIONS = 4
-MAX_ITEMS = 400  # nobody has to read them one by one: the page shows how many there are, and equal ones together
+_MANY = 16  # items of an array that nobody wants to choose one by one
+MAX_ITEMS = MAX_LONG_ARRAY  # nobody has to read them one by one: the page shows how many there are, and equal ones together
 MAX_CODES = 12  # a number that can only take this many values is treated as a code, such as the state of an order
 _FUEL = 200_000
 _VAST = 10**15  # nobody expects a limit up here; where a 64-bit number ends is a matter for the system, not for a reviewer
@@ -74,6 +80,7 @@ _STRATEGIES: tuple[tuple[bool, dict[str, Any]], ...] = (
     (False, {}), (True, {"smt.mbqi": False}), (False, {"smt.random_seed": 7}), (True, {}), (False, {"smt.arith.solver": 2}), (False, {"auto_config": False}))
 
 Path = tuple[str, ...]  # a parameter name followed by struct field names
+Code = int | str  # a small number, or a value of an enum such as "State::Open": its name, because its position can change
 
 
 # ---------------------------------------------------------------------------
@@ -87,7 +94,7 @@ class Case:
     inputs: Env
 
     def to_dict(self) -> dict[str, Any]:
-        return {"kind": "case", "function": self.function, "inputs": self.inputs}
+        return {"kind": "case", "function": self.function, "inputs": with_text_keys(self.inputs)}
 
 
 @dataclass
@@ -97,7 +104,7 @@ class Choice:
     options: list[Env] = field(default_factory=list)  # {"result": value, "mut": {name: value}}, either may be absent
 
     def to_dict(self) -> dict[str, Any]:
-        return {"kind": "choice", "function": self.function, "inputs": self.inputs, "options": self.options}
+        return {"kind": "choice", "function": self.function, "inputs": with_text_keys(self.inputs), "options": with_text_keys(self.options)}
 
 
 @dataclass
@@ -107,14 +114,14 @@ class Limit:
     path: Path
 
     def to_dict(self) -> dict[str, Any]:
-        return {"kind": "limit", "function": self.function, "inputs": self.inputs, "path": list(self.path)}
+        return {"kind": "limit", "function": self.function, "inputs": with_text_keys(self.inputs), "path": list(self.path)}
 
 
 @dataclass
 class Reach:
     function: str
     path: Path
-    values: list[int]  # all values that can occur under the contract, and their neighbours
+    values: list[int] | list[str]  # all values that can occur under the contract, and their neighbours; every value of an enum
 
     inputs: Env = field(default_factory=dict)
 
@@ -172,11 +179,11 @@ class Span:
     function: str
     inputs: Env  # a borderline situation in which the answer is yes; empty: everything else is as favourable as can be
     path: Path
-    values: Optional[list[int]] = None  # for codes: judge each of these; otherwise people give a range with exceptions
-    aim: Optional[int] = None  # the result that is asked about, for a function that answers with a code instead of yes or no
+    values: Optional[list[int] | list[str]] = None  # for codes: judge each of these; otherwise people give a range with exceptions
+    aim: Optional[Code] = None  # the result that is asked about, for a function that answers with a code instead of yes or no
 
     def to_dict(self) -> dict[str, Any]:
-        return {"kind": "span", "function": self.function, "inputs": self.inputs, "path": list(self.path), "values": self.values,
+        return {"kind": "span", "function": self.function, "inputs": with_text_keys(self.inputs), "path": list(self.path), "values": self.values,
                 **({} if self.aim is None else {"result": self.aim})}
 
 
@@ -192,7 +199,7 @@ class Answer:
     right: frozenset[int] = frozenset()  # Choice: indices of the options that are right
     low: Optional[int] = None  # Limit: None is "no limit, as far as the system can store the result"; see Explorer.settled
     high: Optional[int] = None
-    values: frozenset[int] = frozenset()  # Reach, and Span for codes
+    values: frozenset[Any] = frozenset()  # Reach, and Span for codes
     matters: frozenset[Path] = frozenset()  # Matters: the inputs that can change what comes out
     limited: frozenset[Path] = frozenset()  # Matters: the others of which some values are not acceptable
     gaps: frozenset[int] = frozenset()  # Limit and Span: exceptions between `low` and `high`
@@ -211,8 +218,8 @@ class Fact:
     outcome: Optional[Env] = None
     open: frozenset[Path] = frozenset()  # "case": the outcome is the only right one, except for these parts
     path: Path = ()
-    of: Optional[tuple[int, ...]] = None  # "span" about codes: the values that were judged
-    aim: Optional[int] = None  # "span" about a result that is a code
+    of: Optional[tuple[Code, ...]] = None  # "span" about codes: the values that were judged
+    aim: Optional[Code] = None  # "span" about a result that is a code
     output: Path = ("result",)  # "decides": the part of the outcome
 
 
@@ -254,12 +261,22 @@ def get(values: Env, path: Path) -> Any:
     return value
 
 
-def _default_plain_elem(t: TypeNode, structs: dict[str, StructDecl]) -> Any:
+def blank(t: TypeNode, structs: Mapping[str, StructDecl], enums: Mapping[str, EnumDecl]) -> Any:
+    """A value of the type with nothing in it."""
     if isinstance(t, ArrayType):
         return []
+    if isinstance(t, MapType):
+        return {}
     if isinstance(t, StructType):
-        return {f.name: _default_plain_elem(f.type_ann, structs) for f in structs[t.name].fields}
+        if t.name in enums:
+            return f"{t.name}::{enums[t.name].variants[0]}"
+        return {f.name: blank(f.type_ann, structs, enums) for f in structs[t.name].fields}
     return False if is_bool_type(t) else 0
+
+
+def variants(t: TypeNode, enums: Mapping[str, EnumDecl]) -> list[str]:
+    """All values of an enum, in the order of their declaration. Nothing for any other type."""
+    return [f"{t.name}::{v}" for v in enums[t.name].variants] if isinstance(t, StructType) and t.name in enums else []
 
 
 def put(values: Env, path: Path, new: Any, *, fill: Any = 0) -> Env:
@@ -269,6 +286,8 @@ def put(values: Env, path: Path, new: Any, *, fill: Any = 0) -> Env:
         base = path[:-1]
         arr = list(get(values, base))
         n = max(0, int(new))
+        if n > max(len(arr), MAX_CASE_ARRAY):
+            raise Undecided(f"nobody writes down {n} items")  # somebody's answer may name any number
         if n <= len(arr):
             resized = arr[:n]
         else:
@@ -288,8 +307,8 @@ def shaped(values: Env) -> Env:
 
 
 def scalar_paths(name: str, t: TypeNode, structs: dict[str, StructDecl]) -> Iterator[tuple[Path, TypeNode]]:
-    """The scalars and arrays of a value, reached through struct fields."""
-    if isinstance(t, StructType):
+    """The scalars, arrays and maps of a value, reached through struct fields. A value of an enum is a scalar."""
+    if isinstance(t, StructType) and t.name in structs:
         for f in structs[t.name].fields:
             for path, inner in scalar_paths(f.name, f.type_ann, structs):
                 yield (name, *path), inner
@@ -297,31 +316,64 @@ def scalar_paths(name: str, t: TypeNode, structs: dict[str, StructDecl]) -> Iter
         yield (name,), t
 
 
-def variations(value: Any, others: Iterable[int] = ()) -> Iterator[Any]:
-    """Copies of a plain value with one thing changed: a flag flipped, a number off by one or mixed up with another."""
+@dataclass(frozen=True)
+class Kinds:
+    """What the names of types stand for. Plain values alone do not say which other keys or variants there are."""
+
+    structs: Mapping[str, StructDecl]
+    enums: Mapping[str, EnumDecl]
+
+
+def variations(value: Any, others: Iterable[int] = (), t: Optional[TypeNode | Mapping[str, TypeNode]] = None, kinds: Optional[Kinds] = None) -> Iterator[Any]:
+    """Copies of a plain value with one thing changed: a flag flipped, a number off by one or mixed up with another, an entry
+    that is missing or that should not be there. `t` is its type, or the type of each name if it is a record of values."""
     if isinstance(value, bool):
         yield not value
     elif isinstance(value, int):
         yield from sorted({value - 1, value + 1, 0, -value, *others} - {value})
+    elif isinstance(value, str):
+        yield from (v for v in variants(t, kinds.enums) if v != value) if isinstance(t, TypeNode) and kinds is not None else ()
+    elif isinstance(t, MapType):
+        assert isinstance(value, dict)
+        yield from _other_entries(value, list(others), t, kinds)
     elif isinstance(value, dict):
+        types: Mapping[str, TypeNode] = t if isinstance(t, Mapping) else {
+            f.name: f.type_ann for f in kinds.structs[t.name].fields} if isinstance(t, StructType) and kinds is not None else {}
         for name, item in value.items():
-            for changed in variations(item, others):
+            for changed in variations(item, others, types.get(name), kinds):
                 yield {**value, name: changed}
     elif value:
         yield value[:-1]
         yield [*value, value[-1]]
         yield value[::-1]
         for i, item in enumerate(value[:4]):
-            for changed in variations(item, others):
+            for changed in variations(item, others, t.elem if isinstance(t, ArrayType) else None, kinds):
                 yield [*value[:i], changed, *value[i + 1:]]
 
 
+def _other_entries(value: dict[Any, Any], others: list[int], t: MapType, kinds: Optional[Kinds]) -> Iterator[dict[Any, Any]]:
+    """A map without one of its entries, with a wrong value in one, under another key, and with one more."""
+    keys: list[Any] = [False, True] if is_bool_type(t.key) else variants(t.key, kinds.enums) if kinds is not None else []
+    free = [k for k in keys or sorted({*others, *(k + 1 for k in value)} or {0, 1}) if k not in value][:4]
+    for key, item in list(value.items())[:4]:
+        rest = {k: v for k, v in value.items() if k != key}
+        yield rest
+        for changed in variations(item, others, t.val, kinds):
+            yield {**value, key: changed}
+        for other in free[:2]:
+            yield {**rest, other: item}
+    new = next(iter(value.values())) if value else None if kinds is None else blank(t.val, kinds.structs, kinds.enums)
+    if new is not None:
+        for other in free:
+            yield {**value, other: new}
+
+
 def numbers(value: Any) -> set[int]:
-    if isinstance(value, dict):
-        return set().union(*map(numbers, value.values()))
+    if isinstance(value, dict):  # the names of fields are strings, and so are the values of enums
+        return set().union(*map(numbers, value.values()), *map(numbers, value))
     if isinstance(value, list):
         return set().union(*map(numbers, value))
-    return set() if isinstance(value, bool) else {value}
+    return set() if isinstance(value, (bool, str)) else {value}
 
 
 def type_range(t: TypeNode) -> tuple[Optional[int], Optional[int]]:
@@ -366,8 +418,11 @@ class Contract:
     def _agrees_limit(self, fn: FnDecl, fact: Fact) -> Optional[bool]:
         if fact.says.other:
             return None
-        t = next(t for p in fn.params for path, t in scalar_paths(p.name, p.type_ann, self.interp.structs) if path == fact.path)
-        bottom, top = type_range(t)
+        sizes = fact.path[-1] == "#"
+        bottom, top = (0, MAX_ITEMS) if sizes else type_range(next(
+            t for p in fn.params for path, t in scalar_paths(p.name, p.type_ann, self.interp.structs) if path == fact.path))
+        if sizes and not get(fact.inputs, fact.path[:-1]):
+            return None  # nobody said which items there would be, see Edges._any_items()
         low, high = fact.says.low, fact.says.high
         low_end = low if low is not None else bottom if bottom is not None else -_FAR
         high_end = high if high is not None else top if top is not None else _FAR
@@ -378,7 +433,7 @@ class Contract:
             if (bottom is None or bottom <= v) and (top is None or v <= top):
                 if self.interp.accepts_input(fn, put(fact.inputs, fact.path, v)) != Edges.claims(fact.says, v, None):
                     return False
-        return True
+        return None if sizes else True
 
     def _agrees_span(self, fn: FnDecl, fact: Fact) -> Optional[bool]:
         """False if one of a few values is certainly treated otherwise. The outcome is not known, so nothing else is certain."""
@@ -398,18 +453,22 @@ class Contract:
             assert isinstance(arr_t, ArrayType)
             t: TypeNode = PrimitiveType("int", None)  # type: ignore[arg-type]
             bottom, top = 0, MAX_ITEMS
-            fill = _default_plain_elem(arr_t.elem, self.interp.structs)
+            fill = blank(arr_t.elem, self.interp.structs, self.interp.enums)
         else:
             t = next(t for p in fn.params for path, t in scalar_paths(p.name, p.type_ann, self.interp.structs) if path == fact.path)
-            bottom, top = type_range(t)
+            bottom, top = type_range(t) if isinstance(t, PrimitiveType) else (None, None)
             fill = 0
-        ends = {v for v in (get(fact.inputs, fact.path), fact.says.low, fact.says.high, *fact.says.gaps, *numbers(fact.inputs)) if v is not None}
+        made_up = is_len and not get(fact.inputs, fact.path[:-1])  # see Edges._any_items()
+        ends = {v for v in (get(fact.inputs, fact.path), fact.says.low, fact.says.high, *fact.says.gaps, *numbers(fact.inputs)) if isinstance(v, int)}
         for v in sorted(fact.of if fact.of is not None else {v + d for v in ends for d in (-1, 0, 1)}):
-            if fact.says.other or abs(v) >= _VAST or (bottom is not None and v < bottom) or (top is not None and v > top):
+            if fact.says.other or not isinstance(v, str) and (abs(v) >= _VAST or bottom is not None and v < bottom or top is not None and v > top):
                 continue
             inputs, yes = put(fact.inputs, fact.path, bool(v) if is_bool_type(t) else v, fill=fill), Edges.claims(fact.says, v, fact.of)
+            if made_up and yes and v:
+                continue  # with these items the answer may be no, but there may be others
             others = [not yes] if fact.aim is None else [fact.aim] if not yes else [
-                r for r in range(-1, MAX_CODES + 1) if r != fact.aim and conforms(r, fn.return_type, self.interp.structs)]
+                r for r in variants(fn.return_type, self.interp.enums) or range(-1, MAX_CODES + 1)
+                if r != fact.aim and conforms(r, fn.return_type, self.interp.structs, self.interp.enums)]
             after = {p.name: inputs[p.name] for p in fn.params if p.mutable}
             yield inputs, yes, [{**after, "result": r} for r in others]
 
@@ -474,7 +533,8 @@ class Explorer:
     def __init__(self, items: list[Item], query_ms: int = 3000, examples: Optional[dict[str, Env]] = None) -> None:
         self.items, self.query_ms = items, query_ms
         self.checker = typecheck_program(Program(list(items)))
-        self.structs = self.checker.structs
+        self.structs, self.enums = self.checker.structs, self.checker.enums
+        self.kinds = Kinds(self.structs, self.enums)
         self.reg = Z3TypeRegistry.of(self.checker)
         self.models = {fn.name: ContractModel(fn, self.checker, self.reg) for fn in self.checker.fns.values()}
         self.contract = Contract(items)
@@ -514,7 +574,7 @@ class Explorer:
         if self._grounded(variables, claims):
             return True
         rounds = [(i, ms) for ms in (300, self.query_ms // 2, 2 * self.query_ms) for i in range(len(_STRATEGIES))]
-        answer = self._attempts(variables, claims, rounds)
+        answer = self._attempts(variables, claims, [*rounds[:1], (FEW_ITEMS, 300), *rounds[1:]])
         return True if answer == z3.unsat else False if answer == z3.sat else None
 
     def bounds(self, variables: Typed) -> list[z3.BoolRef]:
@@ -536,6 +596,10 @@ class Explorer:
         """Try several strategies in turn. A proof that one of them misses for seconds often takes another no time."""
         formulas = self.bounds(variables) + list(claims)
         for i, timeout_ms in rounds:
+            if i == FEW_ITEMS:
+                if any(has_items(self.reg, t) for _, t in variables) and fits_in_small(self.reg, variables, list(claims), timeout_ms):
+                    return z3.sat
+                continue
             simple, options = _STRATEGIES[i]
             solver = z3.SimpleSolver() if simple else z3.Solver()
             limit_work(solver, timeout_ms)
@@ -546,37 +610,52 @@ class Explorer:
                 return answer
         return z3.unknown
 
-    def _template(self, t: TypeNode, guide: Any, leaves: list[tuple[z3.ExprRef, TypeNode, Any]]) -> tuple[z3.ExprRef, Any]:
-        """A term with the array lengths of `guide` and a fresh variable for every scalar, plus the same as plain values."""
+    def _template(self, t: TypeNode, guide: Any, leaves: list[tuple[z3.ExprRef, TypeNode, Any]], apart: list[z3.BoolRef],
+                  alike: bool = False) -> tuple[z3.ExprRef, Any]:
+        """A term with the sizes of `guide` and a fresh variable for every scalar, plus the same as plain values. `apart` gets
+        the claims that the keys of a map are different. `alike`: the items of a long array are all the same."""
         if isinstance(t, ArrayType):
             info = self.reg.array_sort_info(t)
             data, plain = z3.K(z3.IntSort(), self.reg.default_value(t.elem)), []
+            one = self._template(t.elem, guide[0], leaves, apart, alike) if alike and len(guide) > _MANY else None
             for i, item in enumerate(guide):
-                term, inner = self._template(t.elem, item, leaves)
+                term, inner = one or self._template(t.elem, item, leaves, apart, alike)
                 data = z3.Store(data, i, term)
                 plain.append(inner)
             return info.ctor(data, z3.IntVal(len(guide))), plain
-        if isinstance(t, StructType):
+        if isinstance(t, MapType):
+            minfo, made, pairs, keys = self.reg.map_sort_info(t), self.reg.default_value(t), [], []
+            for key_guide, item in guide.pairs if isinstance(guide, _Entries) else guide.items():
+                key, plain_key = self._template(t.key, key_guide, leaves, apart)
+                term, inner = self._template(t.val, item, leaves, apart, alike)
+                made = minfo.put(made, key, term)
+                pairs.append((plain_key, inner))
+                keys.append(key)
+            apart += [z3.Distinct(*keys)] if len(keys) > 1 else []
+            return made, _Entries(pairs)
+        if isinstance(t, StructType) and t.name not in self.enums:
             info = self.reg.struct_sort_info(t.name)
             if not info.decl.fields:
                 return self.reg.default_value(t), {}
-            parts = {f.name: self._template(f.type_ann, guide[f.name], leaves) for f in info.decl.fields}
+            parts = {f.name: self._template(f.type_ann, guide[f.name], leaves, apart, alike) for f in info.decl.fields}
             return info.ctor(*[term for term, _ in parts.values()]), {name: plain for name, (_, plain) in parts.items()}
         term = self.reg.fresh_const(self.reg.fresh_name("near"), t)
         leaves.append((term, t, guide))
-        return term, term
+        return term, (term, t)
 
     def near(self, variables: Typed, claims: list[z3.BoolRef], guide: list[Any]) -> Any:
         """Like find(), but as close to `guide` as the claims allow. Every scalar of `guide` may be a tuple of wishes."""
         found = self._find(variables, *claims)
         if not isinstance(found, list) or not variables:
             return found
-        for wish in (guide, [_merge(f, g) for f, g in zip(found, guide)]):
+        merged = [_merge(f, g, t, self.kinds) for f, g, (_, t) in zip(found, guide, variables)]
+        for wish, alike in ((guide, False), *([(merged, True)] if any(map(_is_long, merged)) else []), (merged, False)):
             leaves: list[tuple[z3.ExprRef, TypeNode, Any]] = []
-            shape = [self._template(t, w, leaves) for (_, t), w in zip(variables, wish)]
+            apart: list[z3.BoolRef] = []
+            shape = [self._template(t, w, leaves, apart, alike) for (_, t), w in zip(variables, wish)]
             solver = z3.Solver()
             limit_work(solver, 300)
-            solver.add(*[b for term, t, _ in leaves for b in self.reg.type_bounds(term, t)])
+            solver.add(*[b for term, t, _ in leaves for b in self.reg.type_bounds(term, t)], *apart)
             solver.add(*[z3.simplify(z3.substitute(c, *[(v, term) for (v, _), (term, _) in zip(variables, shape)])) for c in claims])
             if solver.check() != z3.sat:
                 continue
@@ -601,8 +680,8 @@ class Explorer:
         def holds(claim: z3.BoolRef) -> bool:
             return z3.is_true(model.eval(claim, model_completion=True))
 
-        claims = [term == w for w in wishes]
-        if not is_bool_type(t):
+        claims = [equals(term, w) for w in wishes]
+        if is_int_type(t):
             claims += [z3.And(w - d <= term, term <= w + d) for w in wishes[:1] for d in (1, 10)]
             claims += [z3.And(-limit <= term, term <= limit) for limit in (10, 1000, 1_000_000)]
         for claim in claims:
@@ -621,7 +700,10 @@ class Explorer:
             return [self._read(model, item) for item in plain]
         if isinstance(plain, dict):
             return {name: self._read(model, item) for name, item in plain.items()}
-        return from_model(self.reg, model, plain, PrimitiveType("bool" if z3.is_bool(plain) else "int", None))  # type: ignore[arg-type]
+        if isinstance(plain, _Entries):
+            return dict(sorted(((self._read(model, k), self._read(model, v)) for k, v in plain.pairs), key=lambda entry: entry[0]))
+        term, t = plain
+        return from_model(self.reg, model, term, t)
 
     def constants(self, model: ContractModel, inputs: Env) -> Outcome:
         return {name: to_z3(self.reg, value, model.param_types[name], name) for name, value in inputs.items()}
@@ -634,7 +716,13 @@ class Explorer:
         """A guide for near(): `choose(type, k)` lists the wishes for the k-th scalar."""
         if isinstance(t, ArrayType):
             return [self._wishes(t.elem, number, choose) for _ in range(3)]
+        if isinstance(t, MapType):  # small keys, which are easy to tell from amounts
+            keys = [False, True] if is_bool_type(t.key) else variants(t.key, self.enums) or [1, 2, 3, 4, 5, 6]
+            return _Entries([((*keys[i:], *keys[:i]), self._wishes(t.val, number, choose)) for i in range(min(2, len(keys)))])
         if isinstance(t, StructType):
+            if named := variants(t, self.enums):
+                k = next(number) % len(named)
+                return (*named[k:], *named[:k])
             return {f.name: self._wishes(f.type_ann, number, choose) for f in self.structs[t.name].fields}
         return (False, True) if is_bool_type(t) else choose(t, next(number))
 
@@ -646,8 +734,10 @@ class Explorer:
 
     def _example(self, model: ContractModel, hint: Optional[Env]) -> Optional[Env]:
         """A typical acceptable input with different round numbers, so that mixed-up fields become visible."""
-        if hint is not None and self._accepts(model.fn.name, hint):
-            return copy.deepcopy(hint)
+        if hint is not None:
+            hint = {n: with_typed_keys(v, model.param_types[n], self.structs) if n in model.param_types else v for n, v in hint.items()}
+            if self._accepts(model.fn.name, hint):
+                return copy.deepcopy(hint)
         return self._inputs(model, lambda t, k: (*_NICE[k % 7:], *_NICE[:k % 7], *_SMALL[k % 4:], *_SMALL[:k % 4]))
 
     def _accepts(self, function: str, inputs: Env) -> Optional[bool]:
@@ -713,11 +803,16 @@ class Explorer:
     def _leaves(self, model: ContractModel) -> list[tuple[Path, TypeNode]]:
         return [leaf for name, t in model.param_types.items() for leaf in scalar_paths(name, t, self.structs)]
 
-    def reach(self, function: str, path: Path) -> Optional[list[int]]:
+    def reach(self, function: str, path: Path) -> Optional[list[Any]]:
         """All values that occur at `path` in acceptable inputs, or None if they are many. Raises Undecided."""
         model = self.models[function]
         x = model.get(model.inputs, Leaf(path[0], path[1:], PrimitiveType("int", None)))  # type: ignore[arg-type]
         inputs = model.typed(model.inputs)
+        if named := variants(dict(self._leaves(model))[path], self.enums):
+            missing = {v: self._never(inputs, model.requires, equals(x, v)) for v in named}
+            if None in missing.values():
+                raise Undecided(f"Z3 cannot tell which values of {'.'.join(path)} occur in {function}")
+            return [v for v in named if not missing[v]]
         if any(not -1 <= get(known, path) <= MAX_CODES and self._accepts(function, known) for known in self._known_inputs(function)):
             return None
         few = self._never(inputs, model.requires, z3.Or(x < -1, x > MAX_CODES))
@@ -732,16 +827,18 @@ class Explorer:
                 values.append(v)
         return values
 
-    def codes(self, function: str) -> dict[Path, list[int]]:
+    def codes(self, function: str) -> dict[Path, list[Any]]:
         """The inputs of a fn that can only take a few values, such as the state of an order. Raises Undecided."""
         found = {path: self.reach(function, path) for path, t in self._leaves(self.models[function])
-                 if not isinstance(t, ArrayType) and not is_bool_type(t)}
+                 if is_int_type(t) or variants(t, self.enums)}
         return {path: values for path, values in found.items() if values}
 
     def _limits(self, model: ContractModel, example: Env) -> Iterator[tuple[Limit, Answer]]:
         """One question for each number that can vary while everything else stays as it is."""
         for path, t in self._leaves(model):
-            if isinstance(t, ArrayType) or is_bool_type(t):
+            if isinstance(t, ArrayType):
+                yield from self._limits_of_length(model, example, (*path, "#"))
+            if not is_int_type(t):
                 continue
             inputs: Optional[Env] = example
             limits = self.interval(model.fn.name, example, path)
@@ -756,6 +853,26 @@ class Explorer:
             if inputs is not None and limits is not None:
                 yield Limit(model.fn.name, inputs, path), Answer(True, low=limits[0], high=limits[1])
 
+    def _limits_of_length(self, model: ContractModel, example: Env, path: Path) -> Iterator[tuple[Limit, Answer]]:
+        """How many items there may be, if that is more than anybody can be shown. For less, _resized() shows them."""
+        if max(self._named(), default=0) <= MAX_ITEMS or path[:-1] not in self.influence.mentions(model.fn.name).requires:
+            return
+        for items in ([item] * len(get(example, path[:-1])) for item in get(example, path[:-1])[:3]):  # equal ones say nothing about the end
+            if self._accepts(model.fn.name, alike := put(example, path[:-1], items)):
+                example = alike
+                break
+        try:
+            limits = self.edges.line(model.fn.name, example, path, valid=True)
+        except Undecided:
+            return
+        if limits is not None and limits.allowed and not limits.other and max(limits.low or 0, limits.high or 0) > MAX_ITEMS:
+            yield Limit(model.fn.name, example, path), limits
+
+    def _named(self) -> set[int]:
+        """The numbers that say what is acceptable."""
+        clauses = [c for item in self.items for c in ([item.body] if isinstance(item, SpecFnDecl) else item.requires if isinstance(item, FnDecl) else [])]
+        return {node.value for c in clauses for _, node, _, _ in walk(c) if isinstance(node, IntLit)}
+
     # ------------------------------------------------------------------
     # Outcomes
     # ------------------------------------------------------------------
@@ -765,24 +882,22 @@ class Explorer:
         for name, u in model.param_types.items():
             if types_equal(t, u) and not isinstance(t, PrimitiveType):
                 return inputs[name]
-        if isinstance(t, ArrayType):
-            return []
-        if isinstance(t, StructType):
+        if isinstance(t, StructType) and t.name in self.structs:
             return {f.name: self._guess(f.type_ann, inputs, model) for f in self.structs[t.name].fields}
-        return False if is_bool_type(t) else 0
+        return blank(t, self.structs, self.enums)
 
     def right_outcome(self, model: ContractModel, inputs: Env) -> Optional[Env]:
         """An outcome this contract permits. What the contract leaves open stays as it was."""
         guide = {name: inputs[name] if name != "result" else self._guess(t, inputs, model) for name, t in model.output_types.items()}
         known = numbers(inputs)
-        for values in [guide, *variations(guide, {*range(-1, 6), *known})] if guide else []:
+        for values in [guide, *variations(guide, {*range(-1, 6), *known}, model.output_types, self.kinds)] if guide else []:
             if self._permits(model.fn.name, inputs, values):
                 return shaped(values)
         return self._outcome(model, inputs, [model], guide)
 
     def _possible(self, function: str, outcome: Env) -> bool:
         types = self.models[function].output_types
-        return outcome.keys() == types.keys() and all(conforms(outcome[n], t, self.structs) for n, t in types.items())
+        return outcome.keys() == types.keys() and all(conforms(outcome[n], t, self.structs, self.enums) for n, t in types.items())
 
     def _permits(self, function: str, inputs: Env, outcome: Env) -> Optional[bool]:
         """Whether this contract permits a complete outcome for acceptable inputs; None if it is not a possible value."""
@@ -850,7 +965,7 @@ class Explorer:
         if self._undefined(twins):
             return "undefined"
         for i in relevant:
-            if self.questions[i].function in twins and self._looser(i, twins[self.questions[i].function], mutant.part):
+            if (twin := twins.get(self.questions[i].function)) is not None and (self._looser(i, twin, mutant.part) or self._opposite(i, twin, other)):
                 return i
         if not extend:
             harmless = all(self._never(variables, *claims) for name, twin in twins.items() for variables, claims in self._differences(self.models[name], twin))
@@ -939,7 +1054,7 @@ class Explorer:
         if key not in self._outcomes_near:
             right, interp, fn = flat(fact.outcome), self.contract.interp, self.models[fact.function].fn
             found = self._outcomes_near[key] = []
-            for values in variations(right, numbers(fact.inputs) | numbers(right)):
+            for values in variations(right, numbers(fact.inputs) | numbers(right), self.models[fact.function].output_types, self.kinds):
                 if not self._possible(fact.function, values):
                     continue
                 broken = set()
@@ -964,7 +1079,7 @@ class Explorer:
     def _looser(self, i: int, twin: ContractModel, part: str = "") -> bool:
         """Ask Z3 for another outcome that the near miss permits although the person said there is only one."""
         fact = self.facts[i][-1]
-        if fact.kind == "span":
+        if fact.kind == "span" or fact.kind == "limit" and fact.path[-1] == "#":
             return self.edges.agrees(fact, twin) is False
         if fact.kind != "case" or part == "requires":
             return False
@@ -973,6 +1088,10 @@ class Explorer:
         old, post = self.constants(model, fact.inputs), model.after
         found = self._find(model.typed(post), twin.ensures(post, old), self._unlike(model, post, right, fact.open))
         return isinstance(found, list)
+
+    def _opposite(self, i: int, twin: ContractModel, other: Contract) -> bool:
+        """Does the near miss say the opposite, provably, where trying values does not help?"""
+        return any(other.agrees(f) is None and self._refuted(f, twin) for f in self.facts[i] if f.kind in ("input", "outcome", "case"))
 
     def _unlike(self, model: ContractModel, post: Outcome, right: Env, open_: frozenset[Path] = frozenset()) -> z3.BoolRef:
         """`post` differs from `right` in a part that is not open."""
@@ -1055,7 +1174,7 @@ class Explorer:
         self.questions.append(question)
         self.facts.append(facts_of(question, answer))
         i = len(self.questions) - 1
-        if self.tells_apart(i, mutant, other) or (twin is not None and self._looser(i, twin)):
+        if self.tells_apart(i, mutant, other) or (twin is not None and (self._looser(i, twin) or self._opposite(i, twin, other))):
             return i
         self.questions.pop()
         self.facts.pop()
@@ -1099,9 +1218,7 @@ class Explorer:
     def _resized(self, function: str) -> Iterator[Env]:
         """The typical example with one array as long as a number in the contract, or longer or shorter by one."""
         example, model = self.examples[function], self.models[function]
-        clauses = [c for item in self.items for c in ([item.body] if isinstance(item, SpecFnDecl) else item.requires if isinstance(item, FnDecl) else [])]
-        said = {node.value for c in clauses for _, node, _, _ in walk(c) if isinstance(node, IntLit)}
-        sizes = sorted({n + d for n in said for d in (-1, 0, 1) if 0 <= n + d <= MAX_ITEMS})
+        sizes = sorted({n + d for n in self._named() for d in (-1, 0, 1) if 0 <= n + d <= MAX_ITEMS})
         for path, t in self._leaves(model) if example is not None else ():
             if isinstance(t, ArrayType):
                 items = get(example, path) or [self._random(t.elem, random.Random(0))]
@@ -1118,8 +1235,8 @@ class Explorer:
                     seen.append(inputs)
             found = self._inputs_near[function] = []
             for base in seen:
-                for inputs in variations(base, numbers(base)):
-                    if all(conforms(inputs[n], t, self.structs) for n, t in model.param_types.items()):
+                for inputs in variations(base, numbers(base), model.param_types, self.kinds):
+                    if all(conforms(inputs[n], t, self.structs, self.enums) for n, t in model.param_types.items()):
                         accepted = self._accepts(function, inputs)
                         if accepted is not None:
                             found.append((inputs, accepted))
@@ -1224,6 +1341,10 @@ class Explorer:
     def _random(self, t: TypeNode, rng: random.Random) -> Any:
         if isinstance(t, ArrayType):
             return [self._random(t.elem, rng) for _ in range(rng.randint(0, 3))]
+        if isinstance(t, MapType):
+            return {self._random(t.key, rng): self._random(t.val, rng) for _ in range(rng.randint(0, 3))}
+        if named := variants(t, self.enums):
+            return rng.choice(named)
         if isinstance(t, StructType):
             return {f.name: self._random(f.type_ann, rng) for f in self.structs[t.name].fields}
         if is_bool_type(t):
@@ -1239,7 +1360,7 @@ class Explorer:
 
             def keep(inputs: Env) -> None:
                 key = json.dumps(inputs, sort_keys=True)
-                if key not in seen and len(found) < 400 and all(conforms(inputs[n], t, self.structs) for n, t in model.param_types.items()):
+                if key not in seen and len(found) < 400 and all(conforms(inputs[n], t, self.structs, self.enums) for n, t in model.param_types.items()):
                     seen.add(key)
                     if self._accepts(name, inputs):
                         found.append(inputs)
@@ -1251,7 +1372,7 @@ class Explorer:
             for inputs in found:  # grows while it is read
                 if len(found) >= 400:
                     break
-                for changed in variations(inputs, numbers(inputs)):
+                for changed in variations(inputs, numbers(inputs), model.param_types, self.kinds):
                     keep(changed)
         return self._pool[name]
 
@@ -1355,11 +1476,16 @@ class Explorer:
             return None if None in found.values() else Answer(True, compared=frozenset(p for p in found if found[p]))
         if isinstance(question, Reach):
             return Answer(True, values=frozenset(self.reach(name, question.path) or ()) & frozenset(question.values))
+        if isinstance(question, Limit) and question.path[-1] == "#":
+            try:
+                return self.edges.line(name, question.inputs, question.path, valid=True)
+            except Undecided:
+                return None
         if isinstance(question, Limit):
             model, types = self.models[name], dict(self._leaves(self.models[name]))
             for value in (get(question.inputs, question.path), 0, 1, *self._ends(model, question)):
                 inputs = put(question.inputs, question.path, value)
-                if conforms(value, types[question.path], self.structs) and self._accepts(name, inputs):
+                if conforms(value, types[question.path], self.structs, self.enums) and self._accepts(name, inputs):
                     limits = self.interval(name, inputs, question.path)
                     if limits is not None:
                         return Answer(True, low=limits[0], high=limits[1])
@@ -1433,7 +1559,7 @@ class Explorer:
             claims = [z3.simplify(model.ensures(post, env)), *(wide if roomy else [])]
             if roomy and isinstance(limit, Span):
                 # The requested outcome itself must remain possible with wider storage.
-                claims.append(post["result"] if limit.aim is None else post["result"] == limit.aim)
+                claims.append(post["result"] if limit.aim is None else equals(post["result"], limit.aim))
             return self._attempts([] if roomy else terms, claims, [(0, 200), (1, 200), (2, 200)])
 
         if possible(end) != z3.unsat or possible(start) != z3.sat:
@@ -1452,7 +1578,7 @@ class Explorer:
 
     def _roomy(self, v: z3.ExprRef, t: TypeNode) -> list[z3.BoolRef]:
         """The bounds of a type, without the size of 64-bit numbers. That an amount cannot be negative stays: it says something."""
-        if isinstance(t, StructType):
+        if isinstance(t, StructType) and t.name in self.structs:
             info = self.reg.struct_sort_info(t.name)
             return [b for f in info.decl.fields for b in self._roomy(info.accessors[f.name](v), f.type_ann)]
         if isinstance(t, PrimitiveType) and t.name in ("i64", "u64"):
@@ -1466,16 +1592,14 @@ class Explorer:
             return
         types = dict(self._leaves(self.models[function]))
         for path, values in codes.items():
-            bottom = type_range(types[path])[0]
             # The list goes on for a while after the last code, so that its end gives nothing away.
-            shown = [v for v in range(min(values[0], 0) - 1, values[-1] + 4) if bottom is None or bottom <= v]
-            yield Reach(function, path, shown), Answer(True, values=frozenset(values))
+            yield Reach(function, path, self.edges.shown(values, types[path])), Answer(True, values=frozenset(values))
 
     def agrees(self, fact: Fact) -> Optional[bool]:
         """Is the fact true under this contract? Proved by Z3 where trying values is not enough; None if undecided."""
         try:
             if fact.kind == "reach":
-                return (self.reach(fact.function, fact.path) or []) == fact.says
+                return sorted(self.reach(fact.function, fact.path) or []) == fact.says
             if fact.kind == "matters":
                 return self.influence.agrees(fact.function, fact.path, fact.says)
             if fact.kind == "changes":
@@ -1486,12 +1610,12 @@ class Explorer:
             if fact.kind == "compared":
                 mine = self.influence.compared(fact.function, fact.path)
                 return None if mine is None else mine == fact.says
-            if fact.kind == "span" and can_answer(self.models[fact.function], fact.aim):
+            if fact.kind == "span" and has_result(self.models[fact.function], fact.aim) or fact.kind == "limit" and fact.path[-1] == "#":
                 return self.edges.agrees(fact) if self.contract.agrees(fact) is not False else False
             if fact.kind == "limit" and fact.says.other:
                 return self.edges.agrees(fact)
             quick = self.contract.agrees(fact)
-            if quick is None and self._refuted(fact):
+            if quick is None and self._refuted(fact, self.models.get(fact.function)):
                 return False
             if quick is not True or fact.kind in ("input", "outcome"):
                 return quick
@@ -1499,9 +1623,8 @@ class Explorer:
         except (Undecided, ValueMismatch):
             return None
 
-    def _refuted(self, fact: Fact) -> bool:
+    def _refuted(self, fact: Fact, model: Optional[ContractModel]) -> bool:
         """The interpreter cannot evaluate every quantifier. Z3 may still prove that the contract says the opposite."""
-        model = self.models.get(fact.function)
         if model is None or fact.kind not in ("input", "outcome", "case"):
             return False
         inputs = self.constants(model, fact.inputs)
@@ -1592,13 +1715,27 @@ class Explorer:
         return sorted(chosen)
 
 
-def _merge(found: Any, guide: Any) -> Any:
-    """`guide` with the array lengths of `found`."""
-    if isinstance(found, list):
-        return [_merge(item, guide[min(i, len(guide) - 1)]) if isinstance(guide, list) and guide else item for i, item in enumerate(found)]
-    if isinstance(found, dict):
-        return {name: _merge(value, guide[name]) for name, value in found.items()}
+@dataclass
+class _Entries:
+    """The entries of a map whose keys are wishes, or terms, and so no keys of a dict yet."""
+
+    pairs: list[tuple[Any, Any]]
+
+
+def _merge(found: Any, guide: Any, t: TypeNode, kinds: Kinds) -> Any:
+    """`guide` with the sizes of `found`."""
+    if isinstance(t, ArrayType):
+        return [_merge(item, guide[min(i, len(guide) - 1)], t.elem, kinds) if isinstance(guide, list) and guide else item for i, item in enumerate(found)]
+    if isinstance(t, MapType):
+        pairs = guide.pairs if isinstance(guide, _Entries) else list(guide.items()) if isinstance(guide, dict) else []
+        return _Entries([(pairs[i][0], _merge(item, pairs[i][1], t.val, kinds)) if i < len(pairs) else (key, item) for i, (key, item) in enumerate(found.items())])
+    if isinstance(t, StructType) and t.name in kinds.structs:
+        return {f.name: _merge(found[f.name], guide[f.name], f.type_ann, kinds) for f in kinds.structs[t.name].fields}
     return guide
+
+
+def _is_long(value: Any) -> bool:
+    return isinstance(value, list) and len(value) > _MANY or isinstance(value, dict) and any(map(_is_long, value.values()))
 
 
 def _effort(question: Question) -> float:
@@ -1606,13 +1743,13 @@ def _effort(question: Question) -> float:
     if isinstance(question, (Limit, Span, *GENERAL)):
         return 1.5
     options = question.options if isinstance(question, Choice) else []
-    values = len(json.dumps(question.inputs)) + sum(len(json.dumps(o)) for o in options)
+    values = len(json.dumps(with_text_keys(question.inputs))) + sum(len(json.dumps(o)) for o in options)
     # Equal numbers hide a mix-up: if both roles are 2, nobody can tell which one was meant.
     repeated = list(_scalars(question.inputs))
     return 2 + 0.5 * len(options) + values / 200 + 0.3 * (len(repeated) - len(set(repeated)))
 
 
-def _scalars(value: Any) -> Iterator[int]:
+def _scalars(value: Any) -> Iterator[Code]:
     if isinstance(value, dict):
         for item in value.values():
             yield from _scalars(item)

@@ -16,12 +16,12 @@ is decided by the values in the answers, never by what the record says about the
 from __future__ import annotations
 
 import itertools
-from typing import TYPE_CHECKING, Iterable, Iterator, Optional
+from typing import TYPE_CHECKING, Any, Iterable, Iterator, Optional
 
 import z3
 
-from zeta.ast_nodes import ArrayType, is_bool_type, is_int_type
-from zeta.contract_checks import ContractModel, Leaf
+from zeta.ast_nodes import ArrayType, MapType, is_bool_type, is_int_type
+from zeta.contract_checks import ContractModel, Leaf, equals
 from zeta.instances import limit_work
 from zeta.interp import Undecided
 
@@ -33,7 +33,7 @@ _VAST = 10**15  # nobody has such a limit in mind
 MAX_COLUMNS = 3  # results that are easy to fill in, row by row
 MAX_FACTORS = 5  # with more inputs than this, all pairs would be too many rows
 
-Level = tuple[int, int, int]  # smallest and largest value, and the one to ask about
+Level = tuple[Any, Any, Any]  # smallest and largest value, and the one to ask about
 
 
 class Scales:
@@ -62,9 +62,9 @@ class Scales:
         ex, model = self.explorer, self.explorer.models[function]
         leaves = ex._leaves(model)
         example = ex.examples[function]
-        # The size of an array limits the numbers that go with it, and nobody fills in a million elements.
+        # The size of an array limits the numbers that go with it, and nobody fills in a million elements. The same for maps.
         amounts = [path for path, t in ex._output_leaves(model) if is_int_type(t)]
-        if example is None or not amounts or any(isinstance(t, ArrayType) for _, t in [*leaves, *ex._output_leaves(model)]):
+        if example is None or not amounts or any(isinstance(t, (ArrayType, MapType)) for _, t in [*leaves, *ex._output_leaves(model)]):
             return {}
         if amounts == [("result",)] and ex.edges.results(function):  # a code and no amount, see edges.py
             return {}
@@ -162,7 +162,10 @@ class Scales:
         from zeta.scenes import get
 
         factors = self.factors(function)
-        return all(factors[p][i][0] <= int(get(inputs, p)) <= factors[p][i][1] for p, i in goal.items())
+        def at(value: Any, level: Level) -> bool:
+            return value == level[0] if isinstance(value, str) else level[0] <= int(value) <= level[1]
+
+        return all(at(get(inputs, p), factors[p][i]) for p, i in goal.items())
 
     def _counts(self, fact: Fact) -> bool:
         """Did a person say what comes out here? If the contract leaves a choice, judging some outcomes is all that can be asked."""
@@ -205,7 +208,7 @@ class Scales:
             for path, i in levels.items():
                 value = model.get(model.inputs, Leaf(path[0], path[1:], types[path]))
                 low, high, _ = factors[path][i]
-                found += [value == bool(low)] if is_bool_type(types[path]) else [value >= low, value <= high]
+                found += [value == bool(low)] if is_bool_type(types[path]) else [equals(value, low)] if isinstance(low, str) else [value >= low, value <= high]
             return found
 
         def possible(levels: dict[Path, int]) -> bool:

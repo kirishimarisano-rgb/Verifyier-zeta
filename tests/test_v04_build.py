@@ -221,14 +221,14 @@ def folder_is_as_before(folder: Path, before: dict[str, bytes]) -> bool:
     return {p.name: p.read_bytes() for p in folder.iterdir() if p.is_file() and not p.name.startswith("p.zeta")} == before
 
 
-@pytest.mark.parametrize("what", ["translation", "timeout", "missing", "link", "no module", "export", "write"])
+@pytest.mark.parametrize("what", ["translation", "timeout", "missing", "link", "no module", "export", "write", "write the source"])
 def test_a_module_that_fails_leaves_nothing_behind(what: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The module used to be written before the last gates, and rustc not answering counted as success."""
     old = {"m.wasm": b"old module", "m.wasm.rs": b"old source"}
     for name, data in old.items():
         (tmp_path / name).write_bytes(data)
     contract, expected = MATCH, {"translation": "GUARD_CHANGES_RESULT", "timeout": "RUSTC_TIMEOUT", "missing": "RUSTC_NOT_FOUND", "link": "WASM_COMPILE_FAILED",
-                                 "no module": "WASM_COMPILE_FAILED", "export": "WASM_EXPORT_NAME_COLLISION", "write": None}[what]
+                                 "no module": "WASM_COMPILE_FAILED", "export": "WASM_EXPORT_NAME_COLLISION"}.get(what)
     bodies = dict(MATCH_BODIES)
     real = subprocess.run
 
@@ -252,11 +252,12 @@ def test_a_module_that_fails_leaves_nothing_behind(what: str, tmp_path: Path, mo
     elif what == "export":
         contract += "fn zeta_export_flip(n: int) -> int ensures { result == n; }\n@"
         bodies["zeta_export_flip"] = "return n;"
-    elif what == "write":
+    elif what.startswith("write"):
+        file = "m.wasm" if what == "write" else "m.wasm.rs"
         write = Path.write_bytes
 
         def full(path: Path, data: bytes) -> int:
-            if path.name == "m.wasm" and data != old["m.wasm"]:
+            if path.name == file and data != old[file]:
                 raise OSError("disk full")
             return write(path, data)
 
@@ -268,6 +269,7 @@ def test_a_module_that_fails_leaves_nothing_behind(what: str, tmp_path: Path, mo
         return
     report = build(tmp_path, contract, "wasm", bodies, out="m.wasm.rs", compile_check=True, plugins=GUARDED)
     assert not report.passed and expected in rules(report), report.errors
+    assert what != "link" or "link failed" in str(report.errors), "what rustc said"
     assert folder_is_as_before(tmp_path, old)
 
 

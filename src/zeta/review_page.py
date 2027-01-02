@@ -21,17 +21,17 @@ import hashlib
 import html
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
 from zeta.anticheat import sha256_canonical
-from zeta.ast_nodes import ArrayType, FnDecl, PrimitiveType, Program, StructDecl, StructType, TypeNode, is_bool_type, is_int_type
+from zeta.ast_nodes import ArrayType, EnumDecl, FnDecl, MapType, PrimitiveType, Program, StructDecl, StructType, TypeNode, is_bool_type, is_int_type
 from zeta.cases import strict_json
 from zeta.mutate import _codes, answers_with_code, contract_items
 from zeta.registry import ReviewError
 from zeta.review import Deck, Session, question_id
-from zeta.scenes import type_range
+from zeta.scenes import type_range, variants
 
 WORDS_VERSION = "zeta-words-v0.3"
 
@@ -42,6 +42,7 @@ class Words:
     structs: dict[str, Any]
     sha256: Optional[str]
     path: Optional[Path] = None
+    enums: dict[str, Any] = field(default_factory=dict)
 
 
 NO_WORDS = Words({}, {}, None)
@@ -66,11 +67,12 @@ def load_words(path: Path, program: Program) -> Words:
         raise ReviewError(f"Cannot read {path}: {exc.strerror or exc}") from exc
     except ValueError as exc:
         raise ReviewError(f"{path} is not a valid words file: {exc}") from exc
-    if not isinstance(document, dict) or not {"schema_version"} <= document.keys() <= {"schema_version", "functions", "structs"} \
+    if not isinstance(document, dict) or not {"schema_version"} <= document.keys() <= {"schema_version", "functions", "structs", "enums"} \
             or document["schema_version"] != WORDS_VERSION:
-        raise ReviewError(f"{path} must have schema_version {WORDS_VERSION!r} and may have functions and structs")
+        raise ReviewError(f"{path} must have schema_version {WORDS_VERSION!r} and may have functions, structs and enums")
     fns = {it.name: it for it in program.items if isinstance(it, FnDecl)}
     structs = {it.name: it for it in program.items if isinstance(it, StructDecl)}
+    enums = {it.name: it for it in program.items if isinstance(it, EnumDecl)}
 
     def known(names: Any, allowed: Any, where: str) -> dict[str, Any]:
         if not isinstance(names, dict):
@@ -88,7 +90,10 @@ def load_words(path: Path, program: Program) -> Words:
     for name, entry in known(document.get("structs", {}), structs, "structs").items():
         for field, label in known(known(entry, ("fields",), f"struct {name}").get("fields", {}), [f.name for f in structs[name].fields], f"fields of {name}").items():
             _label(label, f"{path}: {name}.{field}")
-    return Words(document.get("functions", {}), document.get("structs", {}), sha256_canonical(document), path)
+    for name, entry in known(document.get("enums", {}), enums, "enums").items():
+        if not all(isinstance(v, str) for v in known(known(entry, ("variants",), f"enum {name}").get("variants", {}), enums[name].variants, f"variants of {name}").values()):
+            raise ReviewError(f"{path}: variants of {name} must map each variant to its name")
+    return Words(document.get("functions", {}), document.get("structs", {}), sha256_canonical(document), path, document.get("enums", {}))
 
 
 def blank_words(program: Program) -> dict[str, Any]:
@@ -97,7 +102,7 @@ def blank_words(program: Program) -> dict[str, Any]:
     codes, certain = _codes(items)
 
     def entry(name: str, t: TypeNode, is_code: bool) -> dict[str, Any]:
-        inner = t.elem if isinstance(t, ArrayType) else t
+        inner = t.elem if isinstance(t, ArrayType) else t.val if isinstance(t, MapType) else t
         if is_code and is_int_type(inner):
             return {"name": "", "values": {str(v): "" for v in sorted(codes.get(name, ()))}}
         return {"name": "", **({"unit": ""} if is_int_type(inner) else {})}
@@ -107,7 +112,8 @@ def blank_words(program: Program) -> dict[str, Any]:
         functions[fn.name] = {"name": "", "text": "", "inputs": {p.name: entry(p.name, p.type_ann, p.name in certain) for p in fn.params},
                               **({} if _void(fn.return_type) else {"result": entry("result", fn.return_type, answers_with_code(items, fn))})}
     structs = {it.name: {"fields": {f.name: entry(f.name, f.type_ann, f.name in certain) for f in it.fields}} for it in items if isinstance(it, StructDecl)}
-    return {"schema_version": WORDS_VERSION, "functions": functions, **({"structs": structs} if structs else {})}
+    enums = {it.name: {"variants": dict.fromkeys(it.variants, "")} for it in items if isinstance(it, EnumDecl)}
+    return {"schema_version": WORDS_VERSION, "functions": functions, **({"structs": structs} if structs else {}), **({"enums": enums} if enums else {})}
 
 
 def unnamed(program: Program, words: Words) -> list[str]:
@@ -129,6 +135,8 @@ def unnamed(program: Program, words: Words) -> list[str]:
     for name, wanted in blank.get("structs", {}).items():
         for field, more in wanted["fields"].items():
             look(f"{name}.{field}", words.structs.get(name, {}).get("fields", {}).get(field, {}), more)
+    for name, wanted in blank.get("enums", {}).items():
+        found.extend(f"{name}::{v}" for v in wanted["variants"] if not words.enums.get(name, {}).get("variants", {}).get(v))
     return found
 
 
@@ -140,11 +148,16 @@ def _filled(words: Any) -> Any:
     return {k: v for k, v in kept.items() if v != {}}
 
 
-def _type(t: TypeNode, structs: dict[str, StructDecl]) -> dict[str, Any]:
+def _type(t: TypeNode, structs: dict[str, StructDecl], enums: dict[str, EnumDecl]) -> dict[str, Any]:
     if isinstance(t, ArrayType):
-        return {"t": "array", "of": _type(t.elem, structs)}
+        return {"t": "array", "of": _type(t.elem, structs, enums)}
+    if isinstance(t, MapType):
+        return {"t": "map", "key": _type(t.key, structs, enums), "of": _type(t.val, structs, enums)}
+    if named := variants(t, enums):
+        assert isinstance(t, StructType)
+        return {"t": "enum", "name": t.name, "variants": named}
     if isinstance(t, StructType):
-        return {"t": "struct", "name": t.name, "fields": [[f.name, _type(f.type_ann, structs)] for f in structs[t.name].fields]}
+        return {"t": "struct", "name": t.name, "fields": [[f.name, _type(f.type_ann, structs, enums)] for f in structs[t.name].fields]}
     if is_bool_type(t):
         return {"t": "bool"}
     low, high = type_range(t)
@@ -166,15 +179,16 @@ def _void(t: TypeNode) -> bool:
 
 def render(program: Program, deck: Deck, *, title: str, reviewer: str = "", words: Words = NO_WORDS, earlier: Optional[list[Session]] = None) -> str:
     structs = {it.name: it for it in program.items if isinstance(it, StructDecl)}
+    enums = {it.name: it for it in program.items if isinstance(it, EnumDecl)}
     data = {
         "id": hashlib.sha256(json.dumps([deck.contract_sha256, reviewer, words.sha256, deck.follows, [question_id(q) for q in deck.questions]]).encode()).hexdigest(),
         "title": title, "file": title, "reviewer": reviewer, "contract_sha256": deck.contract_sha256, "words_sha256": words.sha256, "follows": deck.follows,
         "again": deck.again > 0,
         "sessions": [{"payload": s.payload, **({"key": s.key, "signature": s.signature} if s.signature else {})} for s in earlier or []],
-        "words": {"functions": _filled(words.functions), "structs": _filled(words.structs)},
+        "words": {"functions": _filled(words.functions), "structs": _filled(words.structs), **({"enums": words.enums} if words.enums else {})},
         "functions": {it.name: {
-            "params": [[p.name, _type(p.type_ann, structs)] for p in it.params], "mutable": [p.name for p in it.params if p.mutable],
-            "result": None if _void(it.return_type) else _type(it.return_type, structs)} for it in program.items if isinstance(it, FnDecl)},
+            "params": [[p.name, _type(p.type_ann, structs, enums)] for p in it.params], "mutable": [p.name for p in it.params if p.mutable],
+            "result": None if _void(it.return_type) else _type(it.return_type, structs, enums)} for it in program.items if isinstance(it, FnDecl)},
         "questions": [{**{k: v if k in ("kind", "function", "path", "paths") else _exact(v) for k, v in q.to_dict().items()},
                        "id": question_id(q), "raw": json.dumps(q.to_dict(), ensure_ascii=False)} for q in deck.questions],
     }

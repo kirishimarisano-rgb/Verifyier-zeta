@@ -29,16 +29,20 @@ from zeta.ast_nodes import (
     ArrayType,
     BinOp,
     BoolLit,
+    CallExpr,
+    EnumLit,
     Expr,
     FieldExpr,
     FnDecl,
     IfExpr,
     IntLit,
     Item,
+    MapType,
     OldExpr,
     PrimitiveType,
     Program,
     StructDecl,
+    TypeNode,
     UnaryOp,
     VarExpr,
     is_bool_type,
@@ -47,7 +51,7 @@ from zeta.ast_nodes import (
 )
 from zeta.contract_checks import ContractModel
 from zeta.contract_diff import Comparison, _compare
-from zeta.edges import Edges
+from zeta.edges import Aim, Edges
 from zeta.influence import RESULT
 from zeta.interp import Env, Undecided
 from zeta.lexer import LexError, _normalize, tokenize
@@ -56,7 +60,7 @@ from zeta.parser import ParseError, parse_source
 from zeta.registry import ReviewError
 from zeta.review import Given, Record, contract_sha256, fits, opinion_of, question_id, says, standing
 from zeta.scenes import (
-    Answer, Choice, Contract, Explorer, Fact, Limit, Path, Question, Span, affected, facts_of, get, numbers, put, scalar_paths, type_range,
+    Answer, Choice, Code, Contract, Explorer, Fact, Limit, Path, Question, Span, affected, facts_of, get, numbers, put, scalar_paths, type_range, variants,
 )
 from zeta.typecheck import TypeCheckError, typecheck_program
 
@@ -144,9 +148,9 @@ class Proposal:
                 continue
             if not corners:
                 continue
-            types = {path: t for path, t in explorer._leaves(model) if not isinstance(t, ArrayType)}
+            types = _single(explorer, model)
 
-            def about(inputs: Env, path: Path, aim: Optional[int]) -> Span:
+            def about(inputs: Env, path: Path, aim: Aim) -> Span:
                 flag = is_bool_type(types[path])
                 return Span(name, inputs, path, [0, 1] if flag else explorer.edges.shown(codes[path], types[path]) if path in codes else None, aim)
 
@@ -159,7 +163,7 @@ class Proposal:
                     for other in unknown:
                         if other != path:
                             t = types[other]
-                            there = put(there, other, bool(end) if is_bool_type(t) else 10**6 if end else type_range(t)[0] or 0)
+                            there = put(there, other, named[-end] if (named := variants(t, explorer.enums)) else bool(end) if is_bool_type(t) else 10**6 if end else type_range(t)[0] or 0)
                     if explorer._accepts(name, there):
                         found.append(about(there, path, aim))
             for f in here:
@@ -175,7 +179,7 @@ class Proposal:
         """Some data is only wrong together, and the contract does not know that. First: which values are acceptable if all
         the others are as large or as small as they can be? Then, with one of the values that are refused: what about the rest?"""
         explorer, model, example = self.explorer, self.explorer.models[name], self.explorer.examples[name]
-        types = {path: t for path, t in explorer._leaves(model) if not isinstance(t, ArrayType)}
+        types = _single(explorer, model)
         together = [f.path for f in facts if f.kind == "compared" and f.says and f.path in types]
         if example is None or len(together) < 2:
             return []
@@ -183,13 +187,15 @@ class Proposal:
         def ends(path: Path) -> list[Any]:
             if is_bool_type(types[path]):
                 return [False, True]
+            if named := variants(types[path], explorer.enums):
+                return [named[0], named[-1]]
             line = explorer.edges.line(name, example, path, valid=True)
             low, high = (line.low, line.high) if line is not None and line.allowed and not line.other else (None, None)
             bottom = type_range(types[path])[0]
             return [low if low is not None else bottom if bottom is not None else -10**6, high if high is not None else 10**6]
 
         def limits(there: Env, skip: Path = ()) -> list[Question]:
-            return [Limit(name, there, path) for path in together if path != skip and not is_bool_type(types[path])] if explorer._accepts(name, there) else []
+            return [Limit(name, there, path) for path in together if path != skip and is_int_type(types[path])] if explorer._accepts(name, there) else []
 
         found: list[Question] = []
         for f in facts:
@@ -200,19 +206,19 @@ class Proposal:
         except Undecided:
             corners = []
         if all(question_id(q) in known for q in found):
-            for values in sorted(corners, reverse=True, key=lambda c: [int(v) for v in c]):
+            for values in sorted(corners, reverse=True, key=lambda c: [(isinstance(v, str), v if isinstance(v, str) else int(v)) for v in c]):
                 there = example
                 for path, value in zip(together, values):
                     there = put(there, path, value)
                 found += limits(there)
         return found
 
-    def said(self, question: Span, value: int) -> list[bool]:
+    def said(self, question: Span, value: Code) -> list[bool]:
         """Did anybody say whether this value can be right, in this situation?"""
         return [Edges.claims(a, value, q.values) for q, a in self.given if question_id(q) == question_id(question)
                 and (q.values is None or value in q.values)]  # type: ignore[union-attr]
 
-    def _differs(self, fact: Fact) -> Optional[int]:
+    def _differs(self, fact: Fact) -> Optional[Code]:
         """A value close to the borderline case for which the person says something else than the contract."""
         try:
             mine = self.explorer.edges.line(fact.function, fact.inputs, fact.path, None if fact.of is None else list(fact.of), valid=fact.kind == "limit", aim=fact.aim)
@@ -220,11 +226,20 @@ class Proposal:
             return None
         if mine is None or mine.other or fact.says.other:
             return None
+        if fact.of is not None and isinstance(fact.of[0], str):
+            return next((v for v in fact.of if Edges.claims(mine, v, fact.of) != Edges.claims(fact.says, v, fact.of)), None)
         start = int(get(fact.inputs, fact.path)) if fact.inputs else 0
         ends = {v + d for a in (mine, fact.says) for v in (a.low, a.high, *a.gaps) if v is not None for d in (-1, 0, 1)}
-        bottom = type_range(next(t for p, t in self.explorer._leaves(self.explorer.models[fact.function]) if p == fact.path))[0]
+        bottom = 0 if fact.path[-1] == "#" else type_range(_single(self.explorer, self.explorer.models[fact.function])[fact.path])[0]
         return min((v for v in (fact.of if fact.of is not None else {start, *ends}) if (bottom is None or v >= bottom)
                     and Edges.claims(mine, v, fact.of) != Edges.claims(fact.says, v, fact.of)), key=lambda v: (abs(v - start), v), default=None)
+
+
+def _single(explorer: Explorer, model: ContractModel) -> dict[Path, TypeNode]:
+    """Every input that is one number, flag or code; the length of an array is a number as well."""
+    size = PrimitiveType("int", model.fn.span)
+    return {(*path, "#") if isinstance(t, ArrayType) else path: size if isinstance(t, ArrayType) else t
+            for path, t in explorer._leaves(model) if not isinstance(t, MapType)}
 
 
 # ---------------------------------------------------------------------------
@@ -232,7 +247,9 @@ class Proposal:
 # ---------------------------------------------------------------------------
 
 
-def _literal(value: int, like: Expr) -> Expr:
+def _literal(value: Code, like: Expr) -> Expr:
+    if isinstance(value, str):
+        return EnumLit(*value.split("::"), like.span)
     return IntLit(value, like.span) if value >= 0 else UnaryOp("-", IntLit(-value, like.span), like.span)
 
 
@@ -283,7 +300,7 @@ def _limits(items: list[Item], facts: Iterable[Fact]) -> Iterator[Mutant]:
                 if fact.kind == "limit" and fact.function == item.name and fact.says.allowed and not fact.says.other:
                     e: Expr = VarExpr(fact.path[0], item.span)
                     for name in fact.path[1:]:
-                        e = FieldExpr(e, name, item.span)
+                        e = CallExpr("len", [e], item.span) if name == "#" else FieldExpr(e, name, item.span)
                     for op, end in ((">=", fact.says.low), ("<=", fact.says.high)):
                         if end is not None:
                             new = BinOp(op, e, _literal(end, e), item.span)
@@ -296,7 +313,7 @@ def _conditions(item: FnDecl, fact: Fact, structs: dict[str, StructDecl]) -> lis
     e: Expr = VarExpr(param.name, span)
     e = OldExpr(e, span) if param.mutable and fact.kind == "span" else e
     for name in fact.path[1:]:
-        e = FieldExpr(e, name, span)
+        e = CallExpr("len", [e], span) if name == "#" else FieldExpr(e, name, span)
     answer = fact.says
     if any(path == fact.path and is_bool_type(t) for path, t in scalar_paths(param.name, param.type_ann, structs)):
         return [e if answer.values == {1} else UnaryOp("!", e, span)] if len(answer.values) == 1 else []
@@ -383,8 +400,8 @@ def _candidates(items: list[Item], wrong: list[Fact]) -> Iterator[Mutant]:
     for f in wrong:
         near = numbers({"o": f.outcome or {}, **({} if f.path else f.inputs)}) if f.kind not in _GENERAL else set()
         named = [f.says.low, f.says.high, *f.says.gaps, *f.says.values] if f.kind in ("span", "limit") else (f.says or []) if f.kind == "reach" else []
-        ends = {v for v in named if v is not None}
-        example = {get(f.inputs, f.path)} if f.kind in ("limit", "span") and f.inputs else set()
+        ends = {v for v in named if isinstance(v, int)}
+        example = numbers(get(f.inputs, f.path)) if f.kind in ("limit", "span") and f.inputs else set()
         said |= near | {v + d for v in ends for d in (-1, 0, 1)} | example
     yield from _limits(items, wrong)
     yield from _valid_together(items, wrong)

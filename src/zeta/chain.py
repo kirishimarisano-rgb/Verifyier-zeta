@@ -98,7 +98,23 @@ def _review_in(receipt: dict[str, Any]) -> dict[str, Any]:
                 or not r["sessions"] or not all(isinstance(s, str) and len(s) == 64 and
                     all(c in "0123456789abcdef" for c in s) for s in r["sessions"])):
             raise ReviewError("Invalid receipt reviewer or session list")
+        keys = r.get("keys", [] if r.get("key") is None else [r["key"]])
+        if not isinstance(keys, list) or not all(isinstance(k, str) and len(k) == 64 and all(c in "0123456789abcdef" for c in k) for k in keys):
+            raise ReviewError("Invalid receipt reviewer keys")
     return review
+
+
+def _revoked(review: dict[str, Any], signers: Signers) -> tuple[list[str], list[str]]:
+    """The reviewers who signed with a key that is revoked by now, and those of whom the receipt does not name every key:
+    before v0.4 it named one, however many sessions there were."""
+    revoked, unknown = [], []
+    for r in review.get("reviewers", []):
+        keys = r["keys"] if "keys" in r else [r["key"]] if r.get("key") is not None else []
+        if any(map(signers.is_revoked, keys)):
+            revoked.append(r["name"])
+        elif "keys" not in r and len(r["sessions"]) > 1:
+            unknown.append(r["name"])
+    return revoked, unknown if signers.revoked else []
 
 
 def _answers_in(review: dict[str, Any]) -> dict[str, str]:
@@ -135,8 +151,11 @@ def verify_receipt(receipt_path: Path, sig_path: Path, signers: Signers, files: 
         fail("RECEIPT_NOT_REVIEWED", "A complete reviewer is not a listed auditor")
     elif len(complete) < signers.min_reviewers:
         fail("RECEIPT_NOT_REVIEWED", f"{len(complete)} complete review(s), {signers.min_reviewers} required")
-    elif any(isinstance(r.get("key"), str) and signers.is_revoked(r["key"]) for r in review.get("reviewers", [])):
-        fail("RECEIPT_KEY_REVOKED", f"A reviewer key recorded in {receipt_path.name} has been revoked")
+    revoked, unknown = _revoked(review, signers)  # said in any case: that the signers file is another one is true, but not why
+    if revoked:
+        fail("RECEIPT_KEY_REVOKED", f"{receipt_path.name} relies on answers that {', '.join(revoked)} signed with a key that has been revoked")
+    if unknown and record is None:
+        fail("RECEIPT_KEYS_UNKNOWN", f"{receipt_path.name} does not name every key that {', '.join(unknown)} signed with, and some keys are revoked; pass --review to check them")
     if record is not None:
         if record.sha256 != review.get("record_sha256"):
             fail("RECEIPT_FILE_MISMATCH", "review: these are not the answers the receipt is about")

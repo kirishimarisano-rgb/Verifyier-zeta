@@ -23,9 +23,10 @@ from pathlib import Path as File
 from typing import Any, Iterable, Optional
 
 from zeta.anticheat import extract_contract_surface, sha256_canonical
-from zeta.ast_nodes import ArrayType, Program, is_bool_type
+from zeta.ast_nodes import ArrayType, PrimitiveType, Program, TypeNode, is_bool_type
 from zeta.cases import strict_json
-from zeta.edges import can_answer
+from zeta.contract_checks import with_text_keys, with_typed_keys
+from zeta.edges import has_result
 from zeta.influence import NOTHING, RESULT, VALID, aspects, named
 from zeta.interp import Env, Undecided, conforms
 from zeta.keys import REVIEW_DOMAIN, Signer, Signers, load_signers, person, valid
@@ -34,6 +35,7 @@ from zeta.plugins import Budget, Finding, PluginContext, PluginOutput
 from zeta.registry import ReviewError
 from zeta.scenes import (
     GENERAL, Answer, Case, Changes, Choice, Compared, Coverage, Decides, Explorer, Fact, Limit, Matters, Path, Question, Reach, Span, facts_of, flat, near_misses, scalar_paths,
+    variants,
 )
 
 RECORD_VERSION = "zeta-review-v0.3"
@@ -108,6 +110,16 @@ def _is_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def _is_variant(raw: Any) -> bool:
+    """A value of an enum, such as "State::Open"."""
+    return isinstance(raw, str) and raw.count("::") == 1 and all(part.isidentifier() for part in raw.split("::"))
+
+
+def _are_codes(raw: Any) -> bool:
+    """Small numbers, or values of an enum."""
+    return isinstance(raw, list) and (all(map(_is_int, raw)) or all(map(_is_variant, raw)))
+
+
 def _path(raw: Any, where: str) -> Path:
     _expect(isinstance(raw, list) and bool(raw) and all(isinstance(n, str) for n in raw), f"{where} must be a list of names")
     return tuple(raw)
@@ -144,10 +156,10 @@ def read_question(raw: Any, where: str = "question") -> Question:
             return Decides(function, paths, output)
         return {"matters": Matters, "changes": Changes, "compared": Compared}[kind](function, paths)
     values, aim = raw["values"], raw.get("result")
-    _expect("result" not in raw or _is_int(aim), f"{where}: result must be an integer")
+    _expect("result" not in raw or _is_int(aim) or _is_variant(aim), f"{where}: result must be an integer, or a value of an enum")
     if kind == "span" and values is None:
         return Span(function, raw["inputs"], _path(raw["path"], f"{where}: path"), None, aim)
-    _expect(isinstance(values, list) and bool(values) and all(map(_is_int, values)), f"{where}: values must be a list of integers")
+    _expect(_are_codes(values) and bool(values), f"{where}: values must be a list of integers, or of values of an enum")
     path = _path(raw["path"], f"{where}: path")
     return Reach(function, path, values) if kind == "reach" else Span(function, raw["inputs"], path, values, aim)
 
@@ -162,7 +174,7 @@ def read_answer(question: Question, raw: Any, where: str = "answer") -> Optional
     if isinstance(question, Reach) or isinstance(question, Span) and question.values is not None:
         values = _keys(raw, {"values"}, set(), where)["values"]
         assert question.values is not None
-        _expect(isinstance(values, list) and all(map(_is_int, values)) and set(values) <= set(question.values)
+        _expect(_are_codes(values) and set(values) <= set(question.values)
                 and len(set(values)) == len(values), f"{where}: values must be some of the values in the question")
         return Answer(True, values=frozenset(values))
     if isinstance(question, Matters):
@@ -233,7 +245,7 @@ def answer_to_dict(question: Question, answer: Optional[Answer]) -> dict[str, An
         return {"allowed": True, "right": sorted(answer.right)}
     if answer.outcome is None:
         return {"allowed": True}
-    return {"allowed": True, "outcome": answer.outcome, "open": sorted(map(list, answer.open))}
+    return {"allowed": True, "outcome": with_text_keys(answer.outcome), "open": sorted(map(list, answer.open))}
 
 
 _HEX = set("0123456789abcdef")
@@ -405,7 +417,7 @@ def standing(sessions: list[Session]) -> Standing:
 
 
 def _short(value: Any) -> str:
-    text = json.dumps(value, ensure_ascii=False)
+    text = json.dumps(with_text_keys(value), ensure_ascii=False)
     return text if len(text) <= 400 else text[:400] + "..."
 
 
@@ -454,7 +466,8 @@ def says(question: Question, answer: Optional[Answer]) -> str:
     if isinstance(question, Compared):
         return f"{_names(answer.compared)} can only be judged together" if answer.compared else "every item can be judged on its own"
     if isinstance(question, Span) and question.values is not None:
-        return f"{yes} only for {_names((str(v),) for v in sorted(answer.values))} of {question.values[0]} to {question.values[-1]}"
+        asked = f"{question.values[0]} to {question.values[-1]}" if _is_int(question.values[0]) else ", ".join(map(str, question.values))
+        return f"{yes} only for {_names((str(v),) for v in sorted(answer.values))} of {asked}"
     if answer.other:
         return (f"{yes} for " if isinstance(question, Span) else "") + "something other than a range with exceptions"
     if not answer.allowed:
@@ -478,12 +491,18 @@ def fits(explorer: Explorer, question: Question, answer: Optional[Answer]) -> bo
         return False
     leaves = {path: t for name, t in model.param_types.items() for path, t in scalar_paths(name, t, explorer.structs)}
     if isinstance(question, (Limit, Reach, Span)):
-        if isinstance(question, Span) and question.path and question.path[-1] == "#":
+        if not isinstance(question, Reach) and question.path[-1] == "#":
             if not isinstance(leaves.get(question.path[:-1]), ArrayType):
                 return False
         else:
             t = leaves.get(question.path)
-            if t is None or isinstance(t, ArrayType) or is_bool_type(t) and not (isinstance(question, Span) and question.values == [0, 1]):
+            values = None if isinstance(question, Limit) else question.values
+            if named := variants(t, explorer.enums) if t is not None else []:
+                if values is None or not set(values) <= set(named):
+                    return False
+            elif t is None or not isinstance(t, PrimitiveType) or is_bool_type(t) and not (isinstance(question, Span) and values == [0, 1]):
+                return False
+            elif values is not None and not all(map(_is_int, values)):
                 return False
     if isinstance(question, Reach):
         return True
@@ -497,12 +516,12 @@ def fits(explorer: Explorer, question: Question, answer: Optional[Answer]) -> bo
     if isinstance(question, Compared):
         return set(question.paths) <= leaves.keys()
     if isinstance(question, Span) and not question.inputs:
-        return can_answer(model, question.aim)
+        return has_result(model, question.aim)
     if question.inputs.keys() != model.param_types.keys() or not all(
-            conforms(question.inputs[n], t, explorer.structs) for n, t in model.param_types.items()):
+            conforms(question.inputs[n], t, explorer.structs, explorer.enums) for n, t in model.param_types.items()):
         return False
     if isinstance(question, Span):
-        return can_answer(model, question.aim)
+        return has_result(model, question.aim)
     if isinstance(question, Choice):
         return bool(model.output_types) and all(explorer._possible(question.function, flat(o)) for o in question.options)
     if isinstance(question, Case) and answer is not None and answer.allowed:
@@ -529,7 +548,28 @@ class Opinion:
     obsolete: list[Given] = field(default_factory=list)  # about functions or fields that no longer exist
 
 
+def _typed(explorer: Explorer, given: Given) -> Given:
+    """The same answer with the keys of maps as this contract types them. In a file they are text."""
+    model, question, answer = explorer.models.get(given.question.function), given.question, given.answer
+    if model is None or not isinstance(question, (Case, Choice, Limit, Span)):
+        return given
+
+    def values(raw: Env, types: dict[str, TypeNode]) -> Env:
+        return {n: with_typed_keys(v, types[n], explorer.structs) if n in types else v for n, v in raw.items()}
+
+    def outcome(raw: Env) -> Env:
+        return {**values({k: v for k, v in raw.items() if k != "mut"}, model.output_types), **({"mut": values(raw["mut"], model.output_types)} if "mut" in raw else {})}
+
+    question = replace(question, inputs=values(question.inputs, model.param_types))
+    if isinstance(question, Choice):
+        question = replace(question, options=[outcome(o) for o in question.options])
+    if answer is not None and answer.outcome is not None:
+        answer = replace(answer, outcome=outcome(answer.outcome))
+    return replace(given, question=question, answer=answer)
+
+
 def opinion_of(explorer: Explorer, now: Standing, known: Optional[dict[str, Optional[bool]]] = None) -> Opinion:
+    now = replace(now, given=[_typed(explorer, g) for g in now.given])
     result, known = Opinion(now), {} if known is None else known
     for given in now.given:
         if not fits(explorer, given.question, given.answer):
@@ -758,7 +798,7 @@ def _judge(explorer: Explorer, mutants: list[Mutant], opinion: Opinion, harmless
         if missing:
             findings.append(Finding("ERROR", "REVIEW_INCOMPLETE", f"{name}: nothing was said about {len(missing)} basic point(s): {'; '.join(missing[:5])}"))
     report = {
-        "name": name, "key": next((s.key for s in now.sessions if s.key), None), "sessions": [s.digest for s in now.sessions],
+        "name": name, "keys": sorted({s.key for s in now.sessions if s.key is not None}), "sessions": [s.digest for s in now.sessions],
         "answers": len(now.given), "revised": now.revised, "ruled_out": len(coverage.separated),
         "same_meaning": len(coverage.equivalent), "no_meaning": len(coverage.undefined), "not_ruled_out": len(coverage.undecided),
         "complete": not any(f.severity == "ERROR" for f in findings),
@@ -812,7 +852,7 @@ def unhinted(question: Question) -> Question:
     """The outcomes to choose from in an order that says nothing about which of them the contract permits."""
     if not isinstance(question, Choice):
         return question
-    options = sorted(question.options, key=lambda o: hashlib.sha256(json.dumps([question.function, question.inputs, o], sort_keys=True).encode()).hexdigest())
+    options = sorted(question.options, key=lambda o: hashlib.sha256(json.dumps(with_text_keys([question.function, question.inputs, o]), sort_keys=True).encode()).hexdigest())
     return Choice(question.function, question.inputs, options)
 
 

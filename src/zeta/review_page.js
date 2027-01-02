@@ -25,7 +25,8 @@ const T = {
     reach: "這一項有可能出現哪些值？", possible: "會出現", never: "不會出現", back: "上一題", next: "下一題", overview: "全部題目", note: "想補充的話（可以不填）",
     finish: "檢查並匯出", left: n => `還有 ${n} 題沒有回答。`, all: "全部回答完了。匯出之後，把檔案交給請你審計的人。", export: "匯出答案", sign: "用我的金鑰簽名後匯出", make: "幫我建立一把金鑰",
     signing: "簽名可以證明這些答案真的是你給的，而且事後沒有人改過。", keynote: "已下載你的私鑰。請自己收好，不要交給任何人。請把下面這串公鑰交給專案負責人：", nokey: "這個瀏覽器不支援這種簽名。請先匯出，再請人用 zeta review sign 簽名。", badkey: "這個檔案不是可以使用的金鑰。",
-    answered: "已回答", open: "未回答", t: "是", f: "否", empty: "空的", items: n => `共 ${n} 項`, within: name => `${name}裡面的內容（項數不變）`, lengthOf: name => `${name} 的項目數`, first: "編號從 0 開始", add: "加一項", remove: "移除最後一項", integer: "請填整數", range: (a, b) => `這一項只能是 ${a} 到 ${b}`, order: "最小值比最大值還大", restart: "清除這一頁的答案", sure: "再按一次就會清除", of: "的", saved: "檔案已下載。"},
+    answered: "已回答", open: "未回答", t: "是", f: "否", empty: "空的", items: n => `共 ${n} 項`, within: name => `${name}裡面的內容（項數不變）`, lengthOf: name => `${name} 的項目數`, first: "編號從 0 開始", last: "之後每一項", longer: "項目變多時，多出來的每一項都和第一項一樣。", free: "裡面的項目你可以自由想像，填成最有利的樣子。",
+    entries: n => `共 ${n} 筆`, key: "編號或名稱", entry: "內容", addentry: "加一筆", drop: "刪除這一筆", twice: "同一個編號或名稱出現兩次", add: "加一項", remove: "移除最後一項", integer: "請填整數", range: (a, b) => `這一項只能是 ${a} 到 ${b}`, order: "最小值比最大值還大", restart: "清除這一頁的答案", sure: "再按一次就會清除", of: "的", saved: "檔案已下載。"},
   en: {
     lang: "中文", heading: "Please judge these situations", intro: [
       "Each question describes one concrete situation. First judge whether the data is valid. If it is, write down the result the system should give.",
@@ -51,7 +52,8 @@ const T = {
     reach: "Which values can occur here at all?", possible: "Can occur", never: "Never", back: "Back", next: "Next", overview: "All questions", note: "Anything to add? (optional)",
     finish: "Check and export", left: n => `${n} question(s) are still open.`, all: "All questions are answered. Export the file and give it to the person who asked you.", export: "Export answers", sign: "Sign with my key and export", make: "Create a key for me",
     signing: "A signature proves that these answers are yours and that nobody changed them afterwards.", keynote: "Your private key was downloaded. Keep it to yourself. Give this public key to the project owner:", nokey: "This browser cannot make such signatures. Export the file and have it signed with zeta review sign.", badkey: "This file is not a usable key.",
-    answered: "answered", open: "open", t: "yes", f: "no", empty: "empty", items: n => `${n} item(s)`, within: name => `What is in ${name} (with the same number of items)`, lengthOf: name => `Number of items in ${name}`, first: "numbered from 0", add: "Add an item", remove: "Remove the last item", integer: "Enter a whole number", range: (a, b) => `This can only be ${a} to ${b}`, order: "The smallest value is larger than the largest", restart: "Clear the answers on this page", sure: "Press again to clear", of: " / ", saved: "The file was downloaded."},
+    answered: "answered", open: "open", t: "yes", f: "no", empty: "empty", items: n => `${n} item(s)`, within: name => `What is in ${name} (with the same number of items)`, lengthOf: name => `Number of items in ${name}`, first: "numbered from 0", last: "every further item", longer: "If there are more items, each further one is like the first.", free: "Imagine the items in it as favourable as you like.",
+    entries: n => `${n} entr${n === 1 ? "y" : "ies"}`, key: "number or name", entry: "what it holds", addentry: "Add an entry", drop: "Remove this entry", twice: "The same number or name appears twice", add: "Add an item", remove: "Remove the last item", integer: "Enter a whole number", range: (a, b) => `This can only be ${a} to ${b}`, order: "The smallest value is larger than the largest", restart: "Clear the answers on this page", sure: "Press again to clear", of: " / ", saved: "The file was downloaded."},
 };
 const D = JSON.parse(document.getElementById("data").textContent);
 const KEY = "zeta-review:" + D.id;
@@ -76,6 +78,13 @@ const copy = v => JSON.parse(JSON.stringify(v));
 const words = (map, name) => (map && map[name]) || {};
 const label = (w, name) => w.name || name.replaceAll("_", " ");
 const at = (value, path) => path.reduce((v, k) => (v === undefined || v === null ? undefined : v[k]), value);
+/** "State::Open" is shown under the name from the words file, or as it stands in the contract. */
+const variant = (value, type) => words(words(D.words.enums, type.name).variants, value.split("::").pop()) || "";
+const called = (value, type) => { const name = variant(value, type); return typeof name === "string" && name ? name : value.split("::").pop().replaceAll("_", " "); };
+/** Entries of a map in an order that does not depend on who wrote them. */
+const entriesOf = (value, type) => Object.entries(value).sort(([a], [b]) => type.key.t === "int" ? (BigInt(a) < BigInt(b) ? -1 : 1) : type.key.t === "enum" ? type.key.variants.indexOf(a) - type.key.variants.indexOf(b) : a < b ? -1 : 1);
+const keyOf = (text, type) => type.t === "bool" ? text === "true" : text;
+const alike = (a, b) => { const fixed = v => Array.isArray(v) ? v.map(fixed) : v && typeof v === "object" ? Object.keys(v).sort().map(k => [k, fixed(v[k])]) : v; return JSON.stringify(fixed(a)) === JSON.stringify(fixed(b)); };
 const isInt = s => /^-?\d+$/.test(s);
 function grouped(s) { const m = /^(-?)(\d+)$/.exec(s); return m ? m[1] + m[2].replace(/\B(?=(\d{3})+$)/g, ",") : s; }
 /** "12345" with scale 100 and unit "NTD" also reads as "123.45 NTD". */
@@ -107,6 +116,21 @@ function show(value, type, w, open, path = "") {
   if (open !== undefined && path === open) return moving();
   if (type.t === "bool") return h("span", {}, value ? t("t") : t("f"));
   if (type.t === "int") { const m = meaning(value, w || {}); return h("span", {}, grouped(value), m ? h("span", { class: "hint" }, "  " + m) : null); }
+  if (type.t === "enum") return h("span", {}, called(value, type));
+  if (type.t === "map") {
+    const entries = entriesOf(value, type);
+    if (!entries.length) return h("span", {}, t("empty"));
+    return h("div", { class: "nested" }, h("div", { class: "hint" }, t("entries")(entries.length)),
+      h("dl", { class: "values" }, entries.map(([k, v]) => [h("dt", {}, show(keyOf(k, type.key), type.key)), h("dd", {}, show(v, type.of, w))])));
+  }
+  if (type.t === "array" && open !== undefined && open === path + ".#") {
+    // The number of items is what is asked about. So this shows the items and what would follow, and never where the list ends.
+    if (!value.length) return h("div", { class: "nested" }, moving(), h("div", { class: "hint" }, t("free")));
+    let end = value.length;
+    while (end > 1 && alike(value[end - 1], value[0])) end--;
+    return h("div", { class: "nested" }, moving(), h("div", { class: "hint" }, `${t("longer")} (${t("first")})`),
+      h("dl", { class: "values" }, value.slice(0, end).map((v, i) => [h("dt", {}, `#${i}`), h("dd", {}, show(v, type.of, w))]), h("dt", {}, t("last")), h("dd", {}, show(value[0], type.of, w))));
+  }
   if (type.t === "array") {
     if (!value.length) return h("span", {}, t("empty"));
     return h("div", { class: "nested" }, h("div", { class: "hint" }, `${t("items")(value.length)} (${t("first")})`),
@@ -128,7 +152,13 @@ function situation(q, open) {
   }))];
 }
 
-// ----- filling in values: a draft holds strings, booleans, or null for "not filled in" -----
+// ----- filling in values: a draft holds strings, booleans, or null for "not filled in"; a map is a list of [key, value] -----
+function draftOf(value, type) {
+  if (type.t === "map") return entriesOf(value, type).map(([k, v]) => [keyOf(k, type.key), draftOf(v, type.of)]);
+  if (type.t === "array") return value.map(v => draftOf(v, type.of));
+  if (type.t === "struct") return Object.fromEntries(type.fields.map(([n, ft]) => [n, draftOf(value[n], ft)]));
+  return value;
+}
 function blank(type) { return type.t === "struct" ? Object.fromEntries(type.fields.map(([n, ft]) => [n, blank(ft)])) : null; }
 function problem(value, type) {
   if (value === null || value === undefined || value === "") return t("need");
@@ -137,6 +167,11 @@ function problem(value, type) {
     if (!isInt(value)) return t("integer");
     if ((type.min !== null && BigInt(value) < BigInt(type.min)) || (type.max !== null && BigInt(value) > BigInt(type.max))) return t("range")(grouped(type.min), grouped(type.max));
     return null;
+  }
+  if (type.t === "enum") return type.variants.includes(value) ? null : t("need");
+  if (type.t === "map") {
+    const missing = value.map(([k, v]) => problem(k, type.key) || problem(v, type.of)).find(Boolean);
+    return missing || (new Set(value.map(([k]) => String(k))).size < value.length ? t("twice") : null);
   }
   if (type.t === "array") return value.map(v => problem(v, type.of)).find(Boolean) || null;
   return type.fields.map(([n, ft]) => problem(value[n], ft)).find(Boolean) || null;
@@ -159,6 +194,17 @@ function editor(value, type, w, set, redraw, name) {
     return h("div", { class: "row" }, Object.keys(w.values).sort((a, b) => Number(a) - Number(b)).map(v => choose(`${v} ${w.values[v]}`, value === v, pick(v))),
       choose(t("other"), value !== null && !known, pick("")), value !== null && !known ? numberInput(value, type, {}, set, name) : null);
   }
+  if (type.t === "enum") return h("div", { class: "row" }, type.variants.map(v => choose(called(v, type), value === v, () => { set(v); redraw(); })));
+  if (type.t === "map") {
+    const list = value || [], put = () => { set(list); redraw(); }, double = value && problem(value, type) === t("twice");
+    return h("div", { class: "nested" }, h("div", { class: "hint" }, value ? t("entries")(list.length) : t("need")),
+      list.map((pair, i) => h("div", { class: "nested" }, h("div", { class: "row" }, h("span", { class: "hint" }, t("key")), editor(pair[0], type.key, {}, k => { pair[0] = k; set(list); }, redraw, `${name} ${t("key")} ${i + 1}`)),
+        h("div", { class: "row" }, h("span", { class: "hint" }, t("entry")), editor(pair[1], type.of, w, v => { pair[1] = v; set(list); }, redraw, `${name} ${t("entry")} ${i + 1}`)),
+        h("button", { type: "button", class: "small", onclick: () => { list.splice(i, 1); put(); } }, t("drop")))),
+      double ? h("div", { class: "error", role: "alert" }, t("twice")) : null,
+      h("div", { class: "row" }, h("button", { type: "button", class: "small", onclick: () => { list.push([blank(type.key), blank(type.of)]); put(); } }, t("addentry")),
+        list.length ? null : h("button", { type: "button", class: "small", "aria-pressed": String(!!value), onclick: () => { set([]); redraw(); } }, t("empty"))));
+  }
   if (type.t === "array") {
     const list = value || [];
     return h("div", { class: "nested" }, h("div", { class: "hint" }, value ? `${t("items")(list.length)} (${t("first")})` : t("need")),
@@ -168,7 +214,7 @@ function editor(value, type, w, set, redraw, name) {
   }
   return h("div", {}, type.fields.map(([n, ft]) => { const w2 = words(words(D.words.structs, type.name).fields, n); return h("div", { class: "leaf" }, h("span", { class: "name" }, label(w2, n)), editor(value[n], ft, w2, v => { value[n] = v; set(value); }, redraw, label(w2, n))); }));
 }
-/** The parts of an outcome that are judged one by one: scalars and arrays, reached through struct fields. */
+/** The parts of an outcome that are judged one by one: scalars, arrays and maps, reached through struct fields. */
 function parts(q) {
   const f = D.functions[q.function], w = words(D.words.functions, q.function), found = [];
   const walk = (path, type, w2, group) => {
@@ -242,25 +288,25 @@ function outcomeForm(q, a, redraw) {
   return [h("h3", {}, t("outcome")), groups.map(group => {
     const old = group.filter(p => p.before !== undefined), last = p => p.path[p.path.length - 1];
     const title = group[0].path.length > 1 || group[0].path[0] !== "result" ? h("div", { class: "row" }, h("h3", {}, group[0].group),
-      old.length > 1 ? h("button", { type: "button", class: "small", onclick: () => { for (const p of old) Object.assign(draft(p), { value: copy(p.before), open: false }); redraw(); } }, t("allsame")) : null) : null;
+      old.length > 1 ? h("button", { type: "button", class: "small", onclick: () => { for (const p of old) Object.assign(draft(p), { value: copy(draftOf(p.before, p.type)), open: false }); redraw(); } }, t("allsame")) : null) : null;
     return [title, group.map(p => {
       const s = draft(p), name = label(p.w, last(p) === "result" ? t("result") : last(p));
-      return h("div", { class: "leaf" }, h("span", { class: "name" }, name, p.before !== undefined && p.type.t !== "array" ? h("span", { class: "hint" }, `  (${t("before")} `, show(p.before, p.type, p.w), ")") : null),
+      return h("div", { class: "leaf" }, h("span", { class: "name" }, name, p.before !== undefined && p.type.t !== "array" && p.type.t !== "map" ? h("span", { class: "hint" }, `  (${t("before")} `, show(p.before, p.type, p.w), ")") : null),
         h("div", { class: "row" }, s.open ? null : editor(s.value, p.type, p.w, v => { s.value = v; save(); progress(); }, redraw, name),
-          p.before !== undefined && !s.open ? h("button", { type: "button", class: "small", onclick: () => { s.value = copy(p.before); redraw(); } }, t("same")) : null,
+          p.before !== undefined && !s.open ? h("button", { type: "button", class: "small", onclick: () => { s.value = copy(draftOf(p.before, p.type)); redraw(); } }, t("same")) : null,
           h("label", { class: "soft" }, box(s.open, v => { s.open = v; redraw(); }), " " + t("any"))));
     })];
   })];
 }
 function box(on, set) { const e = h("input", { type: "checkbox", onchange: ev => set(ev.target.checked) }); e.checked = on; return e; }
 function body(q, a, redraw, first = true) {
-  const about_result = words(D.words.functions, q.function).result || {}, which = q.kind === "span" && q.result !== undefined ? (m => m ? `「${m}」(${q.result})` : String(q.result))(meaning(String(q.result), about_result)) : null;
+  const about_result = words(D.words.functions, q.function).result || {}, answers = D.functions[q.function].result, which = q.kind !== "span" || q.result === undefined ? null : answers.t === "enum" ? `「${called(q.result, answers)}」` : (m => m ? `「${m}」(${q.result})` : String(q.result))(meaning(String(q.result), about_result));
   const loose = free(q), note = () => !first ? null : h("p", { class: "soft" }, which === null ? t(loose ? "evernote" : "spannote") : t(loose ? "aimevernote" : "aimspannote")(which)), about = () => loose ? null : situation(q, q.path.join("."));
   const asks = () => t((which === null ? "" : "aim") + (loose ? "ever" : "span"))(label(about_result, t("result")), which);
   if (q.kind === "reach" || q.kind === "span" && q.values) {
     const [w, name, type] = limitWords(q), span = q.kind === "span", [will, wont] = loose ? ["can", "cannot"] : span ? [which === null ? "will" : "aimwill", "wont"] : ["possible", "never"];
     a.codes = a.codes || {};
-    return [span ? about() : null, h("h3", {}, `${name}: ${span ? asks() : t("reach")}`), span ? note() : null, h("div", { class: "codes" }, q.values.map(v => h("div", { class: "code" }, type.t === "bool" ? show(v === "1", type) : show(v, { t: "int" }, w), h("div", { class: "row" },
+    return [span ? about() : null, h("h3", {}, `${name}: ${span ? asks() : t("reach")}`), span ? note() : null, h("div", { class: "codes" }, q.values.map(v => h("div", { class: "code" }, type.t === "bool" ? show(v === "1", type) : type.t === "enum" ? show(v, type) : show(v, { t: "int" }, w), h("div", { class: "row" },
       choose(t(will), !a.unsure && a.codes[v] === true, () => { a.unsure = false; a.codes[v] = true; redraw(); }), choose(t(wont), !a.unsure && a.codes[v] === false, () => { a.unsure = false; a.codes[v] = false; redraw(); }))))),
       h("p", {}, choose(t("unsure"), !!a.unsure, () => { a.unsure = !a.unsure; redraw(); }))];
   }
@@ -291,7 +337,7 @@ function body(q, a, redraw, first = true) {
   if (q.kind === "choice") {
     a.right = a.right || {};
     return [ask, h("h3", {}, t("choice")), q.options.map((o, k) => h("div", { class: "option" }, h("strong", {}, `${t("option")} ${k + 1}`),
-      h("dl", { class: "values" }, parts(q).map(p => { const v = at(p.path[0] === "result" ? o : o.mut, p.path); return [h("dt", {}, p.path.length > 1 ? `${p.group} ${label(p.w, p.path[p.path.length - 1])}` : p.group), h("dd", {}, show(v, p.type, p.w), p.before !== undefined && JSON.stringify(p.before) === JSON.stringify(v) ? h("span", { class: "hint" }, `  (${t("same")})`) : null)]; })),
+      h("dl", { class: "values" }, parts(q).map(p => { const v = at(p.path[0] === "result" ? o : o.mut, p.path); return [h("dt", {}, p.path.length > 1 ? `${p.group} ${label(p.w, p.path[p.path.length - 1])}` : p.group), h("dd", {}, show(v, p.type, p.w), p.before !== undefined && alike(p.before, v) ? h("span", { class: "hint" }, `  (${t("same")})`) : null)]; })),
       h("div", { class: "row" }, choose(t("right"), a.right[k] === true, () => { a.right[k] = true; redraw(); }), choose(t("wrong"), a.right[k] === false, () => { a.right[k] = false; redraw(); }))))];
   }
   if (!parts(q).length) return ask;
@@ -304,7 +350,7 @@ const inputsOf = q => D.functions[q.function].params.flatMap(([n, type]) => scal
 /** Plain inputs and a short result: easy to compare row by row. */
 function plain(q) {
   const f = D.functions[q.function];
-  return q.kind === "case" && !!f.result && !f.mutable.length && scalars(f.result, []).length <= 3 && [...inputsOf(q), ...scalars(f.result, [])].every(s => s.type.t !== "array");
+  return q.kind === "case" && !!f.result && !f.mutable.length && scalars(f.result, []).length <= 3 && [...inputsOf(q), ...scalars(f.result, [])].every(s => s.type.t !== "array" && s.type.t !== "map");
 }
 /** "Which values are possible at all?" shows no situation. Several of these fit on one page, because none of them gives away the answer to another. */
 const free = q => q.kind === "span" && !Object.keys(q.inputs).length;
@@ -323,7 +369,7 @@ const STEPS = [];
 function table(rows, redraw) {
   const qs = rows.map(i => D.questions[i]), leaves = inputsOf(qs[0]), differs = p => new Set(qs.map(q => String(at(q.inputs, p.path)))).size > 1;
   const varied = leaves.filter(differs), fixed = leaves.filter(p => !differs(p)), results = parts(qs[0]), value = (q, p) => show(at(q.inputs, p.path), p.type, limitWords(q, p.path)[0]);
-  const order = rows.map((_, k) => k).sort((a, b) => { for (const p of varied) { const [x, y] = [a, b].map(k => at(qs[k].inputs, p.path)); if (x !== y) return p.type.t === "bool" ? (x ? 1 : -1) : BigInt(x) < BigInt(y) ? -1 : 1; } return 0; });
+  const order = rows.map((_, k) => k).sort((a, b) => { for (const p of varied) { const [x, y] = [a, b].map(k => at(qs[k].inputs, p.path)); if (x !== y) return p.type.t === "bool" ? (x ? 1 : -1) : p.type.t === "enum" ? p.type.variants.indexOf(x) - p.type.variants.indexOf(y) : BigInt(x) < BigInt(y) ? -1 : 1; } return 0; });
   const name = p => p.path.length > 1 ? label(p.w, p.path[p.path.length - 1]) : label(p.w, t("result"));
   return [h("h3", {}, t("table")), h("p", { class: "soft" }, t("tablenote")),
     fixed.length ? [h("p", { class: "soft" }, t("constant")), h("dl", { class: "values" }, fixed.map(p => [h("dt", {}, limitWords(qs[0], p.path)[1]), h("dd", {}, value(qs[0], p))]))] : null,
@@ -389,14 +435,16 @@ function restart() { let armed = false; return h("button", { type: "button", onc
 function write(value, type) {
   if (type.t === "bool") return String(value);
   if (type.t === "int") return String(BigInt(value));
+  if (type.t === "enum") return JSON.stringify(value);
+  if (type.t === "map") return `{${value.map(([k, v]) => `${JSON.stringify(type.key.t === "int" ? String(BigInt(k)) : String(k))}:${write(v, type.of)}`).join(",")}}`;
   if (type.t === "array") return `[${value.map(v => write(v, type.of)).join(",")}]`;
   return `{${type.fields.map(([n, ft]) => `${JSON.stringify(n)}:${write(value[n], ft)}`).join(",")}}`;
 }
-function filler(type) { return type.t === "bool" ? false : type.t === "int" ? "0" : type.t === "array" ? [] : null; }
+function filler(type) { return type.t === "bool" ? false : type.t === "int" ? "0" : type.t === "enum" ? type.variants[0] : type.t === "array" || type.t === "map" ? [] : null; }
 function answerText(q, a) {
   if (a.unsure) return '{"unsure":true}';
   if ((q.kind === "span" || q.kind === "limit") && a.complex) return '{"other":true}';
-  if (q.kind === "reach" || q.kind === "span" && q.values) return `{"values":[${q.values.filter(v => a.codes[v]).join(",")}]}`;
+  if (q.kind === "reach" || q.kind === "span" && q.values) return `{"values":[${q.values.filter(v => a.codes[v]).map(v => isInt(v) ? v : JSON.stringify(v)).join(",")}]}`;
   if (q.kind === "matters") {
     const [matters, limited] = ["result", "valid"].map(k => JSON.stringify(q.paths.filter(p => a.matters[p.join(".")] === k)));
     return `{"matters":${matters},"limited":${limited}}`;

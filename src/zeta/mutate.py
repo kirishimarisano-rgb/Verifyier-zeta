@@ -19,7 +19,7 @@ from __future__ import annotations
 import copy
 import hashlib
 from dataclasses import dataclass
-from typing import Any, Callable, Iterator, Optional
+from typing import Any, Callable, Iterable, Iterator, Optional, TypeGuard
 
 from zeta.ast_nodes import (
     INT_BOUNDS,
@@ -27,6 +27,8 @@ from zeta.ast_nodes import (
     BinOp,
     BoolLit,
     CallExpr,
+    EnumDecl,
+    EnumLit,
     Expr,
     FieldExpr,
     FnDecl,
@@ -34,6 +36,9 @@ from zeta.ast_nodes import (
     IndexExpr,
     IntLit,
     Item,
+    MapType,
+    MatchArm,
+    MatchExpr,
     OldExpr,
     PrimitiveType,
     Program,
@@ -77,6 +82,9 @@ class Mutant:
 # ---------------------------------------------------------------------------
 
 
+_KEY = "key of "  # in a path: the first half of an entry, not the second one
+
+
 def children(e: Expr) -> Iterator[tuple[tuple[str, Optional[int]], Expr]]:
     for name, value in vars(e).items():
         if name in ("span", "inferred_type"):
@@ -87,7 +95,11 @@ def children(e: Expr) -> Iterator[tuple[tuple[str, Optional[int]], Expr]]:
             for i, item in enumerate(value):
                 if isinstance(item, Expr):
                     yield (name, i), item
-                elif isinstance(item, tuple) and len(item) == 2 and isinstance(item[1], Expr):  # StructLit fields
+                elif isinstance(item, MatchArm):
+                    yield (name, i), item.body
+                elif isinstance(item, tuple) and len(item) == 2 and isinstance(item[1], Expr):  # StructLit fields, or MapLit entries
+                    if isinstance(item[0], Expr):
+                        yield (_KEY + name, i), item[0]
                     yield (name, i), item[1]
 
 
@@ -103,15 +115,22 @@ def replace_at(e: Expr, path: Place, new: Expr) -> Expr:
     if not path:
         return new
     (name, index), rest = path[0], path[1:]
-    clone = copy.copy(e)
-    value = getattr(e, name)
+    clone, field = copy.copy(e), name.removeprefix(_KEY)
+    value = getattr(e, field)
     if index is None:
-        setattr(clone, name, replace_at(value, rest, new))
+        setattr(clone, field, replace_at(value, rest, new))
     else:
         items = list(value)
-        items[index] = ((items[index][0], replace_at(items[index][1], rest, new)) if isinstance(items[index], tuple)
-                        else replace_at(items[index], rest, new))
-        setattr(clone, name, items)
+        item = items[index]
+        if field != name:
+            items[index] = (replace_at(item[0], rest, new), item[1])
+        elif isinstance(item, tuple):
+            items[index] = (item[0], replace_at(item[1], rest, new))
+        elif isinstance(item, MatchArm):
+            items[index] = MatchArm(item.pattern, replace_at(item.body, rest, new), item.span)
+        else:
+            items[index] = replace_at(item, rest, new)
+        setattr(clone, field, items)
     return clone
 
 
@@ -130,8 +149,8 @@ def _type_of(e: Expr) -> Optional[TypeNode]:
 class _Scope:
     """What the names in one clause refer to, to find other things of the same type that could be meant instead."""
 
-    def __init__(self, item: FnDecl | SpecFnDecl, part: str, structs: dict[str, StructDecl]) -> None:
-        self.item, self.part, self.structs = item, part, structs
+    def __init__(self, item: FnDecl | SpecFnDecl, part: str, structs: dict[str, StructDecl], enums: dict[str, EnumDecl]) -> None:
+        self.item, self.part, self.structs, self.enums = item, part, structs, enums
         self.types = {p.name: p.type_ann for p in item.params}
         self.mutable = {p.name for p in item.params if p.mutable} if part == "ensures" else set()
 
@@ -150,6 +169,16 @@ class _Scope:
         while isinstance(e, (FieldExpr, IndexExpr)):
             e = e.target
         return e.name if isinstance(e, VarExpr) else None
+
+
+_NEIGHBOURS = 4  # an enum with very many variants would otherwise need a question about each of them in each place
+
+
+def _neighbours(enum: EnumDecl, variant: str) -> list[str]:
+    """The other variants, or the ones next to this one if there are many."""
+    i = enum.variants.index(variant)
+    after = [*enum.variants[i + 1:], *enum.variants[:i]]
+    return after if len(after) <= _NEIGHBOURS else [*after[:_NEIGHBOURS // 2], *after[-_NEIGHBOURS // 2:]]
 
 
 def _edits(e: Expr, scope: _Scope, old: bool, bound: tuple[str, ...], parent: Optional[Expr]) -> Iterator[tuple[str, Expr]]:
@@ -203,6 +232,12 @@ def _edits(e: Expr, scope: _Scope, old: bool, bound: tuple[str, ...], parent: Op
         yield "constant", IntLit(e.value - 1, span) if e.value > 0 else UnaryOp("-", IntLit(1, span), span)
     elif isinstance(e, BoolLit):
         yield "constant", BoolLit(not e.value, span)
+    elif isinstance(e, EnumLit) and e.enum_name in scope.enums:
+        for other in _neighbours(scope.enums[e.enum_name], e.variant):
+            yield "constant", EnumLit(e.enum_name, other, span)
+    elif isinstance(e, MatchExpr):
+        for i, arm in enumerate(e.arms):  # each case is treated like the next one
+            yield "dropped-condition", replace_at(e, (("arms", i),), e.arms[(i + 1) % len(e.arms)].body)
     elif isinstance(e, UnaryOp):
         yield "negation", e.operand
     elif isinstance(e, (VarExpr, FieldExpr, IndexExpr)):
@@ -228,6 +263,8 @@ def _edits(e: Expr, scope: _Scope, old: bool, bound: tuple[str, ...], parent: Op
     elif isinstance(e, CallExpr) and e.callee != "len":
         if is_bool_type(e.inferred_type) if e.inferred_type else False:
             yield "dropped-condition", BoolLit(True, span)
+            if e.callee == "has_key" and not isinstance(parent, UnaryOp):
+                yield "negation", UnaryOp("!", e, span)
         for i in range(len(e.args)):
             for j in range(i + 1, len(e.args)):
                 a, b = _type_of(e.args[i]), _type_of(e.args[j])
@@ -243,15 +280,28 @@ def _edits(e: Expr, scope: _Scope, old: bool, bound: tuple[str, ...], parent: Op
 
 
 def leaves(e: Expr, t: TypeNode, structs: dict[str, StructDecl]) -> Iterator[tuple[Expr, TypeNode]]:
-    """The scalars and arrays inside a value, reached through struct fields."""
-    if isinstance(t, StructType):
+    """The scalars, arrays and maps inside a value, reached through struct fields."""
+    if isinstance(t, StructType) and t.name in structs:
         for f in structs[t.name].fields:
             yield from leaves(FieldExpr(e, f.name, e.span), f.type_ann, structs)
     else:
         yield e, t
 
 
-def _input_gaps(fn: FnDecl, structs: dict[str, StructDecl]) -> Iterator[tuple[str, Expr]]:
+def _is_enum(t: TypeNode, enums: dict[str, EnumDecl]) -> TypeGuard[StructType]:
+    return isinstance(t, StructType) and t.name in enums
+
+
+def _entries(found: list[tuple[Expr, TypeNode]], span: Span) -> Iterator[Expr]:
+    """"There is an entry for it": for every map, and every input that could be one of its keys."""
+    for e, t in found:
+        if isinstance(t, MapType):
+            for key, u in found:
+                if types_equal(t.key, u):
+                    yield CallExpr("has_key", [e, key], span)
+
+
+def _input_gaps(fn: FnDecl, structs: dict[str, StructDecl], enums: dict[str, EnumDecl]) -> Iterator[tuple[str, Expr]]:
     """Restrictions on the input that the contract might be missing."""
     span = fn.span
     found = [(e, t) for p in fn.params for e, t in leaves(VarExpr(p.name, span), p.type_ann, structs)]
@@ -276,11 +326,22 @@ def _input_gaps(fn: FnDecl, structs: dict[str, StructDecl]) -> Iterator[tuple[st
                 yield "missing-limit", compare(">=", e, 0)
             yield "missing-limit", compare("!=", e, 0)
             yield "missing-limit", compare("<", e, hi // 2)
+        elif _is_enum(t, enums):
+            for variant in enums[t.name].variants:
+                yield "missing-limit", BinOp("!=", e, EnumLit(t.name, variant, span), span)
+    for there in _entries(found, span):
+        yield "missing-relation", there
+        yield "missing-relation", UnaryOp("!", there, span)
     for i, (a, t) in enumerate(ints):
         for b, u in ints[i + 1:]:
             if types_equal(t, u):
                 for op in ("<=", ">=", "!="):
                     yield "missing-relation", compare(op, a, b)
+    named = [(e, t) for e, t in found if _is_enum(t, enums)]
+    for i, (a, t) in enumerate(named):
+        for b, u in named[i + 1:]:
+            if types_equal(t, u):
+                yield "missing-relation", compare("!=", a, b)
 
 
 def _choices(clause: Expr, whole: bool) -> Iterator[tuple[Place, Expr]]:
@@ -333,6 +394,8 @@ def answers_with_code(items: list[Item], fn: FnDecl) -> bool:
     one of a few answers. An index, or an amount, is compared with other things."""
     specs = {it.name: it for it in items if isinstance(it, SpecFnDecl)}
     _, codes = _codes(items)
+    if any(isinstance(it, EnumDecl) and isinstance(fn.return_type, StructType) and it.name == fn.return_type.name for it in items):
+        return True
 
     def fixed(e: Expr, seen: frozenset[str] = frozenset()) -> bool:
         if isinstance(e, IfExpr):
@@ -355,13 +418,23 @@ def answers_with_code(items: list[Item], fn: FnDecl) -> bool:
     return compared
 
 
+def enums_of(items: Iterable[Item]) -> dict[str, EnumDecl]:
+    return {it.name: it for it in items if isinstance(it, EnumDecl)}
+
+
 def _conditions(items: list[Item], fn: FnDecl | SpecFnDecl, structs: dict[str, StructDecl]) -> list[Expr]:
-    """Simple tests on the input that a clause might have forgotten: a flag, or a code number."""
+    """Simple tests on the input that a clause might have forgotten: a flag, a code number, a state, or an entry in a map."""
     codes, _ = _codes(items)
+    enums = enums_of(items)
     found: list[Expr] = []
+    inputs = [leaf for p in fn.params for leaf in leaves(VarExpr(p.name, fn.span), p.type_ann, structs)]
+    for there in _entries(inputs, fn.span):
+        found += [there, UnaryOp("!", there, fn.span)]
     for p in fn.params:
         for e, t in leaves(VarExpr(p.name, fn.span), p.type_ann, structs):
-            if is_bool_type(t):
+            if _is_enum(t, enums):
+                found += [BinOp("!=", e, EnumLit(t.name, v, fn.span), fn.span) for v in enums[t.name].variants]
+            elif is_bool_type(t):
                 found += [e, UnaryOp("!", e, fn.span)]
             elif is_int_type(t):
                 name = e.field if isinstance(e, FieldExpr) else p.name
@@ -375,6 +448,8 @@ def _before(e: Expr, mutable: set[str]) -> Expr:
         return BinOp(e.op, _before(e.left, mutable), e.right, e.span)
     if isinstance(e, UnaryOp):
         return UnaryOp(e.op, _before(e.operand, mutable), e.span)
+    if isinstance(e, CallExpr):
+        return CallExpr(e.callee, [_before(a, mutable) for a in e.args], e.span)
     root = e
     while isinstance(root, FieldExpr):
         root = root.target
@@ -445,12 +520,12 @@ Rule = Callable[[Expr, _Scope, bool, tuple[str, ...], Optional[Expr]], Iterator[
 
 def edit_mutants(items: list[Item], rule: Rule = _edits) -> Iterator[Mutant]:
     """One mutant for each way to change one place, as far as the result is still a well-typed contract."""
-    structs = {it.name: it for it in items if isinstance(it, StructDecl)}
+    structs, enums = {it.name: it for it in items if isinstance(it, StructDecl)}, enums_of(items)
     seen: set[str] = set()
     for index, item in enumerate(items):
         for part, position, clause in _parts(item):
             assert isinstance(item, (FnDecl, SpecFnDecl))
-            scope = _Scope(item, part, structs)
+            scope = _Scope(item, part, structs, enums)
             nodes = {path: node for path, node, _, _ in walk(clause)}
             for path, node, old, bound in list(walk(clause)):
                 parent = nodes[path[:-1]] if path else None
@@ -464,8 +539,8 @@ def gap_mutants(items: list[Item]) -> Iterator[Mutant]:
     seen: set[str] = set()
     for index, item in enumerate(items):
         if isinstance(item, FnDecl):
-            for part, source in (("requires", _input_gaps), ("ensures", _output_gaps)):
-                for operator, new in source(item, structs):
+            for part, gaps in (("requires", _input_gaps(item, structs, enums_of(items))), ("ensures", _output_gaps(item, structs))):
+                for operator, new in gaps:
                     yield from _finish(items, index, part, -1, None, new, "gap", operator, new, None, seen)
             mutable = {p.name for p in item.params if p.mutable}
             for condition in _conditions(items, item, structs):
@@ -538,7 +613,8 @@ def _quantities(e: Expr, codes: set[str]) -> Iterator[tuple[Place, Expr]]:
     found: dict[Place, Expr] = {}
     for path, node, _, bound in walk(e):
         t = _type_of(node)
-        if t is None or not is_int_type(t) or not isinstance(node, (VarExpr, FieldExpr, IndexExpr, OldExpr)):
+        looked_up = isinstance(node, CallExpr) and node.callee == "get_or"
+        if t is None or not is_int_type(t) or not (looked_up or isinstance(node, (VarExpr, FieldExpr, IndexExpr, OldExpr))):
             continue
         name = _name(node)
         if name in codes or any(path[:len(p)] == p for p in found) or any(isinstance(n, VarExpr) and n.name in bound for _, n, _, _ in walk(node)):

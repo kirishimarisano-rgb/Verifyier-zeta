@@ -43,7 +43,7 @@ from typing import TYPE_CHECKING, Iterable, Optional
 import z3
 
 from zeta.ast_nodes import ArrayType, BinOp, CallExpr, Expr, FieldExpr, FnDecl, IndexExpr, OldExpr, QuantifierExpr, SpecFnDecl, StructType, TypeNode, VarExpr
-from zeta.contract_checks import ContractModel, Leaf, Outcome, Typed, differ
+from zeta.contract_checks import FEW_ITEMS, ContractModel, Leaf, Outcome, Typed, differ
 from zeta.mutate import children
 
 if TYPE_CHECKING:
@@ -420,7 +420,7 @@ class Influence:
         return variables, claims
 
     def _exists(self, model: ContractModel, variables: Typed, claims: list[z3.BoolRef]) -> Optional[bool]:
-        quick = self.explorer._attempts(variables, claims, [(0, 100)])
+        quick = self.explorer._attempts(variables, claims, [(0, 100), (FEW_ITEMS, 300)])
         if quick != z3.unknown:
             return quick == z3.sat
         # Around a concrete situation the question is much easier. A difference found there is as good as any.

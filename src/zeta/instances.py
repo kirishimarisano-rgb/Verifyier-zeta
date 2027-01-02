@@ -61,6 +61,12 @@ def instances(formulas: list[z3.ExprRef]) -> list[z3.ExprRef]:
     terms = [*sorted(numbers, key=lambda e: ("!" not in e.decl().name(), e.decl().name()))[:MAX_TERMS - 1], z3.IntVal(0)]
     # Z3 gives the number of an expression that is gone to the next one. So each expression is kept next to its result.
     done: dict[tuple[int, int], tuple[z3.ExprRef, z3.ExprRef]] = {}
+    looked: dict[int, tuple[z3.ExprRef, bool]] = {}
+
+    def quantified(e: z3.ExprRef) -> bool:
+        if e.get_id() not in looked:
+            looked[e.get_id()] = e, any(z3.is_quantifier(p) for p in _parts([e]))
+        return looked[e.get_id()][1]
 
     def without(e: z3.ExprRef, depth: int) -> z3.ExprRef:
         key = (e.get_id(), depth)
@@ -74,10 +80,11 @@ def instances(formulas: list[z3.ExprRef]) -> list[z3.ExprRef]:
             if not e.is_forall() or depth == MAX_DEPTH or any(s != z3.IntSort() for s in sorts):
                 return z3.BoolVal(True)
             values = itertools.islice(itertools.product(terms, repeat=len(sorts)), MAX_INSTANCES)
-            return z3.And(*[without(z3.substitute_vars(e.body(), *v), depth + 1) for v in values])
+            inner = quantified(e.body())  # the same for every instance, and looking at all of them takes most of the time
+            return z3.And(*[without(z3.substitute_vars(e.body(), *v), depth + 1) if inner else z3.substitute_vars(e.body(), *v) for v in values])
         if z3.is_and(e) or z3.is_or(e):
             parts = [without(c, depth) for c in e.children()]
             return z3.And(*parts) if z3.is_and(e) else z3.Or(*parts)
-        return e if not any(z3.is_quantifier(p) for p in _parts([e])) else z3.BoolVal(True)
+        return e if not quantified(e) else z3.BoolVal(True)
 
     return [without(f, 0) for f in formulas]

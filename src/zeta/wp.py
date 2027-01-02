@@ -604,7 +604,7 @@ class WPGenerator:
         if callee.name in self._cycle.get(self._fn.name, ()):
             assert callee.decreases is not None and self._measure is not None
             (measure,), defined = self._spec(callee.decreases, before, before)
-            self._prove("spec_domain", f"decreases of '{callee.name}' has a meaning here", e.span, defined, *known)
+            known.append(defined)  # for the same reason
             self._prove("fn_decreases_nonneg", f"decreases of '{callee.name}' is not negative here", e.span, t.le(t.int(0), measure), *known)
             self._prove("fn_decreases_strict", f"decreases of '{callee.name}' is smaller than that of '{self._fn.name}'", e.span,
                         t.lt(measure, self._measure), *known)

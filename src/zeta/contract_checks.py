@@ -15,13 +15,14 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass
-from typing import Any, Iterable, Optional
+from typing import Any, Iterable, Mapping, Optional
 
 import z3
 
-from zeta.ast_nodes import INT_BOUNDS, ArrayType, CallExpr, Expr, FnDecl, MapType, PrimitiveType, SpecFnDecl, StructType, TypeNode, type_to_str
-from zeta.auditor import MAX_CONCRETE_ARRAY, _blank, _has_array, _symbolic
+from zeta.ast_nodes import INT_BOUNDS, ArrayType, CallExpr, Expr, FnDecl, MapType, PrimitiveType, SpecFnDecl, StructDecl, StructType, TypeNode, type_to_str
+from zeta.auditor import MAX_CONCRETE_ARRAY, _blank, _has_array as has_items, _symbolic
 from zeta.cases import MISSING, GoldenCase
+from zeta.instances import _parts, limit_work
 from zeta.plugins import Budget, Finding, PluginContext, PluginOutput
 from zeta.pretty import format_expr
 from zeta.typecheck import TypeChecker, typecheck_program
@@ -30,6 +31,7 @@ from zeta.verifier import Z3TypeRegistry, eval_spec_expr
 # Array lengths tried first. They find most counterexamples at once, because every element is then a plain variable.
 SMALL_SIZES = (1, 2, 0, 3, 4)
 MAX_CASE_ARRAY = 4096
+MAX_LONG_ARRAY = 400  # of equal items, where nothing shorter will do
 
 Values = dict[str, Any]
 Typed = list[tuple[z3.ExprRef, TypeNode]]
@@ -47,6 +49,37 @@ def map_key(text: Any, t: TypeNode) -> Any:
         if re.fullmatch(r"0|-?[1-9][0-9]{0,999}", text):
             return int(text)
     return text
+
+
+def with_typed_keys(value: Any, t: TypeNode, structs: Mapping[str, StructDecl]) -> Any:
+    """A plain value that was read from JSON, with the keys of its maps as plain values of their type."""
+    if isinstance(t, MapType) and isinstance(value, dict):
+        return {map_key(k, t.key): with_typed_keys(v, t.val, structs) for k, v in value.items()}
+    if isinstance(t, ArrayType) and isinstance(value, list):
+        return [with_typed_keys(v, t.elem, structs) for v in value]
+    if isinstance(t, StructType) and t.name in structs and isinstance(value, dict):
+        types = {f.name: f.type_ann for f in structs[t.name].fields}
+        return {k: with_typed_keys(v, types[k], structs) if k in types else v for k, v in value.items()}
+    return value
+
+
+def with_text_keys(value: Any) -> Any:
+    """The reverse: how a plain value is written in JSON, whatever order its entries were made in."""
+    if isinstance(value, dict):
+        return {k if isinstance(k, str) else json.dumps(k): with_text_keys(v) for k, v in value.items()}
+    return [with_text_keys(v) for v in value] if isinstance(value, list) else value
+
+
+def equals(term: z3.ExprRef, value: int | bool | str) -> z3.BoolRef:
+    """`term` is this number or flag, or this value of an enum, such as 'State::Open'."""
+    if not isinstance(value, str):
+        return term == value
+    sort = term.sort()
+    if isinstance(sort, z3.DatatypeSortRef):
+        for i in range(sort.num_constructors()):
+            if sort.constructor(i).name() == f"var_{value.rpartition('::')[2]}":
+                return term == sort.constructor(i)()
+    raise ValueMismatch(f"{value!r} is no value of {sort}")
 
 
 def to_z3(reg: Z3TypeRegistry, value: Any, t: TypeNode, where: str) -> z3.ExprRef:
@@ -303,6 +336,78 @@ def _readable_model(solver: z3.Solver, scalars: list[z3.ExprRef]) -> z3.ModelRef
     return model
 
 
+def _in_small(reg: Z3TypeRegistry, variables: Typed, claims: list[z3.BoolRef], size: int) -> tuple[list[tuple[z3.ExprRef, z3.ExprRef]], Typed, list[z3.BoolRef]]:
+    """The claims about arrays and maps with this many items and nothing else unknown but these items."""
+    leaves: Typed = []
+    shape = [(v, _symbolic(reg, _blank(reg, t, size), t, leaves)) for v, t in variables]
+    return shape, leaves, [b for leaf, t in leaves for b in reg.type_bounds(leaf, t)] + [z3.simplify(z3.substitute(c, *shape)) for c in claims]
+
+
+FEW_ITEMS = -1  # in place of a strategy of the solver: an example with a few items is an example
+
+
+def fits_in_small(reg: Z3TypeRegistry, variables: Typed, claims: list[z3.BoolRef], ms: int) -> bool:
+    """Do small maps satisfy the claims? False means nothing. Nobody has to invent a map with infinitely many keys for it."""
+    for size in (1, 2, 0, 3):
+        solver = z3.Solver()
+        limit_work(solver, ms)
+        solver.add(*_in_small(reg, variables, claims, size)[2])
+        if solver.check() == z3.sat:
+            return True
+    return False
+
+
+@dataclass(frozen=True)
+class Alike:
+    """An array of equal items, however long it is."""
+
+    item: Any
+    length: int
+
+
+def written_out(value: Any, most: Optional[int] = None) -> Any:
+    """The same as plain values, with at most this many items in each array."""
+    if isinstance(value, Alike):
+        return [written_out(value.item, most) for _ in range(value.length if most is None else min(value.length, most))]
+    return {k: written_out(v, most) for k, v in value.items()} if isinstance(value, dict) else value
+
+
+def find_alike(reg: Z3TypeRegistry, variables: Typed, claims: list[z3.BoolRef], ms: int, unknown: Typed = ()) -> Optional[list[Any]]:
+    """Values for the variables, with every array an Alike. One item and a length are all there is to find, so a thousand items are
+    no harder than one. None means nothing. What satisfies the claims together with the values may also need the `unknown` ones."""
+    leaves: Typed = []
+
+    def shape(t: TypeNode) -> z3.ExprRef:
+        if isinstance(t, ArrayType):
+            leaves.append((z3.Int(reg.fresh_name("length")), PrimitiveType("u64", t.span)))
+            length = leaves[-1][0]
+            return reg.array_sort_info(t).ctor(z3.K(z3.IntSort(), shape(t.elem)), length)
+        if isinstance(t, StructType) and t.name not in reg.enums and (info := reg.struct_sort_info(t.name)).decl.fields:
+            return info.ctor(*[shape(f.type_ann) for f in info.decl.fields])
+        leaves.append((reg.fresh_const(reg.fresh_name("alike"), t), t))
+        return leaves[-1][0]
+
+    def read(model: z3.ModelRef, term: z3.ExprRef, t: TypeNode) -> Any:
+        part = lambda i: term.sort().accessor(0, i)(term)  # noqa: E731
+        if isinstance(t, ArrayType):
+            return Alike(read(model, z3.Select(part(0), 0), t.elem), from_model(reg, model, part(1), PrimitiveType("int", t.span)))
+        if isinstance(t, StructType) and t.name not in reg.enums:
+            return {f.name: read(model, part(i), f.type_ann) for i, f in enumerate(reg.structs[t.name].fields)}
+        return from_model(reg, model, term, t)
+
+    shapes = [(v, shape(t)) for v, t in variables]
+    solver = z3.Solver()
+    limit_work(solver, ms)
+    solver.add(*[b for v, t in [*leaves, *unknown] for b in reg.type_bounds(v, t)], *[z3.simplify(z3.substitute(c, *shapes)) for c in claims])
+    if solver.check() != z3.sat:
+        return None
+    model = _readable_model(solver, [v for v, _ in leaves])
+    try:
+        return [read(model, term, t) for (_, term), (_, t) in zip(shapes, variables)]
+    except ValueMismatch:
+        return None
+
+
 def find(reg: Z3TypeRegistry, variables: Typed, claims: list[z3.BoolRef], budget: Budget) -> list[Any] | z3.CheckSatResult:
     """Plain values for `variables` that satisfy `claims`, z3.unsat when provably none exist, or z3.unknown."""
     def confirmed(model: z3.ModelRef, terms: Iterable[z3.ExprRef]) -> Optional[list[Any]]:
@@ -315,13 +420,11 @@ def find(reg: Z3TypeRegistry, variables: Typed, claims: list[z3.BoolRef], budget
         exact = _solver(budget.left_ms(), *[z3.simplify(z3.substitute(c, *constants)) if constants else c for c in claims])
         return values if exact.check() == z3.sat else None
 
-    has_arrays = any(_has_array(reg, t) for _, t in variables)
+    has_arrays = any(has_items(reg, t) for _, t in variables)
     if has_arrays:
         for size in SMALL_SIZES:
-            leaves: Typed = []
-            shape = [(v, _symbolic(reg, _blank(reg, t, size), t, leaves)) for v, t in variables]
-            solver = _solver(budget.left_ms() / 8, *[b for leaf, t in leaves for b in reg.type_bounds(leaf, t)],
-                             *[z3.simplify(z3.substitute(c, *shape)) for c in claims])
+            shape, leaves, small = _in_small(reg, variables, claims, size)
+            solver = _solver(budget.left_ms() / 8, *small)
             if solver.check() == z3.sat:
                 model = _readable_model(solver, [leaf for leaf, _ in leaves])
                 if (values := confirmed(model, [filled for _, filled in shape])) is not None:
@@ -341,7 +444,24 @@ def find(reg: Z3TypeRegistry, variables: Typed, claims: list[z3.BoolRef], budget
             model = _readable_model(solver, [s for v, t in variables for s in _scalars(reg, v, t)])
             if (values := confirmed(model, [v for v, _ in variables])) is not None:
                 return values
+    # Something that takes more items than a model is read with.
+    if has_arrays and budget.left_ms() > 0 and any(z3.is_int_value(p) and p.as_long() > max(SMALL_SIZES) for p in _parts(claims)):
+        long = [reg.array_sort_info(t).len_acc(v) <= MAX_LONG_ARRAY for v, t in variables if isinstance(t, ArrayType)]
+        if (alike := find_alike(reg, variables, [*claims, *long], min(1000, int(budget.left_ms())))) is not None and all(map(_is_short, alike)):
+            values = [written_out(v) for v in alike]
+            try:
+                constants = [(v, to_z3(reg, value, t, "value")) for value, (v, t) in zip(values, variables)]
+            except ValueMismatch:
+                return z3.unknown
+            if _solver(budget.left_ms(), *[z3.simplify(z3.substitute(c, *constants)) for c in claims]).check() == z3.sat:
+                return values
     return z3.unknown
+
+
+def _is_short(value: Any, factor: int = 1) -> bool:
+    if isinstance(value, Alike):
+        return factor * value.length <= MAX_LONG_ARRAY and _is_short(value.item, factor * value.length)
+    return all(_is_short(v, factor) for v in value.values()) if isinstance(value, dict) else True
 
 
 def _short_arrays(reg: Z3TypeRegistry, term: z3.ExprRef, t: TypeNode) -> list[z3.BoolRef]:
