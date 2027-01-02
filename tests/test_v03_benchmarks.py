@@ -17,7 +17,7 @@ sys.path.insert(0, str(ROOT / "benchmarks"))
 
 import contract_errors  # noqa: E402
 import forgotten_rules  # noqa: E402
-from defences import DEFENCES  # noqa: E402
+from defences import DEFENCES, test_file as file_of  # noqa: E402
 
 from zeta.mutate import contract_items  # noqa: E402
 from zeta.pretty import format_expr  # noqa: E402
@@ -27,7 +27,7 @@ from zeta.verifier import verify_program  # noqa: E402
 
 @pytest.mark.parametrize("test", DEFENCES)
 def test_every_defence_can_still_be_removed(test):
-    assert (ROOT / "tests" / f"test_v03_{test}.py").is_file()
+    assert (ROOT / file_of(test)).is_file()
     for what, file, before, after in DEFENCES[test]:
         source = (ROOT / "src/zeta" / file).read_text(encoding="utf-8")
         assert source.count(before) == 1, (what, file)

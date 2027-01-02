@@ -1,6 +1,6 @@
 """Does the test suite notice when a defence is taken away?
 
-Every entry removes one check of v0.3 from a copy of the source and runs the tests that are meant to protect it. All of
+Every entry removes one check from a copy of the source and runs the tests that are meant to protect it. All of
 them have to fail. An entry that survives is a defence that nobody would miss, so either the test or the check is wrong.
 Before that, the tests run with nothing taken away. They have to pass, or a failure would mean nothing.
 
@@ -20,7 +20,14 @@ from queue import Queue
 
 ROOT = Path(__file__).resolve().parent.parent
 
-# test file: [(what is removed, source file, before, after)]
+
+
+def test_file(group: str) -> str:
+    """Groups of v0.3 have a short name, later ones say their version."""
+    return f"tests/test_{group}.py" if group.startswith("v0") else f"tests/test_v03_{group}.py"
+
+
+# group: [(what is removed, source file, before, after)]
 DEFENCES: dict[str, list[tuple[str, str, str, str]]] = {
     "astra_r4": [
         ("a case for which the answer is no", "edges.py", "                           and self.claims(f.says, get(f.inputs, path), f.of) and (", "                           and ("),
@@ -269,6 +276,62 @@ DEFENCES: dict[str, list[tuple[str, str, str, str]]] = {
         ("hints cannot change the contract", "suggest.py", "contract_sha256(program) != contract or ", ""),
         ("the finished file is verified", "suggest.py", " or not verify_program(program).passed", ""),
     ],
+    "v04_frontends": [
+        ('the index is worked out after the value', 'wp.py', '            value = self._whole(s.value, env)  # first: it may change what the left side means\n            self._assign(s.target, value, env)', '            before = dict(env)\n            value = self._whole(s.value, env)\n            self._assign(s.target, value, before)\n            env.update(before)'),
+        ('requires that nothing satisfies', 'wp.py', '        if reply["answer"] == "unsat":\n            return Finding("ERROR", "WP_VACUOUS"', '        if False:\n            return Finding("ERROR", "WP_VACUOUS"'),
+        ('the types belong to the question whether anything satisfies requires', 'verifier.py', '        solver.add(*about_types)\n', ''),
+        ('the meaning of a measure in the second frontend', 'wp.py', '            self._prove("spec_domain", f"decreases of \'{callee.name}\' has a meaning here", e.span, defined, *known)\n', ''),
+        ('the meaning of a measure in the first frontend', 'verifier.py', '                    if domain:\n                        self._add_obligation(', '                    if False:\n                        self._add_obligation('),
+        ('what the end of a loop says', 'wp.py', '        self.obligations = proved\n        self._assume(t.not_(condition))', '        self.obligations, self._facts = proved, start\n        self._assume(t.not_(condition))'),
+        ('a loop forgets only what it changes', 'wp.py', '            if isinstance(s, LetStmt):\n                local |= {s.name}\n            elif isinstance(s, AssignStmt):\n                target = s.target', '            if isinstance(s, AssignStmt):\n                target = s.target'),
+        ('equal maps in the second frontend', 'wp.py', 'terms.and_(terms.eq(there, also), terms.implies(there, same))', 'terms.and_(terms.eq(there, also), same)'),
+        ('keys that are in the map, second frontend', 'wp.py', 'e.span, self.terms.apply(container[0], place))', 'e.span, self.terms.true)'),
+        ('keys that are in the map, first frontend', 'verifier.py', 'present, part, held = minfo.has(whole, place), minfo.get(whole, place), of.val', 'present, part, held = z3.BoolVal(True), minfo.get(whole, place), of.val'),
+        ('keys that Python, Rust and the proof compare alike', 'typecheck.py', '        self.error(f"Map key type must be', '        return\n        self.error(f"Map key type must be'),
+    ],
+    "v04_proofs": [
+        ('steps without a reason', 'smt_worker.py', 'sum(r in ("hole", "trust", "undefined") for r in rules)', '0'),
+        ('a proof ends in a contradiction', 'smt_worker.py', '    if not rules or not re.search(r"\\(step [^\\s()]+ \\(cl\\) ", text):', '    if not rules:'),
+        ('only valid is valid', 'wp.py', 'for i, opinion in zip(complete, opinions):\n            if opinion != "valid":', 'for i, opinion in zip(complete, opinions):\n            if opinion == "invalid":'),
+        ('an obligation without a proof', 'wp.py', '            report("ERROR", "PROOF_MISSING", i,', '            report("WARNING", "PROOF_MISSING", i,'),
+        ('a checker that believes everything', 'proof_checker.py', 'if self.check(_QUESTION.format("q"), proof) == "valid":', 'if False:'),
+        ('a checker that believes nothing', 'proof_checker.py', '(answer := self.check(_QUESTION.format("p"), proof)) != "valid"', '(answer := self.check(_QUESTION.format("p"), proof)) == ""'),
+        ('another program with that name', 'proof_checker.py', '        if not re.fullmatch(r"carcara', '        if False and not re.fullmatch(r"carcara'),
+        ('the exit code of the checker', 'proof_checker.py', 'return text if code == 0 else', 'return text if code is not None else'),
+        ('the time limit of the checker', 'proof_checker.py', '        if problem is not None:\n            raise CheckerProblem(', '        if problem is not None:\n            return "valid"\n            raise CheckerProblem('),
+        ('nobody claims a check that did not happen', 'wp.py', 'third_party: dict[str, Any] = {"status": "not requested"}', 'third_party: dict[str, Any] = {"status": "done"}'),
+        ('the rules of arithmetic are true', 'alethe.rare', '  :conclusion (= (mod t1 1) 0))', '  :conclusion (= (mod t1 1) 1))'),
+        ('asking for a checker runs it', 'plugins.py', ', ("wp-cross-check", self.proof_checker)):', '):'),
+    ],
+    "v04_build": [
+        ('a module is written with everything else', 'codegen.py', '        also["wasm"] = wasm_path, wasm\n', '        also["wasm"] = wasm_path, wasm\n        wasm_path.write_bytes(wasm)\n'),
+        ('a module never lands on another file', 'codegen.py', 'for path in (cargo_toml_path, wasm_path) if path', 'for path in (cargo_toml_path,) if path'),
+        ('rustc did not answer', 'artifacts.py', '            raise WasmFailed("RUSTC_TIMEOUT", f"rustc timed out', '            return b"\\0asm", None\n            raise WasmFailed("RUSTC_TIMEOUT", f"rustc timed out'),
+        ('rustc did not start', 'artifacts.py', '            raise WasmFailed("RUSTC_NOT_FOUND", f"rustc could', '            return b"\\0asm", None\n            raise WasmFailed("RUSTC_NOT_FOUND", f"rustc could'),
+        ('rustc refused', 'artifacts.py', '        if done.returncode != 0:\n            raise WasmFailed(', '        if False:\n            raise WasmFailed('),
+        ('something that is no module', 'artifacts.py', '    if not data.startswith(b"\\0asm"):', '    if False:'),
+        ('a module of another build', 'codegen.py', '                elif wasm_path.exists():', '                elif False:'),
+        ('the module itself is run', 'translation_check.py', '    if exports and wasm is not None and not any(', '    if False and not any('),
+        ('a module that is not run is an error', 'translation_check.py', '        raise CannotRun("WASM_NOT_RUN", "node not found on PATH")', '        return []'),
+        ('entry points go through the guard', 'artifacts.py', '        if guards is not None:\n            call = ', '        if False:\n            call = '),
+        ('a function without a guard has no entry point', 'artifacts.py', '        elif guards is not None and fn.name not in guards:', '        elif False:'),
+        ('names of entry points', 'artifacts.py', '        if export_name(fn) in declared:', '        if False:'),
+        ('names of entry points are valid', 'artifacts.py', 'pub extern "C" fn {export_name(fn)}(', 'pub extern "C" fn zeta_export_{gen._rs_ident(fn.name)}('),
+        ('an enum from outside is one of its variants', 'artifacts.py', '_ => {panic}("not a {p.type_ann.name}") }})\'', "_ => {gen._rs_ident(p.type_ann.name)}::{gen._rs_ident(gen.enums[p.type_ann.name].variants[0])} }})'"),
+        ('the memory of a module is used again', 'artifacts.py', 'self::_zeta_arena::ARENA.reset();', ''),
+        ('alloc for copied slices', 'artifacts.py', '"::alloc::" in code or ".to_vec()" in code', '"::alloc::" in code'),
+        ('names that Cargo accepts', 'artifacts.py', 'in keywords | _NO_CRATE else', 'in keywords else'),
+        ('text in the manifest', 'artifacts.py', 'if c.isprintable() and c not in \'"\\\\\' else', 'if True else'),
+        ('names of enum variants in Python', 'codegen.py', 'if name == "mro" or (name[0] == name[-1] == "_") else name', 'if False else name'),
+        ('how deep a calculation may go', 'interp.py', '        if self._depth >= MAX_DEPTH:', '        if False:'),
+        ('an expression that is nested too deeply', 'interp.py', '    except RecursionError as exc:\n        raise Undecided(', '    except RecursionError as exc:\n        raise ValueError('),
+        ('a name that a block hides', 'interp.py', '                    self.env[name] = value\n\n    def statement', '                    pass\n\n    def statement'),
+        ('the neighbours of a key', 'interp.py', '                found |= {point - 1, point, point + 1}', '                found |= {point}'),
+        ('numbers around old maps', 'boundary.py', 'found.maps.append(OldExpr(where, e.span, inferred_type=where.inferred_type) if before else where)', 'found.maps.append(where)'),
+        ('keys outside their type', 'boundary.py', '            key = f"<{self.gen._rs_type(mt.key)} as ::std::convert::TryFrom<{_I128}>>::try_from({key}).ok()"', '            key = f"{_SOME}(({key}) as {self.gen._rs_type(mt.key)})"'),
+        ('files in the receipt', 'codegen.py', ', "artifact": artifact_sha, **also_sha}', ', "artifact": artifact_sha}'),
+        ('numbers without limits in the receipt', 'receipt.py', '        return _uses_int(t.key, structs) or _uses_int(t.val, structs)', '        return _uses_int(t.val, structs)'),
+    ],
 }
 
 
@@ -282,7 +345,7 @@ def main() -> int:
         args.folder = args.folder.resolve()
         args.folder.mkdir(parents=True, exist_ok=True)
     work = [(test, *entry) for test, entries in DEFENCES.items() for entry in entries
-            if args.only in f"{test} {entry[0]}" or args.only == f"test_v03_{test}.py"]
+            if args.only in f"{test} {entry[0]}" or args.only == Path(test_file(test)).name]
     controls = [(test, "", "__init__.py", "", "") for test in dict.fromkeys(w[0] for w in work)]
     for _, what, file, before, _ in work:
         if (count := (ROOT / "src/zeta" / file).read_text(encoding="utf-8").count(before)) != 1:
@@ -305,7 +368,7 @@ def main() -> int:
             try:
                 path.write_text(original.decode("utf-8").replace("\r\n", "\n").replace(before, after), encoding="utf-8", newline="\n")
                 done = subprocess.run([sys.executable, "-m", "pytest", "-x", "-q", "-p", "no:cacheprovider", "--basetemp", str(copy / "temp"),
-                                       f"tests/test_v03_{test}.py"], cwd=copy, capture_output=True, encoding="utf-8", errors="replace")
+                                       test_file(test)], cwd=copy, capture_output=True, encoding="utf-8", errors="replace")
                 failed = [line for line in done.stdout.splitlines() if line.startswith(("FAILED", "ERROR"))]
                 if done.returncode == 0:
                     return "SURVIVED", what, ""
